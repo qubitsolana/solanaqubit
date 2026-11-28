@@ -1,0 +1,8 @@
+node_modules/
+build/
+target/
+.anchor/
+.private/
+.env
+*.log
+test-ledger/

@@ -1,0 +1,195 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { SettlementWorker, type SettlementRail } from "../src/settlement.js";
+import { fixture } from "./support.js";
+
+test("a payout landing before an RPC timeout settles after restart without a second payment", async (t) => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const owner = f.alice.publicKey.toBase58();
+  await f.ledger.deposit(
+    {
+      id: "deposit:timeout",
+      mint: f.mint,
+      owner,
+      recipient: owner,
+      amount: "100",
+    },
+    "receipt-timeout",
+  );
+  await f.ledger.withdraw({
+    id: "withdraw:timeout",
+    mint: f.mint,
+    owner,
+    recipient: owner,
+    amount: "40",
+  });
+  let landed = false,
+    broadcasts = 0;
+  const rail: SettlementRail = {
+    async payoutExists() {
+      return landed;
+    },
+    async prepare() {
+      return {
+        encoded: "identical-wire",
+        signature: "fixed-signature",
+        lastValidHeight: 100,
+      };
+    },
+    async broadcast() {
+      broadcasts++;
+      landed = true;
+      throw new Error("Connection lost after landing");
+    },
+    async blockHeight() {
+      return 10;
+    },
+  };
+  const signer = {
+    publicKey: owner,
+    async sign() {
+      return new Uint8Array(64);
+    },
+  };
+  await new SettlementWorker(f.db, f.ledger, rail, signer).tick();
+  assert.deepEqual(await f.ledger.balance(owner, f.mint), {
+    privateAtoms: "60",
+    reservedAtoms: "40",
+  });
+  await new SettlementWorker(f.db, f.ledger, rail, signer).tick();
+  assert.equal(broadcasts, 1);
+  assert.deepEqual(await f.ledger.balance(owner, f.mint), {
+    privateAtoms: "60",
+    reservedAtoms: "0",
+  });
+  assert.equal((await f.ledger.operations(owner))[0]?.status, "released");
+});
+test("workers lease a payout exclusively and persist signed bytes before broadcasting", async (t) => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const owner = f.alice.publicKey.toBase58();
+  await f.ledger.deposit(
+    {
+      id: "deposit:lease",
+      mint: f.mint,
+      owner,
+      recipient: owner,
+      amount: "100",
+    },
+    "receipt-lease",
+  );
+  await f.ledger.withdraw({
+    id: "withdraw:lease",
+    mint: f.mint,
+    owner,
+    recipient: owner,
+    amount: "40",
+  });
+  let prepared = 0,
+    broadcasts = 0;
+  const rail: SettlementRail = {
+    async payoutExists() {
+      return false;
+    },
+    async prepare() {
+      prepared++;
+      return {
+        encoded: "durable-wire",
+        signature: "durable-signature",
+        lastValidHeight: 100,
+      };
+    },
+    async broadcast(encoded) {
+      const row = (
+        await f.db.pool.query("SELECT signed_transaction FROM payout_jobs")
+      ).rows[0];
+      assert.equal(row.signed_transaction, encoded);
+      broadcasts++;
+      return "durable-signature";
+    },
+    async blockHeight() {
+      return 10;
+    },
+  };
+  const signer = {
+    publicKey: owner,
+    async sign() {
+      return new Uint8Array(64);
+    },
+  };
+  await Promise.all([
+    new SettlementWorker(f.db, f.ledger, rail, signer).tick(),
+    new SettlementWorker(f.db, f.ledger, rail, signer).tick(),
+  ]);
+  assert.equal(prepared, 1);
+  assert.equal(broadcasts, 1);
+});
+
+test("a potentially submitted payout is refunded only after finalized expiry and an absent receipt", async (t) => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const owner = f.alice.publicKey.toBase58();
+  await f.ledger.deposit(
+    {
+      id: "deposit:expiry",
+      mint: f.mint,
+      owner,
+      recipient: owner,
+      amount: "100",
+    },
+    "receipt-expiry",
+  );
+  await f.ledger.withdraw({
+    id: "withdraw:expiry",
+    mint: f.mint,
+    owner,
+    recipient: owner,
+    amount: "40",
+  });
+  let height = 50;
+  const rail: SettlementRail = {
+    async payoutExists() {
+      return false;
+    },
+    async prepare() {
+      return {
+        encoded: "durable-bytes",
+        signature: "expiry-signature",
+        lastValidHeight: 100,
+      };
+    },
+    async broadcast() {
+      throw new Error("timeout");
+    },
+    async blockHeight() {
+      return height;
+    },
+  };
+  const worker = new SettlementWorker(f.db, f.ledger, rail, {
+    publicKey: owner,
+    async sign() {
+      return new Uint8Array(64);
+    },
+  });
+  await worker.tick();
+  await assert.rejects(worker.refundAfterReconciliation("withdraw:expiry"), {
+    code: "uncertain_payout",
+  });
+  assert.deepEqual(await f.ledger.balance(owner, f.mint), {
+    privateAtoms: "60",
+    reservedAtoms: "40",
+  });
+  height = 101;
+  await worker.refundAfterReconciliation("withdraw:expiry");
+  assert.deepEqual(await f.ledger.balance(owner, f.mint), {
+    privateAtoms: "100",
+    reservedAtoms: "0",
+  });
+  assert.equal((await f.ledger.audit())[0]?.balanced, true);
+  assert.equal(
+    (await f.db.pool.query("SELECT count(*)::int n FROM payout_attempts"))
+      .rows[0].n,
+    1,
+  );
+});
