@@ -5,4 +5,5 @@ target/
 .private/
 .env
 *.log
+__pycache__/
 test-ledger/

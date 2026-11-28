@@ -13,6 +13,7 @@ A new payment-specific backend for Solana zer0: wallet authentication, a transac
 | `src/ledger.ts` | Integer balances, balanced journal events and reservations |
 | `src/settlement.ts` | Leased payout jobs, durable signed bytes and receipt reconciliation |
 | `src/vault.ts` | The new vault's wire contract and finalized account verification |
+| `src/deposits.ts` | Receipt observation and failed/expired deposit reconciliation |
 | `src/client.ts` | Browser adapter that checks each review before wallet approval |
 | `src/migration.ts` | Signed, backed snapshots imported into a frozen candidate |
 | `programs/zer0-vault` | New SPL-token custody program with unique deposit/payout receipts |

@@ -346,8 +346,15 @@ export function createApplication(options: ServerOptions) {
             signature = encode58(transaction.signature!);
           await db.atomic(async (tx) => {
             await tx.query(
-              "INSERT INTO pending_deposits(receipt,owner,mint,amount,signature) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
-              [receipt, session.owner, mint, atoms, signature],
+              "INSERT INTO pending_deposits(receipt,owner,mint,amount,signature,blockhash) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+              [
+                receipt,
+                session.owner,
+                mint,
+                atoms,
+                signature,
+                transaction.recentBlockhash,
+              ],
             );
             const recorded = (
               await tx.query(

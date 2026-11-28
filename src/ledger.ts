@@ -349,10 +349,10 @@ export class Ledger {
         owner: row.owner,
         recipient: row.owner,
         amountAtoms: row.amount,
-        status: "submitted",
+        status: row.state === "expired" ? "failed" : row.state,
         createdAt: new Date(row.created_at).toISOString(),
         settlementSignature: null,
-        error: null,
+        error: row.reason,
       })),
     ]
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))

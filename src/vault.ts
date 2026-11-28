@@ -137,9 +137,15 @@ export class VaultClient {
       amount: atoms,
     };
   }
-  async verifiedDeposit(address: string): Promise<Command> {
+  async verifiedDeposit(
+    address: string,
+    minContextSlot?: number,
+  ): Promise<Command> {
     const key = new PublicKey(address);
-    const account = await this.connection.getAccountInfo(key, "finalized");
+    const account = await this.connection.getAccountInfo(key, {
+      commitment: "finalized",
+      minContextSlot,
+    });
     if (!account || !account.owner.equals(this.program) || account.executable)
       throw new Fault(
         "unfinalized_deposit",

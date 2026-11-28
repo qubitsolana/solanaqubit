@@ -11,6 +11,7 @@ import { VaultClient } from "./vault.js";
 import { createApplication } from "./server.js";
 import { SettlementWorker } from "./settlement.js";
 import { TransitSigner } from "./signer.js";
+import { DepositObserver } from "./deposits.js";
 
 function required(key: string): string {
   const value =
@@ -78,6 +79,7 @@ if (action === "migrate") {
       required("VAULT_TOKEN_FILE"),
     );
     const worker = new SettlementWorker(db, ledger, vault, signer);
+    const observer = new DepositObserver(db, ledger, vault);
     const health = async (component: string, healthy: boolean) => {
       await db.pool.query(
         "INSERT INTO runtime_health(component,healthy) VALUES($1,$2) ON CONFLICT(component) DO UPDATE SET healthy=EXCLUDED.healthy,checked_at=now()",
@@ -86,8 +88,7 @@ if (action === "migrate") {
     };
     while (true) {
       try {
-        for (const d of await vault.scanDeposits())
-          await ledger.deposit(d.command, d.receipt);
+        await observer.tick();
         await health("observer", true);
         const mode = (
           await db.pool.query(

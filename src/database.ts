@@ -20,11 +20,22 @@ export class Database {
     });
   }
   async migrate(): Promise<void> {
-    const sql = await readFile(
-      new URL("../../sql/001.sql", import.meta.url),
-      "utf8",
+    const migrations = await Promise.all(
+      [1, 2].map(async (version) => {
+        const sql = await readFile(
+          new URL(
+            `../../sql/${String(version).padStart(3, "0")}.sql`,
+            import.meta.url,
+          ),
+          "utf8",
+        );
+        return {
+          version,
+          sql,
+          checksum: createHash("sha256").update(sql).digest("hex"),
+        };
+      }),
     );
-    const checksum = createHash("sha256").update(sql).digest("hex");
     await this.atomic(async (tx) => {
       await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
         `schema:${this.schema}`,
@@ -33,19 +44,24 @@ export class Database {
       await tx.query(
         "CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY,checksum text NOT NULL)",
       );
-      const applied = await tx.query(
-        "SELECT checksum FROM schema_migrations WHERE version=1",
-      );
-      if (applied.rowCount) {
-        if (applied.rows[0].checksum !== checksum)
-          throw new Error("An applied schema migration was modified");
-        return;
+      for (const { version, sql, checksum } of migrations) {
+        const applied = await tx.query(
+          "SELECT checksum FROM schema_migrations WHERE version=$1",
+          [version],
+        );
+        if (applied.rowCount) {
+          if (applied.rows[0].checksum !== checksum)
+            throw new Error("An applied schema migration was modified");
+          continue;
+        }
+        await tx.query(
+          sql.replace(/^BEGIN;\s*/, "").replace(/COMMIT;\s*$/, ""),
+        );
+        await tx.query(
+          "INSERT INTO schema_migrations(version,checksum) VALUES($1,$2)",
+          [version, checksum],
+        );
       }
-      await tx.query(sql.replace(/^BEGIN;\s*/, "").replace(/COMMIT;\s*$/, ""));
-      await tx.query(
-        "INSERT INTO schema_migrations(version,checksum) VALUES(1,$1)",
-        [checksum],
-      );
     });
   }
   async atomic<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
