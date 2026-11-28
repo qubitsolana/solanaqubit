@@ -10,6 +10,7 @@ import { Database } from "./database.js";
 import { Ledger } from "./ledger.js";
 import { Intents } from "./intents.js";
 import { Fault, wallet } from "./domain.js";
+import { WindowLimiter } from "./rate-limit.js";
 import { VaultClient, tokenAddress, discriminator, encode58 } from "./vault.js";
 
 export type ServerOptions = {
@@ -54,7 +55,9 @@ function send(res: ServerResponse, status: number, value: unknown): void {
 }
 export function createApplication(options: ServerOptions) {
   const { db, ledger, auth, intents, vault, mint } = options;
-  const windows = new Map<string, { start: number; count: number }>();
+  const transportLimit = new WindowLimiter(2400);
+  const loginLimit = new WindowLimiter(30);
+  const walletLimit = new WindowLimiter(240);
   async function writesAllowed() {
     const state = (
       await db.pool.query("SELECT mode FROM deployment_state WHERE singleton")
@@ -115,19 +118,7 @@ export function createApplication(options: ServerOptions) {
         return;
       }
       const ip = req.socket.remoteAddress ?? "unknown";
-      const now = Date.now();
-      let w = windows.get(ip);
-      if (!w || now - w.start > 60000) {
-        if (!w && windows.size >= 10000)
-          throw new Fault("rate_limited", "Too many requests.", 429);
-        w = { start: now, count: 0 };
-        windows.set(ip, w);
-      }
-      if (++w.count > 240)
-        throw new Fault("rate_limited", "Too many requests.", 429);
-      if (windows.size > 10000)
-        for (const [key, value] of windows)
-          if (now - value.start > 60000) windows.delete(key);
+      transportLimit.consume(ip);
       if (
         req.method === "GET" &&
         ["/health", "/v1/zer0/health"].includes(route.pathname)
@@ -175,6 +166,7 @@ export function createApplication(options: ServerOptions) {
         req.method === "POST" &&
         route.pathname === "/auth/wallet-login/challenge"
       ) {
+        loginLimit.consume(ip);
         const b = await body(req);
         return send(res, 200, await auth.challenge(wallet(b.pubkey)));
       }
@@ -182,6 +174,7 @@ export function createApplication(options: ServerOptions) {
         req.method === "POST" &&
         route.pathname === "/auth/wallet-login/verify"
       ) {
+        loginLimit.consume(ip);
         const b = await body(req);
         if (typeof b.nonce !== "string" || typeof b.signature !== "string")
           throw new Fault(
@@ -198,6 +191,7 @@ export function createApplication(options: ServerOptions) {
       if (!token)
         throw new Fault("unauthorized", "Sign in with your wallet.", 401);
       const session = await auth.authenticate(token);
+      walletLimit.consume(session.owner);
       if (req.method === "GET" && route.pathname === "/auth/wallets")
         return send(res, 200, [{ pubkey: session.owner }]);
       if (req.method === "POST" && route.pathname === "/auth/logout") {
