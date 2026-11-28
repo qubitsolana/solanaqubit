@@ -5,13 +5,17 @@ import { Fault } from "./domain.js";
 import type { MessageSigner, PayoutRequest, PreparedPayout } from "./vault.js";
 
 export interface SettlementRail {
-  payoutExists(request: PayoutRequest): Promise<boolean>;
+  payoutExists(
+    request: PayoutRequest,
+    minContextSlot?: number,
+  ): Promise<boolean>;
   prepare(
     request: PayoutRequest,
     signer: MessageSigner,
   ): Promise<PreparedPayout>;
   broadcast(encoded: string): Promise<string>;
   blockHeight(): Promise<number>;
+  finalizedHead(): Promise<{ slot: number; blockHeight: number }>;
 }
 export class SettlementWorker {
   readonly owner = randomUUID();
@@ -158,13 +162,6 @@ export class SettlementWorker {
         amount: job.amount,
         payoutId: job.payout_id,
       };
-      if (await this.rail.payoutExists(request)) {
-        await this.ledger.settle(
-          id,
-          job.signature ?? `receipt:${job.payout_id.toString("hex")}`,
-        );
-        return;
-      }
       const attempts = await this.db.pool.query(
         "SELECT max(last_valid_height)::text height FROM payout_attempts WHERE operation_id=$1",
         [id],
@@ -182,7 +179,28 @@ export class SettlementWorker {
           "Payout expiry evidence is missing. Manual review is required.",
           409,
         );
-      if (maxHeight && (await this.rail.blockHeight()) <= maxHeight)
+      // Pin the receipt lookup to a finalized bank AFTER every signed attempt
+      // expired. Reading a receipt first could miss a payout that lands between
+      // the two RPC calls, and a load-balanced RPC may otherwise serve old state.
+      const head = await this.rail.finalizedHead();
+      if (
+        !Number.isSafeInteger(head.slot) ||
+        !Number.isSafeInteger(head.blockHeight)
+      )
+        throw new Fault(
+          "invalid_finality",
+          "Finalized chain evidence is unavailable.",
+          409,
+        );
+      const paid = await this.rail.payoutExists(request, head.slot);
+      if (paid) {
+        await this.ledger.settle(
+          id,
+          job.signature ?? `receipt:${job.payout_id.toString("hex")}`,
+        );
+        return;
+      }
+      if (maxHeight && head.blockHeight <= maxHeight)
         throw new Fault(
           "uncertain_payout",
           "A signed payout is still valid. It cannot be refunded.",

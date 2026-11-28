@@ -192,10 +192,13 @@ export class VaultClient {
         "Set up the destination token account before requesting a payout.",
       );
   }
-  async payoutExists(p: PayoutRequest): Promise<boolean> {
+  async payoutExists(
+    p: PayoutRequest,
+    minContextSlot?: number,
+  ): Promise<boolean> {
     const account = await this.connection.getAccountInfo(
       this.payoutAddress(p.payoutId),
-      "finalized",
+      { commitment: "finalized", minContextSlot },
     );
     if (!account) return false;
     const d = account.data;
@@ -271,6 +274,15 @@ export class VaultClient {
   }
   async blockHeight(): Promise<number> {
     return this.connection.getBlockHeight("finalized");
+  }
+  async finalizedHead(): Promise<{ slot: number; blockHeight: number }> {
+    const info = await this.connection.getEpochInfo("finalized");
+    if (
+      !Number.isSafeInteger(info.blockHeight) ||
+      !Number.isSafeInteger(info.absoluteSlot)
+    )
+      throw new Error("RPC did not return a valid finalized bank");
+    return { slot: info.absoluteSlot, blockHeight: info.blockHeight! };
   }
 }
 

@@ -45,6 +45,9 @@ test("a payout landing before an RPC timeout settles after restart without a sec
     async blockHeight() {
       return 10;
     },
+    async finalizedHead() {
+      return { slot: 10, blockHeight: 10 };
+    },
   };
   const signer = {
     publicKey: owner,
@@ -111,6 +114,9 @@ test("workers lease a payout exclusively and persist signed bytes before broadca
     async blockHeight() {
       return 10;
     },
+    async finalizedHead() {
+      return { slot: 10, blockHeight: 10 };
+    },
   };
   const signer = {
     publicKey: owner,
@@ -165,6 +171,9 @@ test("a potentially submitted payout is refunded only after finalized expiry and
     async blockHeight() {
       return height;
     },
+    async finalizedHead() {
+      return { slot: height, blockHeight: height };
+    },
   };
   const worker = new SettlementWorker(f.db, f.ledger, rail, {
     publicKey: owner,
@@ -192,4 +201,68 @@ test("a potentially submitted payout is refunded only after finalized expiry and
       .rows[0].n,
     1,
   );
+});
+
+test("refund reconciliation reads receipts at or after the finalized expiry bank", async (t) => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const owner = f.alice.publicKey.toBase58();
+  await f.ledger.deposit(
+    {
+      id: "deposit:finality-race",
+      mint: f.mint,
+      owner,
+      recipient: owner,
+      amount: "100",
+    },
+    "receipt-finality-race",
+  );
+  await f.ledger.withdraw({
+    id: "withdraw:finality-race",
+    mint: f.mint,
+    owner,
+    recipient: owner,
+    amount: "40",
+  });
+  let landed = false;
+  const reads: (number | undefined)[] = [];
+  const rail: SettlementRail = {
+    async payoutExists(_request, minContextSlot) {
+      reads.push(minContextSlot);
+      // An old RPC bank has no receipt, even after the payout landed.
+      return landed && minContextSlot === 150;
+    },
+    async prepare() {
+      return {
+        encoded: "race-wire",
+        signature: "race-signature",
+        lastValidHeight: 100,
+      };
+    },
+    async broadcast() {
+      throw new Error("Lost connection after submission");
+    },
+    async blockHeight() {
+      return 90;
+    },
+    async finalizedHead() {
+      landed = true;
+      return { slot: 150, blockHeight: 101 };
+    },
+  };
+  const worker = new SettlementWorker(f.db, f.ledger, rail, {
+    publicKey: owner,
+    async sign() {
+      return new Uint8Array(64);
+    },
+  });
+  await worker.tick();
+  await worker.refundAfterReconciliation("withdraw:finality-race");
+  assert.deepEqual(reads, [undefined, 150]);
+  assert.deepEqual(await f.ledger.balance(owner, f.mint), {
+    privateAtoms: "60",
+    reservedAtoms: "0",
+  });
+  assert.equal((await f.ledger.operations(owner))[0]?.status, "released");
+  assert.equal((await f.ledger.audit())[0]?.balanced, true);
 });
