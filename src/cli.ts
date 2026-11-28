@@ -12,6 +12,7 @@ import { createApplication } from "./server.js";
 import { SettlementWorker } from "./settlement.js";
 import { TransitSigner } from "./signer.js";
 import { DepositObserver } from "./deposits.js";
+import { reconcileCustody } from "./reconciliation.js";
 
 function required(key: string): string {
   const value =
@@ -101,18 +102,16 @@ if (action === "migrate") {
         )
           await worker.tick();
         await health("settlement", true);
-        const audits = await ledger.audit();
-        let reconciled = audits.every((a) => a.balanced);
-        for (const a of audits) {
+        const reconciled = await reconcileCustody(ledger, async (asset) => {
           const backing = await connection.getTokenAccountBalance(
             (await import("./vault.js")).tokenAddress(
               vault.config,
-              new (await import("@solana/web3.js")).PublicKey(a.mint),
+              new (await import("@solana/web3.js")).PublicKey(asset),
             ),
             "finalized",
           );
-          if (backing.value.amount !== a.backing) reconciled = false;
-        }
+          return backing.value.amount;
+        });
         await health("reconciliation", reconciled);
       } catch {
         for (const component of ["observer", "settlement", "reconciliation"])
