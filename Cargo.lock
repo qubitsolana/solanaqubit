@@ -2987,6 +2987,7 @@ dependencies = [
  "anchor-lang",
  "anchor-spl",
  "bytemuck",
+ "serde_json",
  "solana-ml-dsa",
 ]
 

@@ -15,11 +15,13 @@ import {
 import { quantumFixture } from "./quantum-fixture.js";
 import { RecoveryKey, keyFingerprint } from "../src/quantum/crypto.js";
 import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
+import { address } from "@solana/kit";
 import {
   WITHDRAW,
   RECOVER,
   SOL_ASSET,
   quantumMessage,
+  encodeCommand,
   type QuantumCommand,
 } from "../src/quantum/messages.js";
 import {
@@ -95,6 +97,66 @@ test(
       nextKeyHash: new Uint8Array(32),
       expiresAt: expiry(),
     };
+    const squatter = Keypair.generate();
+    await f.bank.requestAirdrop(squatter.publicKey, 100000000);
+    const preemption = { ...command, nonce: randomBytes(32) };
+    const rightfulProof = vault.proofAddress(keyRecord, preemption.nonce);
+    const squatterProof = PublicKey.findProgramAddressSync(
+      [
+        Buffer.from("proof"),
+        vault.config.toBuffer(),
+        new PublicKey(keyRecord).toBuffer(),
+        squatter.publicKey.toBuffer(),
+        Buffer.from(preemption.nonce),
+      ],
+      vault.program,
+    )[0];
+    assert(!rightfulProof.equals(squatterProof));
+    const squat = async (proofAddress: PublicKey) => {
+      f.bank.expireBlockhash();
+      const transaction = new Transaction({
+        feePayer: squatter.publicKey,
+        recentBlockhash: (await f.bank.getLatestBlockhash()).blockhash,
+      }).add(
+        new TransactionInstruction({
+          programId: vault.program,
+          keys: [
+            { pubkey: squatter.publicKey, isSigner: true, isWritable: true },
+            { pubkey: vault.config, isSigner: false, isWritable: false },
+            {
+              pubkey: new PublicKey(keyRecord),
+              isSigner: false,
+              isWritable: false,
+            },
+            { pubkey: proofAddress, isSigner: false, isWritable: true },
+            {
+              pubkey: SystemProgram.programId,
+              isSigner: false,
+              isWritable: false,
+            },
+          ],
+          data: Buffer.concat([
+            discriminator("global", "start_proof"),
+            encodeCommand({
+              ...preemption,
+              destination: squatter.publicKey.toBase58(),
+            }),
+          ]),
+        }),
+      );
+      transaction.sign(squatter);
+      return f.bank.sendRawTransaction(transaction.serialize());
+    };
+    await assert.rejects(
+      squat(rightfulProof),
+      /ConstraintSeeds|seeds constraint/,
+    );
+    await squat(squatterProof);
+    assert(
+      (await vault.proof(keyRecord, preemption, sign(user, preemption))).equals(
+        rightfulProof,
+      ),
+    );
     await assert.rejects(
       vault.proof(
         keyRecord,
@@ -441,3 +503,41 @@ test(
     operator.destroy();
   },
 );
+
+test("the recovery epoch cannot wrap and a failing recovery leaves its policy unchanged", async () => {
+  const f = await quantumFixture();
+  const stored = f.bank.svm.getAccount(address(f.policy));
+  assert(stored.exists);
+  const data = Buffer.from(stored.data);
+  data.writeBigUInt64LE(0xffffffffffffffffn, 104);
+  // Artificial boundary state: reaching u64::MAX through ordinary recovery
+  // would require more operations than the chain can execute.
+  f.bank.svm.setAccount({ ...stored, data });
+  const command: QuantumCommand = {
+    kind: RECOVER,
+    policy: f.policy,
+    epoch: "18446744073709551615",
+    nonce: randomBytes(32),
+    asset: SOL_ASSET,
+    amount: "0",
+    destination: Keypair.generate().publicKey.toBase58(),
+    nextKey: f.keyRecord,
+    nextKeyHash: keyFingerprint(f.user.publicKey),
+    expiresAt: f.expiry(),
+  };
+  const proof = await f.vault.proof(
+    f.keyRecord,
+    command,
+    f.sign(f.user, command),
+  );
+  await assert.rejects(
+    f.vault.recover(proof, new PublicKey(f.policy), f.keyRecord),
+    /Overflow|Integer overflow/,
+  );
+  const after = await f.vault.policy(f.policy);
+  assert.equal(after.epoch, "18446744073709551615");
+  assert.equal(after.keyRecord, f.keyRecord);
+  assert.equal(after.wallet, f.wallet.publicKey.toBase58());
+  f.user.destroy();
+  f.operator.destroy();
+});

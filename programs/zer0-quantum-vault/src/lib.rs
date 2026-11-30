@@ -6,12 +6,13 @@ use anchor_spl::{
 };
 use solana_ml_dsa::ml_dsa_44::{PreparedVerifyingKey, Signature, VerifyingKey};
 
-declare_id!("8fzJXZMn48p1G2ne5c9YRgxaCcoTa4ZPmPCVpByReC4o");
+include!(concat!(env!("OUT_DIR"), "/program_id.rs"));
 
 const CONTEXT: &[u8] = b"Solana zer0 quantum v1";
 const REGISTER: u8 = 1;
 const WITHDRAW: u8 = 2;
 const RECOVER: u8 = 3;
+const ROTATE_OPERATOR: u8 = 4;
 pub const KEY_SPACE: usize = 8 + 32 + 32 + 8 + 1312 + 20544;
 pub const PROOF_SPACE: usize = 8 + 32 * 3 + 217 + 4 + 2420 + 2;
 
@@ -60,9 +61,14 @@ pub mod zer0_quantum_vault {
         Ok(())
     }
 
-    pub fn initialize(ctx: Context<Initialize>, domain: [u8; 32]) -> Result<()> {
+    pub fn initialize(
+        ctx: Context<Initialize>,
+        domain: [u8; 32],
+        operator_fingerprint: [u8; 32],
+    ) -> Result<()> {
         require!(
-            ctx.accounts.operator_key.load()?.sealed == 1,
+            ctx.accounts.operator_key.load()?.sealed == 1
+                && ctx.accounts.operator_key.load()?.fingerprint == operator_fingerprint,
             QuantumError::UnpreparedKey
         );
         *ctx.accounts.config = QuantumConfig {
@@ -70,6 +76,12 @@ pub mod zer0_quantum_vault {
             operator_key: ctx.accounts.operator_key.key(),
             domain,
             bump: ctx.bumps.config,
+            operator_epoch: 0,
+        };
+        *ctx.accounts.operator_history = OperatorHistory {
+            config: ctx.accounts.config.key(),
+            fingerprint: operator_fingerprint,
+            first_epoch: 0,
         };
         *ctx.accounts.sol_pool = SolPool {
             config: ctx.accounts.config.key(),
@@ -85,7 +97,7 @@ pub mod zer0_quantum_vault {
         );
         check_expiry(command.expires_at)?;
         require!(
-            [REGISTER, WITHDRAW, RECOVER].contains(&command.kind),
+            [REGISTER, WITHDRAW, RECOVER, ROTATE_OPERATOR].contains(&command.kind),
             QuantumError::WrongCommand
         );
         *ctx.accounts.proof = Proof {
@@ -211,6 +223,47 @@ pub mod zer0_quantum_vault {
         policy.epoch = policy.epoch.checked_add(1).ok_or(QuantumError::Overflow)?;
         policy.key_record = ctx.accounts.next_key.key();
         policy.wallet = proof.command.destination;
+        proof.used = true;
+        Ok(())
+    }
+
+    pub fn rotate_operator(ctx: Context<RotateOperator>) -> Result<()> {
+        let proof = &mut ctx.accounts.proof;
+        checked(proof, ctx.accounts.config.key(), ROTATE_OPERATOR)?;
+        let config = &mut ctx.accounts.config;
+        let command = &proof.command;
+        require!(
+            proof.key_record == config.operator_key,
+            QuantumError::WrongKey
+        );
+        require!(
+            command.policy == config.key() && command.epoch == config.operator_epoch,
+            QuantumError::StalePolicy
+        );
+        require!(
+            command.asset == Pubkey::default()
+                && command.amount == 0
+                && command.destination == Pubkey::default(),
+            QuantumError::WrongCommand
+        );
+        let next = ctx.accounts.next_key.load()?;
+        require!(
+            next.sealed == 1
+                && command.next_key == ctx.accounts.next_key.key()
+                && command.next_key_hash == next.fingerprint,
+            QuantumError::WrongKey
+        );
+        let next_epoch = config
+            .operator_epoch
+            .checked_add(1)
+            .ok_or(QuantumError::Overflow)?;
+        *ctx.accounts.operator_history = OperatorHistory {
+            config: config.key(),
+            fingerprint: next.fingerprint,
+            first_epoch: next_epoch,
+        };
+        config.operator_epoch = next_epoch;
+        config.operator_key = ctx.accounts.next_key.key();
         proof.used = true;
         Ok(())
     }
@@ -451,6 +504,13 @@ pub struct QuantumConfig {
     pub operator_key: Pubkey,
     pub domain: [u8; 32],
     pub bump: u8,
+    pub operator_epoch: u64,
+}
+#[account]
+pub struct OperatorHistory {
+    pub config: Pubkey,
+    pub fingerprint: [u8; 32],
+    pub first_epoch: u64,
 }
 #[account]
 pub struct SolPool {
@@ -505,14 +565,30 @@ pub struct PrepareKey<'info> {
     pub key: AccountLoader<'info, QuantumKey>,
 }
 #[derive(Accounts)]
+#[instruction(domain: [u8; 32], operator_fingerprint: [u8; 32])]
 pub struct Initialize<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
     pub operator_key: AccountLoader<'info, QuantumKey>,
-    #[account(init,payer=payer,space=105,seeds=[b"config",payer.key().as_ref()],bump)]
+    #[account(init,payer=payer,space=113,seeds=[b"config",payer.key().as_ref()],bump)]
     pub config: Account<'info, QuantumConfig>,
     #[account(init,payer=payer,space=41,seeds=[b"sol",config.key().as_ref()],bump)]
     pub sol_pool: Account<'info, SolPool>,
+    #[account(init,payer=payer,space=80,seeds=[b"operator-key",config.key().as_ref(),operator_fingerprint.as_ref()],bump)]
+    pub operator_history: Account<'info, OperatorHistory>,
+    pub system_program: Program<'info, System>,
+}
+#[derive(Accounts)]
+pub struct RotateOperator<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(mut)]
+    pub config: Account<'info, QuantumConfig>,
+    #[account(mut)]
+    pub proof: Account<'info, Proof>,
+    pub next_key: AccountLoader<'info, QuantumKey>,
+    #[account(init,payer=payer,space=80,seeds=[b"operator-key",config.key().as_ref(),proof.command.next_key_hash.as_ref()],bump)]
+    pub operator_history: Account<'info, OperatorHistory>,
     pub system_program: Program<'info, System>,
 }
 #[derive(Accounts)]
@@ -522,7 +598,7 @@ pub struct StartProof<'info> {
     pub payer: Signer<'info>,
     pub config: Account<'info, QuantumConfig>,
     pub key: AccountLoader<'info, QuantumKey>,
-    #[account(init,payer=payer,space=PROOF_SPACE,seeds=[b"proof",config.key().as_ref(),key.key().as_ref(),command.nonce.as_ref()],bump)]
+    #[account(init,payer=payer,space=PROOF_SPACE,seeds=[b"proof",config.key().as_ref(),key.key().as_ref(),payer.key().as_ref(),command.nonce.as_ref()],bump)]
     pub proof: Account<'info, Proof>,
     pub system_program: Program<'info, System>,
 }
@@ -667,4 +743,78 @@ pub enum QuantumError {
     Overflow,
     #[msg("Use a regular Solana wallet destination")]
     InvalidDestination,
+}
+
+#[cfg(test)]
+mod verifier_tests {
+    use super::*;
+
+    fn decode_hex(value: &str) -> Vec<u8> {
+        assert_eq!(value.len() % 2, 0);
+        (0..value.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&value[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn immutable_key_account_layout_matches_wire_contract() {
+        assert_eq!(8 + core::mem::size_of::<QuantumKey>(), KEY_SPACE);
+        assert_eq!(core::mem::size_of::<PreparedVerifyingKey>(), 20544);
+        let command = Command {
+            kind: WITHDRAW,
+            policy: Pubkey::default(),
+            epoch: u64::MAX,
+            nonce: [0; 32],
+            asset: Pubkey::default(),
+            amount: u64::MAX,
+            destination: Pubkey::default(),
+            next_key: Pubkey::default(),
+            next_key_hash: [0; 32],
+            expires_at: i64::MAX,
+        };
+        assert_eq!(command.try_to_vec().unwrap().len(), 217);
+    }
+
+    #[test]
+    fn pinned_wycheproof_corpus_matches_compact_and_prepared_verifiers() {
+        let corpus: serde_json::Value =
+            serde_json::from_str(include_str!("../test-vectors/mldsa_44_verify_test.json"))
+                .unwrap();
+        let mut checked = 0;
+        for group in corpus["testGroups"].as_array().unwrap() {
+            let key_bytes = decode_hex(group["publicKey"].as_str().unwrap());
+            let key = VerifyingKey::<false>::from_slice(&key_bytes);
+            for case in group["tests"].as_array().unwrap() {
+                let message = decode_hex(case["msg"].as_str().unwrap());
+                let context = decode_hex(case["ctx"].as_str().unwrap_or(""));
+                let signature_bytes = decode_hex(case["sig"].as_str().unwrap());
+                let signature = Signature::from_slice(&signature_bytes);
+                let expected = case["result"] == "valid";
+                let mut compact = false;
+                let mut prepared = false;
+                if let (Ok(key), Ok(signature)) = (&key, &signature) {
+                    compact = key
+                        .verify_with_context(&message, &context, signature)
+                        .is_ok();
+                    prepared = key
+                        .prepare()
+                        .verify_with_context(&message, &context, signature)
+                        .is_ok();
+                }
+                assert_eq!(
+                    compact, expected,
+                    "compact verifier tcId {}: {}",
+                    case["tcId"], case["comment"]
+                );
+                assert_eq!(
+                    prepared, expected,
+                    "prepared verifier tcId {}: {}",
+                    case["tcId"], case["comment"]
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, corpus["numberOfTests"].as_u64().unwrap());
+    }
 }

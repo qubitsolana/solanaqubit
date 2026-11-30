@@ -26,7 +26,7 @@ import {
   SOL_ASSET,
 } from "./messages.js";
 
-export const QUANTUM_PROGRAM = "8fzJXZMn48p1G2ne5c9YRgxaCcoTa4ZPmPCVpByReC4o";
+export const QUANTUM_PROGRAM = process.env.ZER0_QUANTUM_BUILD_PROGRAM_ID ?? "8fzJXZMn48p1G2ne5c9YRgxaCcoTa4ZPmPCVpByReC4o";
 export const KEY_SPACE = 21936;
 export type SubmitQuantum = (
   instructions: TransactionInstruction[],
@@ -95,6 +95,7 @@ export class QuantumVault {
         Buffer.from("proof"),
         this.config.toBuffer(),
         new PublicKey(key).toBuffer(),
+        this.payer.toBuffer(),
         Buffer.from(nonce),
       ],
       this.program,
@@ -123,18 +124,25 @@ export class QuantumVault {
       this.program,
     )[0];
   }
-  async configuration(): Promise<{ operatorKey: string; domain: Uint8Array }> {
+  operatorHistoryAddress(fingerprint: Uint8Array): PublicKey {
+    if (fingerprint.length !== 32) throw new Error("Invalid operator fingerprint.");
+    return PublicKey.findProgramAddressSync([
+      Buffer.from("operator-key"), this.config.toBuffer(), Buffer.from(fingerprint),
+    ], this.program)[0];
+  }
+  async configuration(): Promise<{ operatorKey: string; domain: Uint8Array; operatorEpoch?: string }> {
     const a = await this.connection.getAccountInfo(this.config, "finalized");
     if (
       !a ||
       !a.owner.equals(this.program) ||
-      a.data.length !== 105 ||
+      a.data.length !== 113 ||
       !a.data.subarray(0, 8).equals(discriminator("account", "QuantumConfig"))
     )
       throw new Error("Quantum vault configuration is not verified.");
     return {
       operatorKey: new PublicKey(a.data.subarray(40, 72)).toBase58(),
       domain: Uint8Array.from(a.data.subarray(72, 104)),
+      operatorEpoch: a.data.readBigUInt64LE(105).toString(),
     };
   }
   async policy(address: string): Promise<QuantumPolicy> {
@@ -264,6 +272,7 @@ export class QuantumVault {
   }
   async initialize(operatorKey: string, domain: Uint8Array): Promise<string> {
     if (domain.length !== 32) throw new Error("Invalid quantum domain.");
+    const fingerprint = keyFingerprint(await this.publicKey(operatorKey));
     return this.submit([
       this.ix(
         "initialize",
@@ -272,11 +281,19 @@ export class QuantumVault {
           m(new PublicKey(operatorKey)),
           m(this.config, true),
           m(this.solPool(), true),
+          m(this.operatorHistoryAddress(fingerprint), true),
           m(SystemProgram.programId),
         ],
-        domain,
+        Buffer.concat([Buffer.from(domain), Buffer.from(fingerprint)]),
       ),
     ]);
+  }
+  async rotateOperator(proof: PublicKey, nextKey: string, nextFingerprint: Uint8Array): Promise<string> {
+    return this.submit([this.ix("rotate_operator", [
+      m(this.payer, true, true), m(this.config, true), m(proof, true),
+      m(new PublicKey(nextKey)), m(this.operatorHistoryAddress(nextFingerprint), true),
+      m(SystemProgram.programId),
+    ])]);
   }
   async proof(
     keyRecord: string,

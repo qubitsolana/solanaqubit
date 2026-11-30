@@ -13,6 +13,8 @@ import {
   type QuantumCommand,
 } from "./messages.js";
 import type { QuantumPolicy, QuantumVault } from "./vault.js";
+import type { QuantumSponsorship } from "./sponsor.js";
+import { isVerifiedQuantumRelease, type QuantumReleaseReport, MAINNET_GENESIS } from "./release-preflight.js";
 
 export type QuantumAsset = { mint: string; symbol: string; decimals: number };
 export type StoredCommand = Omit<QuantumCommand, "nonce" | "nextKeyHash"> & {
@@ -87,21 +89,32 @@ export class QuantumService {
     readonly domain: Uint8Array,
     readonly assets: QuantumAsset[],
     readonly network: string,
+    readonly sponsorship?: QuantumSponsorship,
+    readonly release?: QuantumReleaseReport,
   ) {
     if (!/^(zer0_quantum|test_pq_[a-z0-9_]+)$/.test(db.schema))
       throw new Error("Quantum state requires its own isolated schema.");
-    if (network !== "localnet" && network !== "devnet")
+    if (network !== "localnet" && network !== "devnet" && network !== "mainnet-beta")
       throw new Error(
         "Quantum custody is a non-mainnet candidate pending review.",
       );
     if (domain.length !== 32)
       throw new Error("Quantum domain must contain 32 bytes.");
+    if (network === "mainnet-beta" && (
+      !isVerifiedQuantumRelease(release) || !sponsorship ||
+      release.programId !== vault.program.toBase58() ||
+      release.configId !== vault.config.toBase58() ||
+      release.domain !== Buffer.from(domain).toString("base64") ||
+      Date.now() - Date.parse(release.verifiedAt) > 120_000
+    )) throw new Error("Mainnet requires a freshly verified immutable release and sponsorship controls.");
     this.ledger = new Ledger(db, vault.config.toBase58(), policyIdentity);
   }
   async initialize(): Promise<void> {
     const genesis = await this.vault.connection.getGenesisHash();
-    if (genesis === "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp")
+    if (genesis === MAINNET_GENESIS && this.network !== "mainnet-beta")
       throw new Error("Quantum candidate refuses Solana mainnet.");
+    if (this.network === "mainnet-beta" && (genesis !== MAINNET_GENESIS || !isVerifiedQuantumRelease(this.release)))
+      throw new Error("Quantum release does not match mainnet.");
     if (
       this.network === "devnet" &&
       genesis !== "EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
@@ -121,7 +134,7 @@ export class QuantumService {
   configuration() {
     return {
       enabled: true,
-      stage: "candidate",
+      stage: this.network === "mainnet-beta" ? "live" : "candidate",
       algorithm: "ML-DSA-44",
       programId: this.vault.program.toBase58(),
       configId: this.vault.config.toBase58(),
@@ -346,6 +359,7 @@ export class QuantumService {
             "The account has changed since this request.",
             409,
           );
+        await this.sponsorship?.complete(id);
         return {
           policy: current!.policy,
           wallet: current!.wallet,
@@ -360,6 +374,9 @@ export class QuantumService {
           "The account has already recovered.",
           409,
         );
+      // Reserve operator storage costs only after verifying the user's signature.
+      // Reservations are idempotent and survive crashes and service restarts.
+      await this.sponsorship?.reserve(id, kind);
       if (kind === "recover")
         await this.db.pool.query(
           "INSERT INTO quantum_plan_signers(plan_id,recovery_signer) VALUES($1,$2) ON CONFLICT DO NOTHING",
@@ -392,6 +409,7 @@ export class QuantumService {
         "UPDATE quantum_plans SET completed_at=now(),allocation_secret=$2 WHERE id=$1",
         [id, Buffer.alloc(64)],
       );
+      await this.sponsorship?.complete(id);
       return { policy: state.policy, wallet: state.wallet, epoch: state.epoch };
     });
   }
@@ -435,7 +453,7 @@ export class QuantumService {
       )
         throw new Fault(
           "invalid_signature",
-          "The separate zer0 key is required.",
+          "This recovery key does not match this protected balance. Check your backup or use the replacement key.",
           401,
         );
       const token = randomBytes(32).toString("hex");

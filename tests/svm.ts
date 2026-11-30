@@ -8,7 +8,9 @@ export function svmConnection(program: PublicKey, artifact = "zer0_vault.so") {
   const svm = new LiteSVM();
   svm.addProgramFromFile(
     address(program.toBase58()),
-    fileURLToPath(new URL(`../../target/deploy/${artifact}`, import.meta.url)),
+    artifact === "zer0_quantum_vault.so" && process.env.ZER0_QUANTUM_TEST_ELF
+      ? process.env.ZER0_QUANTUM_TEST_ELF
+      : fileURLToPath(new URL(`../../target/deploy/${artifact}`, import.meta.url)),
   );
   const signatures = new Set<string>();
   const knownAccounts = new Set<string>([program.toBase58()]);

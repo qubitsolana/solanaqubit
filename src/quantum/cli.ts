@@ -2,11 +2,13 @@ import { readFile } from "node:fs/promises";
 import { createPrivateKey, sign } from "node:crypto";
 import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import { Database } from "../database.js";
-import { RecoveryKey } from "./crypto.js";
+import { RemoteQuantumSigner } from "./signer.js";
 import { QuantumVault } from "./vault.js";
 import { QuantumService, type QuantumAsset } from "./service.js";
 import { createQuantumApplication } from "./server.js";
 import { QuantumWorker } from "./worker.js";
+import { QuantumSponsorBudget } from "./sponsor.js";
+import { verifyQuantumRelease, type QuantumReleaseManifest } from "./release-preflight.js";
 
 function required(key: string): string {
   const value = process.env[key];
@@ -15,27 +17,27 @@ function required(key: string): string {
 }
 if (process.argv.includes("--help")) {
   console.log(
-    "Isolated quantum service. Requires ZER0_QUANTUM_* configuration. Mainnet is intentionally disabled in this candidate.",
+    "Isolated quantum service. Mainnet startup requires an immutable release verified through two independent RPC providers and a separate operator signer.",
   );
   process.exit(0);
 }
 if (process.env.ZER0_QUANTUM_ENABLED !== "true")
   throw new Error("Quantum candidate is disabled.");
 const network = required("ZER0_QUANTUM_NETWORK");
-if (network !== "localnet" && network !== "devnet")
-  throw new Error("The quantum candidate cannot run on mainnet.");
+if (!["localnet", "devnet", "mainnet-beta"].includes(network))
+  throw new Error("Unknown quantum network.");
 const schema = required("ZER0_QUANTUM_SCHEMA");
 if (schema !== "zer0_quantum")
   throw new Error("The runtime must use its separate zer0_quantum schema.");
 const url = required("ZER0_QUANTUM_DATABASE_URL"),
-  db = new Database(url, schema, [1, 2, 3]);
+  db = new Database(url, schema, [1, 2, 3, 4]);
 await db.migrate();
 const connection = new Connection(
     required("ZER0_QUANTUM_RPC_URL"),
     "finalized",
   ),
   genesis = await connection.getGenesisHash();
-if (genesis === "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp")
+if (genesis === "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" && network !== "mainnet-beta")
   throw new Error("Quantum candidate refuses mainnet RPC.");
 if (network === "devnet" && genesis !== "EtWTRABZaYq6iMfeYKouRu166VU2xqa1")
   throw new Error("RPC does not match devnet.");
@@ -86,17 +88,45 @@ const vault = new QuantumVault(
 );
 const domain = Buffer.from(required("ZER0_QUANTUM_DOMAIN"), "base64");
 const assets = JSON.parse(required("ZER0_QUANTUM_ASSETS")) as QuantumAsset[];
-const service = new QuantumService(db, vault, domain, assets, network);
-await service.initialize();
-const operator = RecoveryKey.import(
-  (await readFile(required("ZER0_QUANTUM_OPERATOR_FILE"), "utf8")).trim(),
+const release = network === "mainnet-beta" ? await verifyQuantumRelease(
+  JSON.parse(await readFile(required("ZER0_QUANTUM_RELEASE_MANIFEST"), "utf8")) as QuantumReleaseManifest,
+  await readFile(required("ZER0_QUANTUM_RELEASE_BINARY")),
+  [
+    { provider:required("ZER0_QUANTUM_PRIMARY_PROVIDER"), connection },
+    { provider:required("ZER0_QUANTUM_FALLBACK_PROVIDER"), connection:new Connection(required("ZER0_QUANTUM_FALLBACK_RPC_URL"), "finalized") },
+  ],
+) : undefined;
+const sponsorship = new QuantumSponsorBudget(
+  db,
+  BigInt(await connection.getMinimumBalanceForRentExemption(21936)) +
+    BigInt(await connection.getMinimumBalanceForRentExemption(2747)) +
+    BigInt(await connection.getMinimumBalanceForRentExemption(145)) + 5_000_000n,
+  {
+    enroll: BigInt(required("ZER0_QUANTUM_ENROLL_DAILY_BUDGET_LAMPORTS")),
+    recover: BigInt(required("ZER0_QUANTUM_RECOVERY_DAILY_BUDGET_LAMPORTS")),
+  },
+  async () => BigInt(await connection.getBalance(payer.publicKey, "finalized")),
+  BigInt(required("ZER0_QUANTUM_FEE_RESERVE_LAMPORTS")),
 );
-const worker = new QuantumWorker(service, {
-  publicKey: operator.publicKey,
-  async sign(message) {
-    return operator.sign(message);
+const service = new QuantumService(db, vault, domain, assets, network, sponsorship, release);
+await service.initialize();
+if (process.env.ZER0_QUANTUM_OPERATOR_FILE)
+  throw new Error(
+    "The payment runtime does not load an operator seed. Configure the separate quantum signer.",
+  );
+const operatorConfig = await vault.configuration();
+const operator = await RemoteQuantumSigner.connect({
+  socketPath: required("ZER0_QUANTUM_SIGNER_SOCKET"),
+  tokenFile: required("ZER0_QUANTUM_SIGNER_TOKEN_FILE"),
+  publicKey: await vault.publicKey(operatorConfig.operatorKey),
+  profile: {
+    programId: vault.program.toBase58(),
+    configId: vault.config.toBase58(),
+    domain: Buffer.from(domain).toString("base64"),
+    assets: assets.map((asset) => asset.mint),
   },
 });
+const worker = new QuantumWorker(service, operator);
 const server = createQuantumApplication(
   service,
   required("ZER0_QUANTUM_ORIGIN"),
@@ -120,6 +150,5 @@ void loop();
 for (const signal of ["SIGINT", "SIGTERM"])
   process.on(signal, () => {
     stopping = true;
-    operator.destroy();
     server.close(() => void db.close().then(() => process.exit(0)));
   });

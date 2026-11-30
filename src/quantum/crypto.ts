@@ -13,6 +13,20 @@ function equal(a: Uint8Array, b: Uint8Array): boolean {
   return different === 0;
 }
 
+function base64url(bytes: Uint8Array): string {
+  return Buffer.from(bytes)
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+function fromBase64url(value: string): Uint8Array {
+  const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
+  return Uint8Array.from(
+    Buffer.from(base64 + "=".repeat((4 - (base64.length % 4)) % 4), "base64"),
+  );
+}
+
 /** Recovery material stays in the caller's device. Never send it to an API. */
 export class RecoveryKey {
   #seed: Uint8Array;
@@ -49,11 +63,11 @@ export class RecoveryKey {
       !/^[a-f0-9]{16}$/.test(parts[2]!)
     )
       throw new Error("This is not a zer0 recovery key.");
-    const seed = Uint8Array.from(Buffer.from(parts[1]!, "base64url"));
+    const seed = fromBase64url(parts[1]!);
     try {
       if (
         seed.length !== 32 ||
-        Buffer.from(seed).toString("base64url") !== parts[1] ||
+        base64url(seed) !== parts[1] ||
         !equal(sha256(seed).subarray(0, 8), Buffer.from(parts[2]!, "hex"))
       )
         throw new Error("The recovery key checksum does not match.");
@@ -65,7 +79,7 @@ export class RecoveryKey {
 
   export(): string {
     this.assertOpen();
-    return `zer0-pq-v1:${Buffer.from(this.#seed).toString("base64url")}:${Buffer.from(sha256(this.#seed).subarray(0, 8)).toString("hex")}`;
+    return `zer0-pq-v1:${base64url(this.#seed)}:${Buffer.from(sha256(this.#seed).subarray(0, 8)).toString("hex")}`;
   }
 
   sign(message: Uint8Array): Uint8Array {
