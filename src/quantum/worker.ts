@@ -17,7 +17,7 @@ export class QuantumWorker {
     const { db, vault, ledger } = this.service;
     const row = (
       await db.pool.query(
-        "SELECT p.id,o.owner,q.command,q.owner_key_record,q.owner_signature FROM payout_jobs p JOIN operations o USING(id) JOIN quantum_payouts q USING(id) WHERE p.phase IN ('reserved','prepared','submitted') ORDER BY p.updated_at LIMIT 1",
+        "SELECT p.id,o.owner,o.mint,o.recipient,o.amount,q.command,q.owner_key_record,q.owner_signature FROM payout_jobs p JOIN operations o USING(id) JOIN quantum_payouts q USING(id) WHERE p.phase IN ('reserved','prepared','submitted') ORDER BY p.updated_at LIMIT 1",
       )
     ).rows[0];
     if (!row) return false;
@@ -32,15 +32,28 @@ export class QuantumWorker {
       const command = loadCommand(row.command);
       const address = vault.receiptAddress(command.nonce, "out").toBase58();
       try {
+        if (
+          command.policy !== row.owner ||
+          command.asset !== row.mint ||
+          command.destination !== row.recipient ||
+          command.amount !== row.amount
+        )
+          throw new Error(
+            "Payout authorization does not match its reserved ledger operation",
+          );
         const receipt = await vault.findReceipt(address);
         if (receipt) {
           await this.settle(row.id, command, receipt, address);
           return true;
         }
         const state = await vault.policyWithContext(command.policy);
+        const observedEpoch = BigInt(state.policy.epoch);
+        const authorizedEpoch = BigInt(command.epoch);
+        if (observedEpoch < authorizedEpoch)
+          throw new Error("RPC policy predates this withdrawal authorization");
         const clock = await vault.clockWithContext();
         if (
-          state.policy.epoch !== command.epoch ||
+          observedEpoch > authorizedEpoch ||
           BigInt(clock.unixTimestamp) >= BigInt(command.expiresAt)
         ) {
           // An old-epoch/expired payout cannot execute in this bank or later.
@@ -54,7 +67,7 @@ export class QuantumWorker {
             await ledger.refundUnsubmitted(row.id);
             await db.pool.query("UPDATE operations SET reason=$2 WHERE id=$1", [
               row.id,
-              state.policy.epoch !== command.epoch
+              observedEpoch > authorizedEpoch
                 ? "This withdrawal was cancelled by account recovery. Funds remain in your quantum balance."
                 : "This withdrawal expired before settlement. Funds remain in your quantum balance.",
             ]);
