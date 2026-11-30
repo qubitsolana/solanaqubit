@@ -1,0 +1,776 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
+import { Database } from "../database.js";
+import { Ledger } from "../ledger.js";
+import { Fault, amount, wallet } from "../domain.js";
+import { keyFingerprint, verifyQuantum } from "./crypto.js";
+import {
+  REGISTER,
+  RECOVER,
+  WITHDRAW,
+  SOL_ASSET,
+  quantumMessage,
+  type QuantumCommand,
+} from "./messages.js";
+import type { QuantumPolicy, QuantumVault } from "./vault.js";
+
+export type QuantumAsset = { mint: string; symbol: string; decimals: number };
+export type StoredCommand = Omit<QuantumCommand, "nonce" | "nextKeyHash"> & {
+  nonce: string;
+  nextKeyHash: string;
+};
+export const storeCommand = (c: QuantumCommand): StoredCommand => ({
+  ...c,
+  nonce: Buffer.from(c.nonce).toString("base64"),
+  nextKeyHash: Buffer.from(c.nextKeyHash).toString("base64"),
+});
+export const loadCommand = (c: StoredCommand): QuantumCommand => ({
+  ...c,
+  nonce: bytes(c.nonce, 32, "nonce"),
+  nextKeyHash: bytes(c.nextKeyHash, 32, "key fingerprint"),
+});
+export function bytes(value: unknown, length: number, name = "value"): Buffer {
+  if (typeof value !== "string" || value.length > Math.ceil(length / 3) * 4 + 4)
+    throw new Fault("invalid_encoding", `Invalid ${name}.`);
+  const decoded = Buffer.from(value, "base64");
+  if (decoded.length !== length || decoded.toString("base64") !== value)
+    throw new Fault("invalid_encoding", `Invalid ${name}.`);
+  return decoded;
+}
+export function policyIdentity(value: unknown): string {
+  if (typeof value !== "string")
+    throw new Fault("invalid_policy", "Invalid quantum account.");
+  try {
+    const key = new PublicKey(value);
+    if (key.toBase58() !== value) throw new Error();
+    return value;
+  } catch {
+    throw new Fault("invalid_policy", "Invalid quantum account.");
+  }
+}
+export type QuantumRail = Pick<
+  QuantumVault,
+  | "program"
+  | "config"
+  | "payer"
+  | "connection"
+  | "policyAddress"
+  | "createKey"
+  | "publicKey"
+  | "configuration"
+  | "policy"
+  | "proof"
+  | "register"
+  | "recover"
+  | "receipt"
+  | "receiptAddress"
+  | "depositInstruction"
+  | "withdrawInstruction"
+  | "submit"
+  | "findReceipt"
+  | "policyWithContext"
+  | "clockWithContext"
+>;
+export type QuantumSession = {
+  policy: string;
+  wallet: string;
+  epoch: string;
+  keyRecord: string;
+  publicKey: Uint8Array;
+};
+
+export class QuantumService {
+  readonly ledger: Ledger;
+  constructor(
+    readonly db: Database,
+    readonly vault: QuantumRail,
+    readonly domain: Uint8Array,
+    readonly assets: QuantumAsset[],
+    readonly network: string,
+  ) {
+    if (!/^(zer0_quantum|test_pq_[a-z0-9_]+)$/.test(db.schema))
+      throw new Error("Quantum state requires its own isolated schema.");
+    if (network !== "localnet" && network !== "devnet")
+      throw new Error(
+        "Quantum custody is a non-mainnet candidate pending review.",
+      );
+    if (domain.length !== 32)
+      throw new Error("Quantum domain must contain 32 bytes.");
+    this.ledger = new Ledger(db, vault.config.toBase58(), policyIdentity);
+  }
+  async initialize(): Promise<void> {
+    const genesis = await this.vault.connection.getGenesisHash();
+    if (genesis === "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp")
+      throw new Error("Quantum candidate refuses Solana mainnet.");
+    if (
+      this.network === "devnet" &&
+      genesis !== "EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
+    )
+      throw new Error("Quantum RPC does not match devnet.");
+    if (
+      this.network === "localnet" &&
+      genesis === "EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
+    )
+      throw new Error("Quantum local mode cannot use a public chain.");
+    const config = await this.vault.configuration();
+    if (!Buffer.from(config.domain).equals(Buffer.from(this.domain)))
+      throw new Error("Quantum vault domain mismatch.");
+    for (const asset of this.assets)
+      await this.ledger.addAsset(asset.mint, asset.symbol, asset.decimals);
+  }
+  configuration() {
+    return {
+      enabled: true,
+      stage: "candidate",
+      algorithm: "ML-DSA-44",
+      programId: this.vault.program.toBase58(),
+      configId: this.vault.config.toBase58(),
+      domain: Buffer.from(this.domain).toString("base64"),
+      network: this.network,
+      assets: this.assets,
+    };
+  }
+  async lock<T>(policy: string, work: () => Promise<T>): Promise<T> {
+    const connection = await this.db.pool.connect();
+    try {
+      await connection.query(
+        "SELECT pg_advisory_lock(hashtextextended($1,73))",
+        [policy],
+      );
+      return await work();
+    } finally {
+      await connection
+        .query("SELECT pg_advisory_unlock(hashtextextended($1,73))", [policy])
+        .catch(() => {});
+      connection.release();
+    }
+  }
+  async sync(policy: string): Promise<QuantumSession> {
+    policyIdentity(policy);
+    const observation = await this.vault.policyWithContext(policy),
+      state = observation.policy;
+    const publicKey = await this.vault.publicKey(state.keyRecord);
+    await this.db.atomic(async (tx) => {
+      const previous = (
+        await tx.query(
+          "SELECT * FROM quantum_accounts WHERE policy=$1 FOR UPDATE",
+          [policy],
+        )
+      ).rows[0];
+      if (previous && BigInt(previous.epoch) > BigInt(state.epoch))
+        throw new Fault(
+          "stale_rpc",
+          "The RPC returned a state older than the recorded recovery. Retry with a current endpoint.",
+          503,
+        );
+      if (
+        previous &&
+        previous.epoch === state.epoch &&
+        (previous.wallet !== state.wallet ||
+          previous.key_record !== state.keyRecord)
+      )
+        throw new Fault(
+          "conflicting_policy",
+          "Conflicting account state requires reconciliation.",
+          503,
+        );
+      await tx.query(
+        "INSERT INTO quantum_accounts(policy,wallet,key_record,public_key,epoch,observed_slot) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(policy) DO UPDATE SET wallet=EXCLUDED.wallet,key_record=EXCLUDED.key_record,public_key=EXCLUDED.public_key,epoch=EXCLUDED.epoch,observed_slot=GREATEST(quantum_accounts.observed_slot,EXCLUDED.observed_slot),updated_at=now()",
+        [
+          policy,
+          state.wallet,
+          state.keyRecord,
+          Buffer.from(publicKey),
+          state.epoch,
+          observation.slot,
+        ],
+      );
+      await tx.query(
+        "UPDATE quantum_sessions SET revoked_at=COALESCE(revoked_at,now()) WHERE policy=$1 AND epoch<>$2",
+        [policy, state.epoch],
+      );
+    });
+    return {
+      policy,
+      wallet: state.wallet,
+      epoch: state.epoch,
+      keyRecord: state.keyRecord,
+      publicKey,
+    };
+  }
+  private publicPlan(row: any) {
+    const command = row.command as StoredCommand;
+    return {
+      id: row.id,
+      policy: row.policy,
+      keyRecord: command.nextKey,
+      publicKey: Buffer.from(row.public_key).toString("base64"),
+      keyFingerprint: Buffer.from(keyFingerprint(row.public_key)).toString(
+        "base64",
+      ),
+      command,
+      message: Buffer.from(row.message).toString("base64"),
+      expiresAt: new Date(row.expires_at).toISOString(),
+    };
+  }
+  async prepareEnrollment(input: { wallet: unknown; publicKey: unknown }) {
+    const linked = wallet(input.wallet),
+      publicKey = bytes(input.publicKey, 1312, "public key"),
+      allocation = Keypair.generate();
+    const nonce = randomBytes(32),
+      policy = this.vault.policyAddress(nonce).toBase58();
+    const command: QuantumCommand = {
+      kind: REGISTER,
+      policy,
+      epoch: "0",
+      nonce,
+      asset: SOL_ASSET,
+      amount: "0",
+      destination: linked,
+      nextKey: allocation.publicKey.toBase58(),
+      nextKeyHash: keyFingerprint(publicKey),
+      expiresAt: String(Math.floor(Date.now() / 1000) + 600),
+    };
+    return this.insertPlan("enroll", policy, publicKey, allocation, command);
+  }
+  async prepareRecovery(input: {
+    policy: unknown;
+    newWallet: unknown;
+    publicKey: unknown;
+  }) {
+    const policy = policyIdentity(input.policy),
+      linked = wallet(input.newWallet),
+      publicKey = bytes(input.publicKey, 1312, "public key");
+    const state = await this.sync(policy),
+      allocation = Keypair.generate();
+    const command: QuantumCommand = {
+      kind: RECOVER,
+      policy,
+      epoch: state.epoch,
+      nonce: randomBytes(32),
+      asset: SOL_ASSET,
+      amount: "0",
+      destination: linked,
+      nextKey: allocation.publicKey.toBase58(),
+      nextKeyHash: keyFingerprint(publicKey),
+      expiresAt: String(Math.floor(Date.now() / 1000) + 600),
+    };
+    return this.insertPlan("recover", policy, publicKey, allocation, command);
+  }
+  private async insertPlan(
+    kind: string,
+    policy: string,
+    publicKey: Buffer,
+    allocation: Keypair,
+    command: QuantumCommand,
+  ) {
+    const id = randomUUID(),
+      message = quantumMessage(
+        this.vault.program.toBase58(),
+        this.vault.config.toBase58(),
+        this.domain,
+        command,
+      );
+    const row = (
+      await this.db.pool.query(
+        "INSERT INTO quantum_plans(id,kind,policy,public_key,allocation_secret,command,message,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,to_timestamp($8)) RETURNING *",
+        [
+          id,
+          kind,
+          policy,
+          publicKey,
+          Buffer.from(allocation.secretKey),
+          storeCommand(command),
+          message,
+          command.expiresAt,
+        ],
+      )
+    ).rows[0];
+    return this.publicPlan(row);
+  }
+  async completePlan(
+    kind: "enroll" | "recover",
+    id: unknown,
+    signature: unknown,
+  ) {
+    if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id))
+      throw new Fault(
+        "invalid_plan",
+        "Invalid recovery or enrollment request.",
+      );
+    const sig = bytes(signature, 2420, "signature");
+    const row = (
+      await this.db.pool.query(
+        "SELECT * FROM quantum_plans WHERE id=$1 AND kind=$2",
+        [id, kind],
+      )
+    ).rows[0];
+    if (!row)
+      throw new Fault("unknown_plan", "This request was not found.", 404);
+    return this.lock(row.policy, async () => {
+      const command = loadCommand(row.command);
+      let current: QuantumSession | null = null;
+      try {
+        current = await this.sync(row.policy);
+      } catch (error) {
+        if (kind === "recover") throw error;
+      }
+      const signer = kind === "enroll" ? row.public_key : current!.publicKey;
+      const alreadyApplied =
+        current &&
+        current.wallet === command.destination &&
+        current.keyRecord === command.nextKey &&
+        current.epoch ===
+          (BigInt(command.epoch) + (kind === "recover" ? 1n : 0n)).toString();
+      // After successful rotation the prior verifier is retained in the plan for
+      // idempotent retry; a completed response never performs another rotation.
+      const original =
+        kind === "recover"
+          ? (
+              await this.db.pool.query(
+                "SELECT recovery_signer FROM quantum_plan_signers WHERE plan_id=$1",
+                [id],
+              )
+            ).rows[0]?.recovery_signer
+          : null;
+      if (!verifyQuantum(original ?? signer, row.message, sig))
+        throw new Fault(
+          "invalid_signature",
+          "The separate zer0 key did not authorize this request.",
+          401,
+        );
+      if (alreadyApplied || row.completed_at) {
+        if (!alreadyApplied)
+          throw new Fault(
+            "recovery_changed",
+            "The account has changed since this request.",
+            409,
+          );
+        return {
+          policy: current!.policy,
+          wallet: current!.wallet,
+          epoch: current!.epoch,
+        };
+      }
+      if (new Date(row.expires_at).getTime() <= Date.now())
+        throw new Fault("expired_plan", "Prepare this request again.");
+      if (kind === "recover" && current!.epoch !== command.epoch)
+        throw new Fault(
+          "stale_epoch",
+          "The account has already recovered.",
+          409,
+        );
+      if (kind === "recover")
+        await this.db.pool.query(
+          "INSERT INTO quantum_plan_signers(plan_id,recovery_signer) VALUES($1,$2) ON CONFLICT DO NOTHING",
+          [id, Buffer.from(signer)],
+        );
+      const allocation = Keypair.fromSecretKey(row.allocation_secret);
+      await this.vault.createKey(row.public_key, allocation);
+      const proof = await this.vault.proof(
+        kind === "enroll" ? command.nextKey : current!.keyRecord,
+        command,
+        sig,
+      );
+      if (kind === "enroll")
+        await this.vault.register(proof, new PublicKey(row.policy));
+      else
+        await this.vault.recover(
+          proof,
+          new PublicKey(row.policy),
+          command.nextKey,
+        );
+      const state = await this.sync(row.policy);
+      if (
+        state.wallet !== command.destination ||
+        state.keyRecord !== command.nextKey
+      )
+        throw new Error(
+          "The finalized policy does not match the signed request.",
+        );
+      await this.db.pool.query(
+        "UPDATE quantum_plans SET completed_at=now(),allocation_secret=$2 WHERE id=$1",
+        [id, Buffer.alloc(64)],
+      );
+      return { policy: state.policy, wallet: state.wallet, epoch: state.epoch };
+    });
+  }
+  async challenge(policy: unknown) {
+    const state = await this.sync(policyIdentity(policy));
+    const id = randomUUID(),
+      expiresAt = new Date(Date.now() + 300000).toISOString();
+    const review = {
+      purpose: "zer0-quantum-session-v1",
+      programId: this.vault.program.toBase58(),
+      configId: this.vault.config.toBase58(),
+      domain: Buffer.from(this.domain).toString("base64"),
+      policy: state.policy,
+      epoch: state.epoch,
+      id,
+      expiresAt,
+    };
+    const message = Buffer.from(JSON.stringify(review));
+    await this.db.pool.query(
+      "INSERT INTO quantum_challenges(id,policy,epoch,message,expires_at) VALUES($1,$2,$3,$4,$5)",
+      [id, state.policy, state.epoch, message, expiresAt],
+    );
+    return { ...review, message: message.toString("base64"), review };
+  }
+  async login(id: unknown, signature: unknown) {
+    if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id))
+      throw new Fault("invalid_challenge", "Invalid challenge.");
+    const sig = bytes(signature, 2420, "signature"),
+      row = (
+        await this.db.pool.query(
+          "SELECT * FROM quantum_challenges WHERE id=$1",
+          [id],
+        )
+      ).rows[0];
+    if (!row) throw new Fault("invalid_challenge", "Unknown challenge.", 401);
+    return this.lock(row.policy, async () => {
+      const state = await this.sync(row.policy);
+      if (
+        state.epoch !== row.epoch ||
+        !verifyQuantum(state.publicKey, row.message, sig)
+      )
+        throw new Fault(
+          "invalid_signature",
+          "The separate zer0 key is required.",
+          401,
+        );
+      const token = randomBytes(32).toString("hex");
+      await this.db.atomic(async (tx) => {
+        const claimed = await tx.query(
+          "UPDATE quantum_challenges SET consumed_at=now() WHERE id=$1 AND consumed_at IS NULL AND expires_at>now() RETURNING id",
+          [id],
+        );
+        if (!claimed.rowCount)
+          throw new Fault(
+            "expired_challenge",
+            "This challenge expired or was already used.",
+            401,
+          );
+        await tx.query(
+          "INSERT INTO quantum_sessions(token_hash,policy,epoch,expires_at) VALUES($1,$2,$3,now()+interval '1 hour')",
+          [this.tokenHash(token), row.policy, row.epoch],
+        );
+      });
+      return {
+        token,
+        policy: state.policy,
+        wallet: state.wallet,
+        epoch: state.epoch,
+      };
+    });
+  }
+  private tokenHash(token: string) {
+    return createHash("sha256").update(token).digest("hex");
+  }
+  async session(token: unknown): Promise<QuantumSession> {
+    if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token))
+      throw new Fault("unauthorized", "Unlock your separate zer0 key.", 401);
+    const row = (
+      await this.db.pool.query(
+        "SELECT * FROM quantum_sessions WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now()",
+        [this.tokenHash(token)],
+      )
+    ).rows[0];
+    if (!row)
+      throw new Fault("unauthorized", "Unlock your separate zer0 key.", 401);
+    const state = await this.sync(row.policy);
+    if (state.epoch !== row.epoch)
+      throw new Fault(
+        "stale_session",
+        "This session was revoked by recovery.",
+        401,
+      );
+    return state;
+  }
+  async logout(token: string) {
+    await this.db.pool.query(
+      "UPDATE quantum_sessions SET revoked_at=now() WHERE token_hash=$1",
+      [this.tokenHash(token)],
+    );
+  }
+  async account(token: unknown) {
+    const state = await this.session(token);
+    const balances = await Promise.all(
+      this.assets.map(async (asset) => {
+        const b = await this.ledger.balance(state.policy, asset.mint);
+        return {
+          ...asset,
+          availableAtoms: b.privateAtoms,
+          reservedAtoms: b.reservedAtoms,
+        };
+      }),
+    );
+    return {
+      policy: state.policy,
+      wallet: state.wallet,
+      epoch: state.epoch,
+      balances,
+      operations: await this.ledger.operations(state.policy),
+    };
+  }
+  private asset(value: unknown): QuantumAsset {
+    const asset = this.assets.find((a) => a.mint === value);
+    if (!asset)
+      throw new Fault("unsupported_asset", "This asset is not enabled.");
+    return asset;
+  }
+  async prepareIntent(
+    token: unknown,
+    input: {
+      action: unknown;
+      recipient: unknown;
+      asset: unknown;
+      amountAtoms: unknown;
+    },
+  ) {
+    const state = await this.session(token),
+      asset = this.asset(input.asset);
+    amount(input.amountAtoms);
+    if (input.action !== "send" && input.action !== "withdraw")
+      throw new Fault("invalid_action", "Choose transfer or withdrawal.");
+    const recipient =
+      input.action === "send"
+        ? policyIdentity(input.recipient)
+        : wallet(input.recipient);
+    if (input.action === "send") {
+      if (recipient === state.policy)
+        throw new Fault("same_policy", "Choose a different quantum account.");
+      await this.sync(recipient);
+    }
+    const id = randomUUID(),
+      expiresAt = new Date(Date.now() + 300000).toISOString();
+    let payload: any, message: Buffer;
+    if (input.action === "send") {
+      payload = {
+        purpose: "zer0-quantum-send-v1",
+        programId: this.vault.program.toBase58(),
+        configId: this.vault.config.toBase58(),
+        domain: Buffer.from(this.domain).toString("base64"),
+        policy: state.policy,
+        epoch: state.epoch,
+        id,
+        recipient,
+        asset: asset.mint,
+        amountAtoms: input.amountAtoms,
+        expiresAt,
+      };
+      message = Buffer.from(JSON.stringify(payload));
+    } else {
+      const command: QuantumCommand = {
+        kind: WITHDRAW,
+        policy: state.policy,
+        epoch: state.epoch,
+        nonce: randomBytes(32),
+        asset: asset.mint,
+        amount: input.amountAtoms as string,
+        destination: recipient,
+        nextKey: SOL_ASSET,
+        nextKeyHash: new Uint8Array(32),
+        expiresAt: String(Math.floor(Date.parse(expiresAt) / 1000)),
+      };
+      payload = storeCommand(command);
+      message = quantumMessage(
+        this.vault.program.toBase58(),
+        this.vault.config.toBase58(),
+        this.domain,
+        command,
+      );
+    }
+    await this.db.pool.query(
+      "INSERT INTO quantum_intents(id,policy,epoch,action,payload,message,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7)",
+      [
+        id,
+        state.policy,
+        state.epoch,
+        input.action,
+        payload,
+        message,
+        expiresAt,
+      ],
+    );
+    return {
+      id,
+      action: input.action,
+      policy: state.policy,
+      epoch: state.epoch,
+      recipient,
+      asset: asset.mint,
+      amountAtoms: input.amountAtoms,
+      command: input.action === "withdraw" ? payload : undefined,
+      review: input.action === "send" ? payload : undefined,
+      message: message.toString("base64"),
+      expiresAt,
+    };
+  }
+  async executeIntent(token: unknown, id: unknown, signature: unknown) {
+    const state = await this.session(token);
+    if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id))
+      throw new Fault("invalid_intent", "Invalid payment request.");
+    const sig = bytes(signature, 2420, "signature");
+    return this.lock(state.policy, async () => {
+      const current = await this.session(token);
+      return this.db.atomic(async (tx) => {
+        const row = (
+          await tx.query(
+            "SELECT * FROM quantum_intents WHERE id=$1 AND policy=$2 FOR UPDATE",
+            [id, state.policy],
+          )
+        ).rows[0];
+        if (
+          !row ||
+          row.epoch !== current.epoch ||
+          !verifyQuantum(current.publicKey, row.message, sig)
+        )
+          throw new Fault(
+            "invalid_signature",
+            "This payment needs authorization from the current zer0 key.",
+            401,
+          );
+        if (
+          !row.consumed_at &&
+          new Date(row.expires_at).getTime() <= Date.now()
+        )
+          throw new Fault("expired_intent", "Review this payment again.");
+        const p = row.payload,
+          c = {
+            id,
+            owner: state.policy,
+            recipient: row.action === "send" ? p.recipient : p.destination,
+            mint: row.action === "send" ? p.asset : p.asset,
+            amount: row.action === "send" ? p.amountAtoms : p.amount,
+          };
+        const operation =
+          row.action === "send"
+            ? await this.ledger.transfer(c, tx)
+            : await this.ledger.withdraw(c, tx);
+        if (row.action === "withdraw")
+          await tx.query(
+            "INSERT INTO quantum_payouts(id,command,owner_key_record,owner_signature) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+            [id, p, current.keyRecord, sig],
+          );
+        await tx.query(
+          "UPDATE quantum_intents SET consumed_at=COALESCE(consumed_at,now()),operation_id=$2 WHERE id=$1",
+          [id, operation.id],
+        );
+        return { operation };
+      });
+    });
+  }
+  async observeDeposit(receipt: unknown, expectedPolicy?: string) {
+    if (typeof receipt !== "string")
+      throw new Fault("invalid_receipt", "A receipt is required.");
+    const found = await this.vault.receipt(receipt);
+    if (
+      found.direction !== 0 ||
+      (expectedPolicy && found.policy !== expectedPolicy)
+    )
+      throw new Fault(
+        "invalid_receipt",
+        "This deposit belongs to another account.",
+        403,
+      );
+    this.asset(found.asset);
+    await this.sync(found.policy);
+    return {
+      operation: await this.ledger.deposit(
+        {
+          id: `deposit:${receipt}`,
+          owner: found.policy,
+          recipient: found.policy,
+          mint: found.asset,
+          amount: found.amount,
+        },
+        receipt,
+      ),
+    };
+  }
+  async buildDeposit(
+    token: unknown,
+    input: { asset: unknown; amountAtoms: unknown; payer: unknown },
+  ) {
+    const state = await this.session(token),
+      asset = this.asset(input.asset),
+      payer = wallet(input.payer);
+    amount(input.amountAtoms);
+    const nonce = randomBytes(32),
+      block = await this.vault.connection.getLatestBlockhash("finalized");
+    const tx = new Transaction({
+      feePayer: new PublicKey(payer),
+      recentBlockhash: block.blockhash,
+    }).add(
+      this.vault.depositInstruction(
+        state.policy,
+        asset.mint,
+        input.amountAtoms as string,
+        nonce,
+        new PublicKey(payer),
+      ),
+    );
+    return {
+      transaction: tx
+        .serialize({ requireAllSignatures: false, verifySignatures: false })
+        .toString("base64"),
+      receipt: this.vault
+        .receiptAddress(nonce, "in", new PublicKey(payer))
+        .toBase58(),
+      policy: state.policy,
+      asset: asset.mint,
+      amountAtoms: input.amountAtoms,
+    };
+  }
+  async submitDeposit(token: unknown, encoded: unknown) {
+    const state = await this.session(token);
+    if (typeof encoded !== "string" || encoded.length > 1800)
+      throw new Fault("invalid_transaction", "Invalid deposit transaction.");
+    let tx: Transaction;
+    try {
+      tx = Transaction.from(Buffer.from(encoded, "base64"));
+      if (
+        !tx.verifySignatures() ||
+        !tx.feePayer ||
+        tx.instructions.length !== 1
+      )
+        throw new Error();
+    } catch {
+      throw new Fault("invalid_transaction", "A signed deposit is required.");
+    }
+    const instruction = tx.instructions[0]!,
+      data = instruction.data;
+    if (!instruction.programId.equals(this.vault.program) || data.length !== 48)
+      throw new Fault("invalid_transaction", "Invalid quantum deposit.");
+    const nonce = data.subarray(8, 40),
+      value = data.readBigUInt64LE(40).toString();
+    const candidates = this.assets.filter((asset) => {
+      const expected = new Transaction({
+        feePayer: tx.feePayer,
+        recentBlockhash: tx.recentBlockhash,
+      }).add(
+        this.vault.depositInstruction(
+          state.policy,
+          asset.mint,
+          value,
+          nonce,
+          tx.feePayer,
+        ),
+      );
+      return expected.serializeMessage().equals(tx.serializeMessage());
+    });
+    if (candidates.length !== 1)
+      throw new Fault(
+        "invalid_transaction",
+        "The deposit does not match the reviewed account and amount.",
+      );
+    const signature = await this.vault.connection.sendRawTransaction(
+      tx.serialize(),
+      { skipPreflight: false, preflightCommitment: "finalized" },
+    );
+    return {
+      signature,
+      receipt: this.vault.receiptAddress(nonce, "in", tx.feePayer).toBase58(),
+    };
+  }
+}

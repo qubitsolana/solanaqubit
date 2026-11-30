@@ -1,0 +1,163 @@
+import { PublicKey } from "@solana/web3.js";
+import { QuantumService, loadCommand } from "./service.js";
+import { quantumMessage, type QuantumCommand } from "./messages.js";
+import { verifyQuantum } from "./crypto.js";
+
+export interface QuantumOperator {
+  readonly publicKey: Uint8Array;
+  sign(message: Uint8Array): Promise<Uint8Array>;
+}
+
+export class QuantumWorker {
+  constructor(
+    readonly service: QuantumService,
+    readonly signer: QuantumOperator,
+  ) {}
+  async tick(): Promise<boolean> {
+    const { db, vault, ledger } = this.service;
+    const row = (
+      await db.pool.query(
+        "SELECT p.id,o.owner,q.command,q.owner_key_record,q.owner_signature FROM payout_jobs p JOIN operations o USING(id) JOIN quantum_payouts q USING(id) WHERE p.phase IN ('reserved','prepared','submitted') ORDER BY p.updated_at LIMIT 1",
+      )
+    ).rows[0];
+    if (!row) return false;
+    return this.service.lock(row.owner, async () => {
+      const job = (
+        await db.pool.query("SELECT phase FROM payout_jobs WHERE id=$1", [
+          row.id,
+        ])
+      ).rows[0];
+      if (!job || !["reserved", "prepared", "submitted"].includes(job.phase))
+        return true;
+      const command = loadCommand(row.command);
+      const address = vault.receiptAddress(command.nonce, "out").toBase58();
+      try {
+        const receipt = await vault.findReceipt(address);
+        if (receipt) {
+          await this.settle(row.id, command, receipt, address);
+          return true;
+        }
+        const state = await vault.policyWithContext(command.policy);
+        const clock = await vault.clockWithContext();
+        if (
+          state.policy.epoch !== command.epoch ||
+          BigInt(clock.unixTimestamp) >= BigInt(command.expiresAt)
+        ) {
+          // An old-epoch/expired payout cannot execute in this bank or later.
+          // Do not refund against a receipt read from an earlier RPC bank.
+          const settled = await vault.findReceipt(
+            address,
+            Math.max(state.slot, clock.slot),
+          );
+          if (settled) await this.settle(row.id, command, settled, address);
+          else {
+            await ledger.refundUnsubmitted(row.id);
+            await db.pool.query("UPDATE operations SET reason=$2 WHERE id=$1", [
+              row.id,
+              state.policy.epoch !== command.epoch
+                ? "This withdrawal was cancelled by account recovery. Funds remain in your quantum balance."
+                : "This withdrawal expired before settlement. Funds remain in your quantum balance.",
+            ]);
+          }
+          return true;
+        }
+        const config = await vault.configuration(),
+          operatorKey = await vault.publicKey(config.operatorKey);
+        if (
+          !Buffer.from(operatorKey).equals(Buffer.from(this.signer.publicKey))
+        )
+          throw new Error(
+            "Configured quantum operator does not match on-chain key.",
+          );
+        if (state.policy.keyRecord !== row.owner_key_record)
+          throw new Error("Owner key changed without an epoch transition.");
+        const message = quantumMessage(
+          vault.program.toBase58(),
+          vault.config.toBase58(),
+          this.service.domain,
+          command,
+        );
+        const ownerKey = await vault.publicKey(row.owner_key_record);
+        if (!verifyQuantum(ownerKey, message, row.owner_signature))
+          throw new Error("Stored owner authorization is invalid.");
+        const signature = await this.signer.sign(message);
+        if (!verifyQuantum(operatorKey, message, signature))
+          throw new Error(
+            "Operator returned an invalid post-quantum signature.",
+          );
+        const ownerProof = await vault.proof(
+          row.owner_key_record,
+          command,
+          row.owner_signature,
+        );
+        const operatorProof = await vault.proof(
+          config.operatorKey,
+          command,
+          signature,
+        );
+        const publicSignature = await vault.submit([
+          vault.withdrawInstruction(command, ownerProof, operatorProof),
+        ]);
+        await db.pool.query(
+          "UPDATE quantum_payouts SET public_signature=$2 WHERE id=$1",
+          [row.id, publicSignature],
+        );
+        const observed = await vault.findReceipt(address);
+        if (observed)
+          await this.settle(row.id, command, observed, publicSignature);
+      } catch {
+        // Partial proof uploads, transport failures and unknown submission
+        // results never release reserved balances. The nonce stays unchanged.
+        await db.pool.query(
+          "UPDATE operations SET reason='Payout confirmation is unavailable. Your funds remain reserved while the same authorization is reconciled.',updated_at=now() WHERE id=$1 AND state='pending'",
+          [row.id],
+        );
+        await db.pool.query(
+          "UPDATE payout_jobs SET updated_at=now() WHERE id=$1",
+          [row.id],
+        );
+      }
+      return true;
+    });
+  }
+  private async settle(
+    id: string,
+    command: QuantumCommand,
+    receipt: {
+      policy: string;
+      asset: string;
+      amount: string;
+      direction: number;
+      wallet: string;
+    },
+    signature: string,
+  ) {
+    if (
+      receipt.direction !== 1 ||
+      receipt.policy !== command.policy ||
+      receipt.asset !== command.asset ||
+      receipt.amount !== command.amount ||
+      receipt.wallet !== command.destination
+    )
+      throw new Error("Payout receipt does not match its reservation.");
+    await this.service.ledger.settle(id, signature);
+  }
+  async observe(): Promise<void> {
+    const { vault } = this.service;
+    const accounts = await vault.connection.getProgramAccounts(vault.program, {
+      commitment: "finalized",
+      filters: [
+        { dataSize: 177 },
+        { memcmp: { offset: 8, bytes: vault.config.toBase58() } },
+      ],
+    });
+    for (const account of accounts) {
+      if (account.account.data[176] !== 0) continue;
+      const mint = new PublicKey(
+        account.account.data.subarray(104, 136),
+      ).toBase58();
+      if (!this.service.assets.some((a) => a.mint === mint)) continue;
+      await this.service.observeDeposit(account.pubkey.toBase58());
+    }
+  }
+}

@@ -22,12 +22,13 @@ This does not embed the Private Channels runtime or import its crates. It uses s
 
 ## Local verification
 
-Requirements: Node 24+, Docker, and `cargo build-sbf` for the program build.
+Requirements: Node 24+, Docker, and Agave 4.2.0's `cargo build-sbf` for the program builds.
 
 ```sh
 npm ci --ignore-scripts
 docker compose -p solana0-independent up -d --wait
-cargo build-sbf --manifest-path programs/zer0-vault/Cargo.toml --sbf-out-dir target/deploy
+cargo build-sbf --tools-version v1.54 --manifest-path programs/zer0-vault/Cargo.toml --sbf-out-dir target/deploy -- --locked
+cargo build-sbf --tools-version v1.54 --arch v3 --manifest-path programs/zer0-quantum-vault/Cargo.toml --sbf-out-dir target/deploy -- --locked
 npm test
 ```
 
@@ -46,3 +47,7 @@ The program currently supports standard SPL Token assets. The live product's cur
 ## Cutover
 
 See [migration and rollback](docs/CUTOVER.md). Building this code does not migrate existing balances. Never point the live app at an empty candidate ledger, and never enable both ledgers to spend the same funds.
+
+## Independent-key recovery candidate
+
+[Quantum custody and recovery](docs/QUANTUM.md) adds a separate ML-DSA key, on-chain owner/operator authorization, and recovery to a new wallet with old-key revocation. It uses a separate ledger schema, API and opt-in frontend route. It is not enabled on the live service and does not automatically protect or migrate existing balances.

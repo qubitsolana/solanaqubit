@@ -30,8 +30,9 @@ export class Ledger {
   constructor(
     readonly db: Database,
     readonly treasury: string,
+    readonly validateIdentity: (value: unknown) => string = wallet,
   ) {
-    wallet(treasury);
+    validateIdentity(treasury);
   }
   async addAsset(
     mint: string,
@@ -57,8 +58,8 @@ export class Ledger {
     kind: string,
   ): Promise<Operation | null> {
     identifier(c.id);
-    wallet(c.owner);
-    wallet(c.recipient);
+    this.validateIdentity(c.owner);
+    this.validateIdentity(c.recipient);
     amount(c.amount);
     if (kind !== "withdraw" && c.fee && c.fee !== "0")
       throw new Fault("invalid_fee", "Only withdrawals may charge a fee.");

@@ -1,0 +1,220 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
+import {
+  RecoveryKey,
+  keyFingerprint,
+  verifyQuantum,
+} from "../src/quantum/crypto.js";
+import {
+  QuantumClient,
+  type QuantumConfig,
+  type QuantumTransport,
+} from "../src/quantum/client.js";
+import {
+  RECOVER,
+  SOL_ASSET,
+  quantumMessage,
+  commandJson,
+  toBase64,
+} from "../src/quantum/messages.js";
+import { QuantumVault } from "../src/quantum/vault.js";
+import type { Connection } from "@solana/web3.js";
+
+const keyAddress = () => Keypair.generate().publicKey.toBase58();
+function settings(): QuantumConfig {
+  return {
+    programId: keyAddress(),
+    configId: keyAddress(),
+    domain: toBase64(randomBytes(32)),
+    network: "localnet",
+    assets: [{ mint: SOL_ASSET, symbol: "SOL", decimals: 9 }],
+  };
+}
+
+test("recovery key is independent, survives backup import, rejects corruption and stops signing after lock", () => {
+  const key = RecoveryKey.generate(),
+    exported = key.export(),
+    restored = RecoveryKey.import(exported),
+    message = randomBytes(100);
+  assert.deepEqual(key.publicKey, restored.publicKey);
+  assert(verifyQuantum(key.publicKey, message, restored.sign(message)));
+  assert(
+    !verifyQuantum(key.publicKey, randomBytes(100), restored.sign(message)),
+  );
+  assert(!JSON.stringify(key).includes(exported));
+  assert.throws(() => RecoveryKey.import(exported + "x"));
+  assert.throws(() =>
+    RecoveryKey.import(
+      exported.replace(/.$/, exported.endsWith("0") ? "1" : "0"),
+    ),
+  );
+  const copied = key.publicKey;
+  copied.fill(0);
+  assert(verifyQuantum(key.publicKey, message, key.sign(message)));
+  key.destroy();
+  restored.destroy();
+  assert.throws(() => key.sign(message), /locked/);
+});
+
+test("recovery client rejects a substituted destination or new public-key fingerprint before signing", async () => {
+  for (const substitution of ["destination", "fingerprint"]) {
+    const config = settings(),
+      oldKey = RecoveryKey.generate(),
+      next = RecoveryKey.generate(),
+      policy = keyAddress(),
+      newWallet = keyAddress(),
+      record = keyAddress();
+    let signatures = 0;
+    const actual = oldKey.sign.bind(oldKey);
+    oldKey.sign = (m) => {
+      signatures++;
+      return actual(m);
+    };
+    const command = {
+      kind: RECOVER,
+      policy,
+      epoch: "7",
+      nonce: randomBytes(32),
+      asset: SOL_ASSET,
+      amount: "0",
+      destination: substitution === "destination" ? keyAddress() : newWallet,
+      nextKey: record,
+      nextKeyHash:
+        substitution === "fingerprint"
+          ? randomBytes(32)
+          : keyFingerprint(next.publicKey),
+      expiresAt: String(Math.floor(Date.now() / 1000) + 300),
+    };
+    const transport: QuantumTransport = async <T>() =>
+      ({
+        id: "12345678-1234-1234-1234-123456789abc",
+        policy,
+        keyRecord: record,
+        publicKey: toBase64(next.publicKey),
+        keyFingerprint: toBase64(keyFingerprint(next.publicKey)),
+        command: commandJson(command),
+        message: toBase64(
+          quantumMessage(
+            config.programId,
+            config.configId,
+            Buffer.from(config.domain, "base64"),
+            command,
+          ),
+        ),
+        expiresAt: command.expiresAt,
+      }) as T;
+    const client = new QuantumClient(config, transport);
+    await assert.rejects(
+      client.recover(oldKey, policy, newWallet, next),
+      /changed/,
+    );
+    assert.equal(signatures, 0);
+    oldKey.destroy();
+    next.destroy();
+  }
+});
+
+test("an altered quantum login challenge never receives a recovery-key signature", async () => {
+  const config = settings(),
+    key = RecoveryKey.generate(),
+    policy = keyAddress();
+  let signatures = 0;
+  key.sign = () => {
+    signatures++;
+    return new Uint8Array(2420);
+  };
+  const expiresAt = new Date(Date.now() + 300000).toISOString();
+  const transport: QuantumTransport = async <T>() =>
+    ({
+      id: "12345678-1234-1234-1234-123456789abc",
+      policy,
+      epoch: "1",
+      expiresAt,
+      message: toBase64(new TextEncoder().encode("Sign a withdrawal instead")),
+    }) as T;
+  await assert.rejects(
+    new QuantumClient(config, transport).signIn(key, policy),
+    /does not match/,
+  );
+  assert.equal(signatures, 0);
+  key.destroy();
+});
+
+test("a wallet cannot mutate the reviewed quantum deposit in place", async () => {
+  const config = settings(),
+    key = RecoveryKey.generate(),
+    policy = keyAddress(),
+    wallet = Keypair.generate(),
+    id = "12345678-1234-1234-1234-123456789abc";
+  const expiresAt = new Date(Date.now() + 300000).toISOString();
+  let submitted = false;
+  const vault = new QuantumVault(
+    {} as Connection,
+    config.programId,
+    config.configId,
+    wallet.publicKey.toBase58(),
+    async () => "",
+  );
+  const nonce = randomBytes(32),
+    ix = vault.depositInstruction(
+      policy,
+      SOL_ASSET,
+      "10",
+      nonce,
+      wallet.publicKey,
+    );
+  const tx = new Transaction({
+    feePayer: wallet.publicKey,
+    recentBlockhash: keyAddress(),
+  }).add(ix);
+  const transport: QuantumTransport = async <T>(path: string) => {
+    if (path === "/v3/auth/challenge")
+      return {
+        id,
+        epoch: "1",
+        expiresAt,
+        message: toBase64(
+          new TextEncoder().encode(
+            JSON.stringify({
+              purpose: "zer0-quantum-session-v1",
+              programId: config.programId,
+              configId: config.configId,
+              domain: config.domain,
+              policy,
+              epoch: "1",
+              id,
+              expiresAt,
+            }),
+          ),
+        ),
+      } as T;
+    if (path === "/v3/auth/verify")
+      return { policy, wallet: wallet.publicKey.toBase58(), epoch: "1" } as T;
+    if (path === "/v3/deposits/build")
+      return {
+        transaction: tx
+          .serialize({ requireAllSignatures: false, verifySignatures: false })
+          .toString("base64"),
+        receipt: vault.receiptAddress(nonce, "in", wallet.publicKey).toBase58(),
+      } as T;
+    submitted = true;
+    throw new Error("Unexpected submission");
+  };
+  const client = new QuantumClient(config, transport);
+  await client.signIn(key, policy);
+  await assert.rejects(
+    client.deposit(SOL_ASSET, "10", {
+      address: () => wallet.publicKey.toBase58(),
+      async signTransaction(transaction) {
+        transaction.instructions[0]!.data[40] = 11;
+        transaction.sign(wallet);
+        return transaction;
+      },
+    }),
+    /changed/,
+  );
+  assert.equal(submitted, false);
+  key.destroy();
+});

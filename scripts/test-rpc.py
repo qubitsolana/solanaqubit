@@ -8,7 +8,7 @@ for k in ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all
 private=root/'.private'
 private.mkdir(parents=True,exist_ok=True)
 log=(private/'supervised-validator.log').open('wb')
-args=[os.environ.get('SOLANA_TEST_VALIDATOR','solana-test-validator'),'--reset','--ledger',str(root/'.private/supervised-ledger'),'--rpc-port','18991','--faucet-port','18993','--gossip-port','18994','--dynamic-port-range','19000-19050','--bind-address','127.0.0.1','--bpf-program','B6cPFKXvUfofqHcjGQo3mfpw54RYwpyr2EdQUudKL8Ut',str(root/'target/deploy/zer0_vault.so'),'--log']
+args=[os.environ.get('SOLANA_TEST_VALIDATOR','solana-test-validator'),'--reset','--ledger',str(root/'.private/supervised-ledger'),'--rpc-port','18991','--faucet-port','18993','--gossip-port','18994','--dynamic-port-range','19000-19050','--bind-address','127.0.0.1','--bpf-program','B6cPFKXvUfofqHcjGQo3mfpw54RYwpyr2EdQUudKL8Ut',str(root/'target/deploy/zer0_vault.so'),'--bpf-program','8fzJXZMn48p1G2ne5c9YRgxaCcoTa4ZPmPCVpByReC4o',str(root/'target/deploy/zer0_quantum_vault.so'),'--log']
 p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=log,stderr=log,env=env)
 try:
  ready=False
@@ -22,7 +22,7 @@ try:
   time.sleep(.4)
  if not ready:raise RuntimeError('Validator did not become ready')
  print('Validator ready; starting RPC integration check.',flush=True)
- result=subprocess.run(['npm','run','test:rpc'],timeout=180,env=env)
+ result=subprocess.run(['npm','run','test:rpc'],timeout=420,env=env)
  raise SystemExit(result.returncode)
 finally:
  p.terminate()

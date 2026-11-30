@@ -9,6 +9,7 @@ export class Database {
   constructor(
     url: string,
     readonly schema = "zer0",
+    readonly migrationVersions: readonly number[] = [1, 2],
   ) {
     if (!/^[a-z][a-z0-9_]*$/.test(schema)) throw new Error("Invalid schema");
     this.pool = new Pool({
@@ -21,7 +22,9 @@ export class Database {
   }
   async migrate(): Promise<void> {
     const migrations = await Promise.all(
-      [1, 2].map(async (version) => {
+      this.migrationVersions.map(async (version) => {
+        if (!Number.isInteger(version) || version < 1 || version > 999)
+          throw new Error("Invalid migration version");
         const sql = await readFile(
           new URL(
             `../../sql/${String(version).padStart(3, "0")}.sql`,
