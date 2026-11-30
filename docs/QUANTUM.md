@@ -20,7 +20,7 @@ ML-DSA public keys and signatures are larger than a legacy Solana transaction. P
 
 Private transfers remain in the transactional PostgreSQL ledger and require the sender's independent-key signature. Protected internal recipients must have their own enrolled policy. A public payout to an ordinary wallet leaves this protection once the funds arrive there.
 
-The operator still controls ledger execution and availability. This is not a permissionless escape system or a claim that the operator cannot censor a withdrawal. Native SOL and classic SPL Token custody are implemented; Token-2022 extensions require separate review and are not silently accepted as supported assets.
+The operator still controls ledger execution and availability. The pooled vault does not prove each account's balance on-chain: a malicious operator holding its post-quantum key could authorize a fraudulent allocation and withdraw to an account it controls. The separate user key protects against compromise of the ordinary Solana wallet; it does not remove this operator trust. This is not a permissionless escape system or a claim that the operator cannot censor a withdrawal. Native SOL and classic SPL Token custody are implemented; Token-2022 extensions require separate review and are not silently accepted as supported assets.
 
 ## Cryptography and dependencies
 
