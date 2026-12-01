@@ -25,6 +25,9 @@ import type { Connection } from "@solana/web3.js";
 const keyAddress = () => Keypair.generate().publicKey.toBase58();
 function settings(): QuantumConfig {
   return {
+    protocolVersion: 1,
+    signatureSuite: "ml-dsa-44",
+    algorithm: "ML-DSA-44",
     programId: keyAddress(),
     configId: keyAddress(),
     domain: toBase64(randomBytes(32)),

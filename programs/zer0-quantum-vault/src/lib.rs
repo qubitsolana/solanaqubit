@@ -13,6 +13,7 @@ const REGISTER: u8 = 1;
 const WITHDRAW: u8 = 2;
 const RECOVER: u8 = 3;
 const ROTATE_OPERATOR: u8 = 4;
+const MIGRATE: u8 = 5;
 pub const KEY_SPACE: usize = 8 + 32 + 32 + 8 + 1312 + 20544;
 pub const PROOF_SPACE: usize = 8 + 32 * 3 + 217 + 4 + 2420 + 2;
 
@@ -97,7 +98,7 @@ pub mod zer0_quantum_vault {
         );
         check_expiry(command.expires_at)?;
         require!(
-            [REGISTER, WITHDRAW, RECOVER, ROTATE_OPERATOR].contains(&command.kind),
+            [REGISTER, WITHDRAW, RECOVER, ROTATE_OPERATOR, MIGRATE].contains(&command.kind),
             QuantumError::WrongCommand
         );
         *ctx.accounts.proof = Proof {
@@ -411,6 +412,219 @@ pub mod zer0_quantum_vault {
         ctx.accounts.operator_proof.used = true;
         Ok(())
     }
+
+    pub fn migrate_sol(ctx: Context<MigrateSol>, target: MigrationTarget) -> Result<()> {
+        migration_authorization(
+            &ctx.accounts.owner_proof,
+            &ctx.accounts.operator_proof,
+            &ctx.accounts.config,
+            ctx.accounts.config.key(),
+            &ctx.accounts.policy,
+            ctx.accounts.policy.key(),
+            &target,
+        )?;
+        validate_migration_target(
+            &target,
+            &ctx.accounts.target_program,
+            &ctx.accounts.target_program_data,
+            &ctx.accounts.target_config,
+            &ctx.accounts.target_policy,
+        )?;
+        let cmd = &ctx.accounts.owner_proof.command;
+        let (expected, _) =
+            Pubkey::find_program_address(&[b"sol", target.config.as_ref()], &target.program);
+        require!(
+            cmd.asset == Pubkey::default()
+                && target.vault == expected
+                && target.vault == ctx.accounts.destination.key()
+                && *ctx.accounts.destination.owner == target.program
+                && !ctx.accounts.destination.executable,
+            QuantumError::WrongMigrationTarget
+        );
+        let pool = ctx.accounts.sol_pool.to_account_info();
+        let remaining = pool
+            .lamports()
+            .checked_sub(cmd.amount)
+            .ok_or(QuantumError::InsufficientFunds)?;
+        require!(
+            remaining >= Rent::get()?.minimum_balance(pool.data_len()),
+            QuantumError::InsufficientFunds
+        );
+        let destination_balance = ctx
+            .accounts
+            .destination
+            .lamports()
+            .checked_add(cmd.amount)
+            .ok_or(QuantumError::Overflow)?;
+        **pool.try_borrow_mut_lamports()? = remaining;
+        **ctx.accounts.destination.try_borrow_mut_lamports()? = destination_balance;
+        **ctx.accounts.receipt = MigrationReceipt {
+            config: ctx.accounts.config.key(),
+            policy: ctx.accounts.policy.key(),
+            nonce: cmd.nonce,
+            asset: cmd.asset,
+            amount: cmd.amount,
+            target,
+        };
+        ctx.accounts.owner_proof.used = true;
+        ctx.accounts.operator_proof.used = true;
+        Ok(())
+    }
+
+    pub fn migrate_token(ctx: Context<MigrateToken>, target: MigrationTarget) -> Result<()> {
+        migration_authorization(
+            &ctx.accounts.owner_proof,
+            &ctx.accounts.operator_proof,
+            &ctx.accounts.config,
+            ctx.accounts.config.key(),
+            &ctx.accounts.policy,
+            ctx.accounts.policy.key(),
+            &target,
+        )?;
+        validate_migration_target(
+            &target,
+            &ctx.accounts.target_program,
+            &ctx.accounts.target_program_data,
+            &ctx.accounts.target_config,
+            &ctx.accounts.target_policy,
+        )?;
+        let cmd = &ctx.accounts.owner_proof.command;
+        require!(
+            cmd.asset == ctx.accounts.mint.key() && target.vault == ctx.accounts.destination.key(),
+            QuantumError::WrongMigrationTarget
+        );
+        let seed = ctx.accounts.config.seed;
+        let bump = [ctx.accounts.config.bump];
+        let seeds: &[&[u8]] = &[b"config", seed.as_ref(), &bump];
+        token::transfer_checked(
+            CpiContext::new_with_signer(
+                ctx.accounts.token_program.to_account_info(),
+                TransferChecked {
+                    from: ctx.accounts.vault.to_account_info(),
+                    mint: ctx.accounts.mint.to_account_info(),
+                    to: ctx.accounts.destination.to_account_info(),
+                    authority: ctx.accounts.config.to_account_info(),
+                },
+                &[seeds],
+            ),
+            cmd.amount,
+            ctx.accounts.mint.decimals,
+        )?;
+        **ctx.accounts.receipt = MigrationReceipt {
+            config: ctx.accounts.config.key(),
+            policy: ctx.accounts.policy.key(),
+            nonce: cmd.nonce,
+            asset: cmd.asset,
+            amount: cmd.amount,
+            target,
+        };
+        ctx.accounts.owner_proof.used = true;
+        ctx.accounts.operator_proof.used = true;
+        Ok(())
+    }
+}
+
+fn migration_authorization(
+    owner: &Proof,
+    operator: &Proof,
+    config: &QuantumConfig,
+    config_key: Pubkey,
+    policy: &QuantumPolicy,
+    policy_key: Pubkey,
+    target: &MigrationTarget,
+) -> Result<()> {
+    checked(owner, config_key, MIGRATE)?;
+    checked(operator, config_key, MIGRATE)?;
+    require!(
+        owner.command == operator.command
+            && owner.command.policy == policy_key
+            && owner.command.epoch == policy.epoch,
+        QuantumError::StalePolicy
+    );
+    require!(
+        owner.key_record == policy.key_record && operator.key_record == config.operator_key,
+        QuantumError::WrongKey
+    );
+    require!(
+        target.program != crate::ID
+            && target.protocol_version >= 2
+            && target.suite_id > 0
+            && target.key_fingerprint != [0; 32]
+            && target.code_len > 0,
+        QuantumError::WrongMigrationTarget
+    );
+    let command = &owner.command;
+    require!(
+        command.amount > 0
+            && command.destination == target.vault
+            && command.next_key == target.program
+            && command.next_key_hash == hash(&target.try_to_vec()?).to_bytes(),
+        QuantumError::WrongMigrationTarget
+    );
+    Ok(())
+}
+
+// A source vault does not decide which future algorithm is safe. The owner pins
+// the reviewed target code, state and key fingerprint in the signed command.
+// No administrator can replace a verifier or redirect an approved migration.
+fn validate_migration_target(
+    target: &MigrationTarget,
+    program: &AccountInfo,
+    program_data: &AccountInfo,
+    config: &AccountInfo,
+    policy: &AccountInfo,
+) -> Result<()> {
+    let loader = anchor_lang::solana_program::bpf_loader_upgradeable::ID;
+    let (data_address, _) = Pubkey::find_program_address(&[target.program.as_ref()], &loader);
+    require!(
+        program.key() == target.program
+            && program.executable
+            && *program.owner == loader
+            && program_data.key() == data_address
+            && *program_data.owner == loader
+            && !program_data.executable
+            && config.key() == target.config
+            && policy.key() == target.policy
+            && *config.owner == target.program
+            && *policy.owner == target.program
+            && !config.executable
+            && !policy.executable
+            && config.data_len() <= 65536
+            && policy.data_len() <= 65536,
+        QuantumError::WrongMigrationTarget
+    );
+    let program_bytes = program.try_borrow_data()?;
+    require!(
+        program_bytes.len() == 36
+            && program_bytes[..4] == 2u32.to_le_bytes()
+            && program_bytes[4..] == data_address.to_bytes(),
+        QuantumError::WrongMigrationTarget
+    );
+    let code = program_data.try_borrow_data()?;
+    let end = 45usize
+        .checked_add(target.code_len as usize)
+        .ok_or(QuantumError::Overflow)?;
+    require!(
+        code.len() >= end
+            && code[..4] == 3u32.to_le_bytes()
+            && code[12] == 0
+            && code[end..].iter().all(|byte| *byte == 0)
+            && hash(&code[45..end]).to_bytes() == target.code_hash,
+        QuantumError::WrongMigrationTarget
+    );
+    let config_bytes = config.try_borrow_data()?;
+    let policy_bytes = policy.try_borrow_data()?;
+    let state = anchor_lang::solana_program::hash::hashv(&[
+        b"Solana zer0 migration target state v1",
+        &hash(&config_bytes).to_bytes(),
+        &hash(&policy_bytes).to_bytes(),
+    ])
+    .to_bytes();
+    require!(
+        state == target.state_hash,
+        QuantumError::WrongMigrationTarget
+    );
+    Ok(())
 }
 
 fn check_expiry(expires: i64) -> Result<()> {
@@ -545,6 +759,87 @@ pub struct Receipt {
     pub wallet: Pubkey,
     pub amount: u64,
     pub direction: u8,
+}
+#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+pub struct MigrationTarget {
+    pub program: Pubkey,
+    pub config: Pubkey,
+    pub policy: Pubkey,
+    pub vault: Pubkey,
+    pub code_hash: [u8; 32],
+    pub state_hash: [u8; 32],
+    pub key_fingerprint: [u8; 32],
+    pub code_len: u32,
+    pub protocol_version: u16,
+    pub suite_id: u16,
+}
+#[account]
+pub struct MigrationReceipt {
+    pub config: Pubkey,
+    pub policy: Pubkey,
+    pub nonce: [u8; 32],
+    pub asset: Pubkey,
+    pub amount: u64,
+    pub target: MigrationTarget,
+}
+
+#[derive(Accounts)]
+pub struct MigrateSol<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    pub config: Account<'info, QuantumConfig>,
+    #[account(has_one=config)]
+    pub policy: Account<'info, QuantumPolicy>,
+    #[account(mut)]
+    pub owner_proof: Account<'info, Proof>,
+    #[account(mut)]
+    pub operator_proof: Account<'info, Proof>,
+    #[account(mut,seeds=[b"sol",config.key().as_ref()],bump=sol_pool.bump,has_one=config)]
+    pub sol_pool: Account<'info, SolPool>,
+    /// CHECK: exact immutable program and byte hash checked before transfer.
+    pub target_program: UncheckedAccount<'info>,
+    /// CHECK: canonical loader state and immutable authority checked before transfer.
+    pub target_program_data: UncheckedAccount<'info>,
+    /// CHECK: target-owned state is hashed into the owner's approval.
+    pub target_config: UncheckedAccount<'info>,
+    /// CHECK: target-owned policy state is hashed into the owner's approval.
+    pub target_policy: UncheckedAccount<'info>,
+    /// CHECK: exact canonical target SOL pool checked before transfer.
+    #[account(mut)]
+    pub destination: UncheckedAccount<'info>,
+    #[account(init,payer=payer,space=376,seeds=[b"out",config.key().as_ref(),owner_proof.command.nonce.as_ref()],bump)]
+    pub receipt: Box<Account<'info, MigrationReceipt>>,
+    pub system_program: Program<'info, System>,
+}
+#[derive(Accounts)]
+pub struct MigrateToken<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(seeds=[b"config",config.seed.as_ref()],bump=config.bump)]
+    pub config: Account<'info, QuantumConfig>,
+    #[account(has_one=config)]
+    pub policy: Account<'info, QuantumPolicy>,
+    #[account(mut)]
+    pub owner_proof: Account<'info, Proof>,
+    #[account(mut)]
+    pub operator_proof: Account<'info, Proof>,
+    pub mint: Account<'info, Mint>,
+    #[account(mut,associated_token::mint=mint,associated_token::authority=config)]
+    pub vault: Account<'info, TokenAccount>,
+    /// CHECK: exact immutable program and byte hash checked before transfer.
+    pub target_program: UncheckedAccount<'info>,
+    /// CHECK: canonical loader state and immutable authority checked before transfer.
+    pub target_program_data: UncheckedAccount<'info>,
+    /// CHECK: target-owned state is hashed into the owner's approval.
+    pub target_config: UncheckedAccount<'info>,
+    /// CHECK: target-owned policy state is hashed into the owner's approval.
+    pub target_policy: UncheckedAccount<'info>,
+    #[account(mut,associated_token::mint=mint,associated_token::authority=target_config)]
+    pub destination: Account<'info, TokenAccount>,
+    #[account(init,payer=payer,space=376,seeds=[b"out",config.key().as_ref(),owner_proof.command.nonce.as_ref()],bump)]
+    pub receipt: Box<Account<'info, MigrationReceipt>>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
@@ -743,6 +1038,8 @@ pub enum QuantumError {
     Overflow,
     #[msg("Use a regular Solana wallet destination")]
     InvalidDestination,
+    #[msg("Migration target does not match the reviewed immutable deployment")]
+    WrongMigrationTarget,
 }
 
 #[cfg(test)]

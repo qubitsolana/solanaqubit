@@ -5,6 +5,7 @@ export const REGISTER = 1;
 export const WITHDRAW = 2;
 export const RECOVER = 3;
 export const ROTATE_OPERATOR = 4;
+export const MIGRATE = 5;
 export const SOL_ASSET = new PublicKey(new Uint8Array(32)).toBase58();
 export const COMMAND_BYTES = 217;
 export type QuantumCommand = {
@@ -33,7 +34,7 @@ export function writeU64(value: string): Buffer {
 }
 export function encodeCommand(c: QuantumCommand): Buffer {
   if (
-    ![REGISTER, WITHDRAW, RECOVER, ROTATE_OPERATOR].includes(c.kind) ||
+    ![REGISTER, WITHDRAW, RECOVER, ROTATE_OPERATOR, MIGRATE].includes(c.kind) ||
     c.nonce.length !== 32 ||
     c.nextKeyHash.length !== 32
   )

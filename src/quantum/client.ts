@@ -21,12 +21,39 @@ import {
 } from "./messages.js";
 
 export type QuantumConfig = {
+  protocolVersion: number;
+  signatureSuite: string;
+  algorithm: string;
   programId: string;
   configId: string;
   domain: string;
   network: string;
   assets: { mint: string; symbol: string; decimals: number }[];
 };
+export const SUPPORTED_QUANTUM_PROTOCOL = Object.freeze({
+  protocolVersion: 1,
+  signatureSuite: "ml-dsa-44",
+  algorithm: "ML-DSA-44",
+} as const);
+
+export function validateQuantumProtocol(
+  value: unknown,
+): typeof SUPPORTED_QUANTUM_PROTOCOL {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error(
+      "Unsupported protected balance protocol. Nothing was signed.",
+    );
+  const config = value as Record<string, unknown>;
+  if (
+    config.protocolVersion !== SUPPORTED_QUANTUM_PROTOCOL.protocolVersion ||
+    config.signatureSuite !== SUPPORTED_QUANTUM_PROTOCOL.signatureSuite ||
+    config.algorithm !== SUPPORTED_QUANTUM_PROTOCOL.algorithm
+  )
+    throw new Error(
+      "Unsupported protected balance protocol or signature suite. Nothing was signed.",
+    );
+  return SUPPORTED_QUANTUM_PROTOCOL;
+}
 export type QuantumTransport = <T>(path: string, body?: unknown) => Promise<T>;
 export type QuantumAccount = {
   policy: string;
@@ -127,12 +154,14 @@ export class QuantumClient {
     readonly config: QuantumConfig,
     readonly transport: QuantumTransport,
   ) {
+    validateQuantumProtocol(config);
     address(config.programId);
     address(config.configId);
     this.domain = fromBase64(config.domain, 32);
     for (const asset of config.assets) address(asset.mint);
   }
   private async exclusive<T>(work: () => Promise<T>): Promise<T> {
+    validateQuantumProtocol(this.config);
     if (this.busy) throw new Error("Finish the current approval first.");
     this.busy = true;
     try {
@@ -140,6 +169,10 @@ export class QuantumClient {
     } finally {
       this.busy = false;
     }
+  }
+  private signRecovery(key: RecoveryKey, message: Uint8Array): string {
+    validateQuantumProtocol(this.config);
+    return toBase64(key.sign(message));
   }
   private checkCommand(
     plan: Plan,
@@ -212,7 +245,7 @@ export class QuantumClient {
         throw new Error("The account address does not match its registration.");
       const result = await this.transport<Access>("/v3/enrollment/complete", {
         id: plan.id,
-        signature: toBase64(key.sign(fromBase64(plan.message))),
+        signature: this.signRecovery(key, fromBase64(plan.message)),
       });
       if (
         result.policy !== policy ||
@@ -250,7 +283,7 @@ export class QuantumClient {
         throw new Error("The sign-in challenge does not match this account.");
       const result = await this.transport<Access>("/v3/auth/verify", {
         id: plan.id,
-        signature: toBase64(key.sign(message)),
+        signature: this.signRecovery(key, message),
       });
       if (result.policy !== policy || result.epoch !== plan.epoch)
         throw new Error("The authenticated account does not match.");
@@ -260,6 +293,7 @@ export class QuantumClient {
     });
   }
   async account(): Promise<QuantumAccount> {
+    validateQuantumProtocol(this.config);
     const result = await this.transport<QuantumAccount>("/v3/account");
     address(result.policy);
     wallet(result.wallet);
@@ -340,7 +374,7 @@ export class QuantumClient {
       }
       return this.transport("/v3/intents/execute", {
         id: plan.id,
-        signature: toBase64(key.sign(fromBase64(plan.message))),
+        signature: this.signRecovery(key, fromBase64(plan.message)),
       });
     });
   }
@@ -373,7 +407,7 @@ export class QuantumClient {
       });
       const result = await this.transport<Access>("/v3/recovery/complete", {
         id: plan.id,
-        signature: toBase64(key.sign(fromBase64(plan.message))),
+        signature: this.signRecovery(key, fromBase64(plan.message)),
       });
       if (
         result.policy !== policy ||
@@ -477,6 +511,7 @@ export class QuantumClient {
         );
       if (signer.address() !== owner)
         throw new Error("The funding wallet changed.");
+      validateQuantumProtocol(this.config);
       const signed = await signer.signTransaction(tx);
       if (
         signer.address() !== owner ||

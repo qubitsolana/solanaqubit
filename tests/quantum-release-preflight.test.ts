@@ -40,6 +40,8 @@ function fixture() {
   ]);
   const domain = randomBytes(32);
   const manifest: QuantumReleaseManifest = {
+    protocolVersion: 1,
+    signatureSuite: "ml-dsa-44",
     programId: program.toBase58(),
     configId: config.toBase58(),
     domain: domain.toString("base64"),
@@ -168,6 +170,26 @@ test("release preflight verifies immutable exact program and pinned config throu
 function flip(bytes: Buffer, offset: number) {
   bytes[offset] = bytes[offset]! ^ 1;
 }
+
+test("release preflight rejects unsupported or missing protocol metadata before using RPC", async () => {
+  for (const patch of [
+    { protocolVersion: undefined },
+    { protocolVersion: 2 },
+    { signatureSuite: undefined },
+    { signatureSuite: "ml-dsa-44+slh-dsa-sha2-256s" },
+  ]) {
+    const f = fixture();
+    const invalid = {
+      ...f.manifest,
+      ...patch,
+    } as unknown as QuantumReleaseManifest;
+    await assert.rejects(
+      verifyQuantumRelease(invalid, f.binary, f.rpcs),
+      /signature suite/,
+    );
+    assert.equal(f.seen.length, 0);
+  }
+});
 
 test("release preflight rejects any code, authority, configuration or operator mismatch on either RPC", async () => {
   const cases: [string, (f: ReturnType<typeof fixture>) => void][] = [

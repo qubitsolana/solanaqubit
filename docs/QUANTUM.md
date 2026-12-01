@@ -2,9 +2,11 @@
 
 This is an opt-in implementation awaiting activation. Existing production deposits, balances, keys, APIs and frontend routing are unchanged. It has not received an independent security audit. Mainnet startup requires fresh verification against two independently configured RPC providers, an immutable program with exactly the reviewed bytes, the pinned configuration and operator key, a remote signer and durable sponsorship controls. A copied JSON verification report cannot unlock this gate. Do not represent the existing live service as protected by this implementation.
 
+The executable suite is explicitly protocol 1 / ML-DSA-44. See [signature suite agility](QUANTUM_AGILITY.md) for strict compatibility checks, deployment-bound backups, the disabled hybrid prototype and the unexposed future-vault migration primitive.
+
 ## What the separate key controls
 
-A browser generates a fresh 256-bit seed and derives an ML-DSA-44 key pair. The `zer0-pq-v1` backup contains that separate seed and a typo-detection checksum; it is not a Solana seed phrase. User recovery seeds remain in browser memory and exported offline backups. The API receives only public keys, bounded messages and signatures. Closing or locking the UI clears its key object; JavaScript memory clearing cannot guarantee removal of every runtime copy.
+A browser generates a fresh 256-bit seed and derives an ML-DSA-44 key pair. The raw `zer0-pq-v1` key contains that separate seed and a typo-detection checksum; it is not a Solana seed phrase. New frontend backup files wrap it with the exact deployment and protocol metadata. Older unbound backups require deployment confirmation. User recovery seeds remain in browser memory and exported offline backups. The API receives only public keys, bounded messages and signatures. Closing or locking the UI clears its key object; JavaScript memory clearing cannot guarantee removal of every runtime copy.
 
 The on-chain account is identified by a stable policy PDA, not the connected wallet. The wallet is a funding source and an associated address. Holding its Ed25519 secret does not authorize protected private sends, account recovery or vault withdrawals.
 

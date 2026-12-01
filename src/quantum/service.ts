@@ -135,6 +135,8 @@ export class QuantumService {
     return {
       enabled: true,
       stage: this.network === "mainnet-beta" ? "live" : "candidate",
+      protocolVersion: 1 as const,
+      signatureSuite: "ml-dsa-44" as const,
       algorithm: "ML-DSA-44",
       programId: this.vault.program.toBase58(),
       configId: this.vault.config.toBase58(),

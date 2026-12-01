@@ -10,6 +10,8 @@ export const UPGRADEABLE_LOADER = new PublicKey(
 );
 
 export type QuantumReleaseManifest = {
+  protocolVersion: 1;
+  signatureSuite: "ml-dsa-44";
   programId: string;
   configId: string;
   domain: string;
@@ -32,6 +34,8 @@ export type QuantumReleaseRpc = {
   connection: ReleaseConnection;
 };
 export type QuantumReleaseReport = {
+  protocolVersion: 1;
+  signatureSuite: "ml-dsa-44";
   verifiedAt: string;
   network: "mainnet-beta";
   programId: string;
@@ -47,8 +51,12 @@ export type QuantumReleaseReport = {
   observations: { provider: string; hostname: string; finalizedSlot: number }[];
 };
 const verifiedReports = new WeakSet<object>();
-export function isVerifiedQuantumRelease(value: unknown): value is QuantumReleaseReport {
-  return typeof value === "object" && value !== null && verifiedReports.has(value);
+export function isVerifiedQuantumRelease(
+  value: unknown,
+): value is QuantumReleaseReport {
+  return (
+    typeof value === "object" && value !== null && verifiedReports.has(value)
+  );
 }
 
 class PreflightError extends Error {}
@@ -94,6 +102,10 @@ export async function verifyQuantumRelease(
   // Freeze the reviewed values against caller mutation during asynchronous reads.
   manifest = { ...manifest };
   artifact = Buffer.from(artifact);
+  demand(
+    manifest.protocolVersion === 1 && manifest.signatureSuite === "ml-dsa-44",
+    "The release does not match the supported on-chain signature suite.",
+  );
   const program = canonicalKey(manifest.programId);
   const config = canonicalKey(manifest.configId);
   const operatorRecord = canonicalKey(manifest.operatorKeyRecord);
@@ -242,6 +254,8 @@ export async function verifyQuantumRelease(
     if (deadline) clearTimeout(deadline);
   });
   const report: QuantumReleaseReport = {
+    protocolVersion: 1,
+    signatureSuite: "ml-dsa-44",
     verifiedAt: new Date().toISOString(),
     network: "mainnet-beta",
     programId: manifest.programId,
