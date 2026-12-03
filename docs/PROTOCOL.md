@@ -8,6 +8,8 @@ Recovery authorizes a destination wallet and a replacement key with the existing
 
 The service checks the stored epoch, linked wallet, key record, and active session in the same database transaction that records a protected payment. Once the service records a finalized recovery, an earlier session cannot prepare or commit a payment. The on-chain vault checks the current epoch again when releasing a withdrawal.
 
+Recovery can proceed while a payout worker waits for a signer or Solana. The worker checks the finalized policy again before staging proofs and before submitting the payout. If recovery advanced the epoch, the worker checks for a receipt at or after that finalized slot. A matching receipt settles the withdrawal. Verified absence releases the reservation back to the protected balance.
+
 Protected accounts are opt-in. A separate deposit funds the new balance. The application can continue to offer ordinary wallet-based payments alongside protected accounts.
 
 Legacy wire labels inside message, backup, and program formats are compatibility identifiers. Comparisons use exact bytes so old clients and backups keep their meaning.

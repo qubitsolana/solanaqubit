@@ -284,7 +284,7 @@ export class Ledger {
       return this.fetch(tx, id);
     });
   }
-  async refundUnsubmitted(id: string): Promise<Operation> {
+  async refundUnsubmitted(id: string, reason?: string): Promise<Operation> {
     return this.db.atomic(async (tx) => {
       const r = await tx.query(
         "SELECT o.*,p.phase,p.signed_transaction FROM operations o JOIN payout_jobs p USING(id) WHERE id=$1 FOR UPDATE",
@@ -305,8 +305,8 @@ export class Ledger {
         [o.mint, o.owner, total],
       );
       await tx.query(
-        "UPDATE operations SET state='refunded',updated_at=now() WHERE id=$1",
-        [id],
+        "UPDATE operations SET state='refunded',reason=COALESCE($2,reason),updated_at=now() WHERE id=$1",
+        [id, reason ?? null],
       );
       await tx.query(
         "UPDATE payout_jobs SET phase='refunded',lease_owner=null,lease_until=null WHERE id=$1",

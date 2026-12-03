@@ -474,13 +474,14 @@ export class QuantumVault {
     wallet: string;
     nonce: Uint8Array;
   } | null> {
-    const a = await this.connection.getAccountInfo(new PublicKey(address), {
-      commitment: "finalized",
-      minContextSlot,
-    });
+    const { context, value: a } = await this.connection.getAccountInfoAndContext(
+      new PublicKey(address),
+      { commitment: "finalized", minContextSlot },
+    );
+    if (!Number.isSafeInteger(context.slot) || context.slot < (minContextSlot ?? 0))
+      throw new Error("Quantum receipt RPC returned a stale finalized slot.");
     if (!a) return null;
     if (
-      !a ||
       !a.owner.equals(this.program) ||
       a.data.length !== 177 ||
       !a.data.subarray(0, 8).equals(discriminator("account", "Receipt")) ||

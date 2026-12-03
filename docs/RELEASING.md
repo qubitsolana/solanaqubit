@@ -6,6 +6,8 @@ A mainnet deployment requires observing the deployed bytes, upgrade authority, c
 
 Publish source and verification artifacts associated with the tested commit. Run checks on every PR and create release notes from reviewed changes. Keep environment credentials, signing material, recovery backups, deployment hosts, and service configuration out of the repository and artifacts.
 
+For the protected payout worker upgrade that separates account and payout locks, drain and stop the old worker before starting the replacement. The two versions use different advisory lock keys. The replacement resumes from durable payout reservations and finalized receipts.
+
 ## Local verification
 
 Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.

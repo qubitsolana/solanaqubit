@@ -137,17 +137,22 @@ export class QuantumService {
       assets: this.assets,
     };
   }
-  async lock<T>(policy: string, work: () => Promise<T>): Promise<T> {
+  async lock<T>(
+    policy: string,
+    work: () => Promise<T>,
+    scope: "account" | "payout" = "account",
+  ): Promise<T> {
+    const lockKey = scope === "payout" ? `payout:${policy}` : policy;
     const connection = await this.db.pool.connect();
     try {
       await connection.query(
         "SELECT pg_advisory_lock(hashtextextended($1,73))",
-        [policy],
+        [lockKey],
       );
       return await work();
     } finally {
       await connection
-        .query("SELECT pg_advisory_unlock(hashtextextended($1,73))", [policy])
+        .query("SELECT pg_advisory_unlock(hashtextextended($1,73))", [lockKey])
         .catch(() => {});
       connection.release();
     }
