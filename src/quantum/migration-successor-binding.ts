@@ -7,6 +7,7 @@ import { keyFingerprint, PQ_PUBLIC_KEY_BYTES } from "./crypto.js";
 import { migrationStateHash, migrationTargetHash, type MigrationTarget } from "./migration.js";
 import { SOL_ASSET, type QuantumCommand } from "./messages.js";
 import { UPGRADEABLE_LOADER } from "./release-preflight.js";
+import { readSettledSourceMigration } from "./source-migration-rehearsal.js";
 import {
   creditSuccessorReceipt,
   type SuccessorReceiptRehearsal,
@@ -189,9 +190,10 @@ export async function verifyReviewedMigrationSuccessor(
   return evidence;
 }
 
-/** Credit an isolated ledger only from a receipt that shares the verified successor bank. */
+/** Require a committed source debit and a receipt in the verified successor bank. */
 export async function creditReviewedMigrationSuccessor(
-  db: Database,
+  sourceDb: Database,
+  successorDb: Database,
   deployment: SuccessorReceiptRehearsal,
   connection: BindingRpc,
   command: QuantumCommand,
@@ -199,18 +201,27 @@ export async function creditReviewedMigrationSuccessor(
   review: CompatibleSuccessorReview,
   minContextSlot = 0,
 ) {
+  demand(Number.isSafeInteger(minContextSlot) && minContextSlot >= 0,
+    "Invalid minimum finalized slot.");
   const pinnedDeployment = { ...deployment };
   const pinnedCommand = structuredClone(command);
   const pinnedTarget = structuredClone(target);
   const pinnedReview = structuredClone(review);
-  return creditSuccessorReceipt(db, pinnedDeployment, {
+  const debit = await readSettledSourceMigration(
+    sourceDb, pinnedDeployment, pinnedCommand, pinnedTarget,
+  );
+  demand(debit, "The source migration debit must be committed before successor credit.");
+  const floor = Math.max(minContextSlot, debit.finalizedSlot);
+  return creditSuccessorReceipt(successorDb, pinnedDeployment, {
     getGenesisHash: () => connection.getGenesisHash(),
     async getAccountInfoAndContext(receiptAddress) {
+      demand(receiptAddress.toBase58() === debit.receiptAddress,
+        "The source debit belongs to a different migration receipt.");
       const { evidence, receipt } = await observeReviewedSuccessor(
         connection, pinnedDeployment, pinnedTarget, pinnedReview,
-        pinnedCommand.asset, minContextSlot, receiptAddress,
+        pinnedCommand.asset, floor, receiptAddress,
       );
       return { context: { slot: evidence.finalizedSlot }, value: receipt };
     },
-  }, pinnedCommand, pinnedTarget, minContextSlot);
+  }, pinnedCommand, pinnedTarget, floor);
 }

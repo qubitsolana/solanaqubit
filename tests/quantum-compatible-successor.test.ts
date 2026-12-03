@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { address } from "@solana/kit";
-import { ComputeBudgetProgram, Keypair, PublicKey } from "@solana/web3.js";
+import { ComputeBudgetProgram, Keypair, PublicKey, type GetMultipleAccountsConfig } from "@solana/web3.js";
 import { Database } from "../src/database.js";
 import { Ledger } from "../src/ledger.js";
 import { RecoveryKey, keyFingerprint } from "../src/quantum/crypto.js";
@@ -229,33 +229,50 @@ test(
     assert.equal(BigInt(custody.after.successor.atoms) - BigInt(before.successor.atoms), BigInt(amount));
     assert.equal(custody.receipt.amount, amount);
     assert.equal(custody.receipt.targetHash, migrationTargetHash(target).toString("hex"));
-    const debit = await settleSourceMigration(
-      sourceDb, deployment, f.bank, command, target, custody.after.finalizedSlot,
-    );
+    let creditReads = 0;
     const creditRpc = {
       getGenesisHash: f.bank.getGenesisHash,
-      async getMultipleAccountsInfoAndContext(keys: PublicKey[]) {
+      async getMultipleAccountsInfoAndContext(
+        keys: PublicKey[],
+        options?: GetMultipleAccountsConfig | string,
+      ) {
+        creditReads++;
         assert.equal(keys.length, 8);
         assert.equal(keys.at(-1)?.toBase58(), custody.receipt.address);
+        assert.ok(options && typeof options === "object");
+        assert.equal(options.commitment, "finalized");
+        assert.equal(options.minContextSlot, custody.after.finalizedSlot);
         return f.bank.getMultipleAccountsInfoAndContext(keys);
       },
     };
     await assert.rejects(creditReviewedMigrationSuccessor(
-      successorDb, deployment, creditRpc, command, target,
+      sourceDb, successorDb, deployment, creditRpc, command, target, review,
+    ), /source migration debit must be committed/);
+    assert.equal(creditReads, 0);
+    assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
+      privateAtoms: "0", reservedAtoms: "0",
+    });
+    const debit = await settleSourceMigration(
+      sourceDb, deployment, f.bank, command, target, custody.after.finalizedSlot,
+    );
+    const resumedSource = new Database(DATABASE, sourceDb.schema, sourceDb.migrationVersions);
+    const resumedSuccessor = new Database(DATABASE, successorDb.schema, successorDb.migrationVersions);
+    t.after(() => Promise.all([resumedSource.close(), resumedSuccessor.close()]));
+    await assert.rejects(creditReviewedMigrationSuccessor(
+      resumedSource, resumedSuccessor, deployment, creditRpc, command, target,
       { ...review, operatorFingerprint: keyFingerprint(f.operator.publicKey) },
-      custody.after.finalizedSlot,
     ), /operator key fingerprint/);
     assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
       privateAtoms: "0", reservedAtoms: "0",
     });
     const credit = await creditReviewedMigrationSuccessor(
-      successorDb, deployment, creditRpc, command, target, review, custody.after.finalizedSlot,
+      resumedSource, resumedSuccessor, deployment, creditRpc, command, target, review,
     );
     assert.equal(debit?.receiptAddress, custody.receipt.address);
     assert.equal(credit?.receiptAddress, custody.receipt.address);
     assert.equal(credit?.successorPolicy, policy);
     assert.deepEqual(await creditReviewedMigrationSuccessor(
-      successorDb, deployment, creditRpc, command, target, review, custody.after.finalizedSlot,
+      resumedSource, resumedSuccessor, deployment, creditRpc, command, target, review,
     ), credit);
     assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
       privateAtoms: amount, reservedAtoms: "0",

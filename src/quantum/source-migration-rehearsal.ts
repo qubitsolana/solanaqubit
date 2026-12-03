@@ -23,6 +23,8 @@ export type SourceMigrationHold = {
   finalizedSlot: number | null;
 };
 
+type SettledSourceMigration = SourceMigrationHold & { finalizedSlot: number };
+
 export type SourceMigrationExpiry = {
   receiptAddress: string;
   finalizedSlot: number;
@@ -278,6 +280,28 @@ export async function settleSourceMigration(
       [hold.receiptAddress, receipt.finalizedSlot],
     );
     return { ...hold, finalizedSlot: receipt.finalizedSlot };
+  });
+}
+
+/** Read the immutable debit for the exact approved plan in a pinned rehearsal ledger. */
+export async function readSettledSourceMigration(
+  db: Database,
+  config: SuccessorReceiptRehearsal,
+  command: QuantumCommand,
+  target: MigrationTarget,
+): Promise<SettledSourceMigration | null> {
+  const binding = bindingFor(db, config);
+  const plan = migrationPlan(binding, command, target);
+  return db.atomic(async (tx) => {
+    await assertPinned(tx, db, binding);
+    const record = await storedHold(tx, db, plan);
+    if (!record) return null;
+    const hold = unexpiredHold(record);
+    if (hold.finalizedSlot === null) return null;
+    if (!Number.isSafeInteger(hold.finalizedSlot) ||
+        hold.finalizedSlot <= hold.observedAbsentSlot)
+      throw new Error("The stored migration debit has an invalid finalized slot.");
+    return { ...hold, finalizedSlot: hold.finalizedSlot };
   });
 }
 

@@ -8,7 +8,13 @@ import { Ledger } from "../src/ledger.js";
 import { SOLANA_GENESIS } from "../src/network.js";
 import { MIGRATE, SOL_ASSET, type QuantumCommand } from "../src/quantum/messages.js";
 import { encodeMigrationTarget, migrationTargetHash, type MigrationTarget } from "../src/quantum/migration.js";
-import { pinSourceMigrationRehearsal, releaseExpiredSourceMigration, reserveSourceMigration, settleSourceMigration } from "../src/quantum/source-migration-rehearsal.js";
+import {
+  pinSourceMigrationRehearsal,
+  readSettledSourceMigration,
+  releaseExpiredSourceMigration,
+  reserveSourceMigration,
+  settleSourceMigration,
+} from "../src/quantum/source-migration-rehearsal.js";
 import { type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
 import { outboundReceiptAddress } from "../src/quantum/vault.js";
 import { discriminator } from "../src/vault.js";
@@ -362,4 +368,43 @@ test("version seven preserves old holds and debit evidence, and rejects stale ve
   await assert.rejects(f.release(upgraded), /already been debited/);
   assert.deepEqual(await f.settle(upgraded), debit);
   assert.deepEqual(await f.balance(), { privateAtoms: "6", reservedAtoms: "0" });
+});
+
+test("reads the original settled debit from both version six and seven rehearsal ledgers", async (t) => {
+  for (const versions of [[1, 2, 6], expiryVersions]) {
+    await t.test(`schema [${versions.join(", ")}]`, async (subtest) => {
+      const f = await fixture(subtest, versions);
+      const read = (db: Database) => readSettledSourceMigration(db, f.config, f.command, f.target);
+      assert.equal(await read(f.db), null);
+      const hold = await f.reserve();
+      f.observe(f.receipt, 125);
+      assert.equal(await read(f.peer), null);
+      assert.deepEqual(await f.balance(), { privateAtoms: "6", reservedAtoms: amount });
+
+      const debit = { ...hold, finalizedSlot: 125 };
+      assert.deepEqual(await f.settle(), debit);
+      assert.deepEqual(await read(f.peer), debit);
+      f.observe(f.receipt, 131);
+      assert.deepEqual(await f.settle(f.peer), debit);
+      assert.deepEqual(await Promise.all([read(f.db), read(f.peer)]), [debit, debit]);
+      assert.deepEqual(await f.balance(), { privateAtoms: "6", reservedAtoms: "0" });
+      assert.deepEqual(await f.ledger.audit(), [{ mint: SOL_ASSET, backing: "6", liabilities: "6", balanced: true }]);
+    });
+  }
+});
+
+test("rejects reading an expired nonce, a changed plan, or a different pinned target", async (t) => {
+  const f = await fixture(t, expiryVersions);
+  await f.reserve();
+  await assert.rejects(readSettledSourceMigration(f.peer, f.config, f.command, {
+    ...f.target, config: key(99).toBase58(),
+  }), /pinned successor/);
+  await assert.rejects(readSettledSourceMigration(f.peer, f.config, {
+    ...f.command, expiresAt: (f.expiresAt + 1n).toString(),
+  }, f.target), /different migration plan/);
+
+  assert.ok(await f.release());
+  await assert.rejects(readSettledSourceMigration(f.peer, f.config, f.command, f.target), /nonce cannot be reused/);
+  await assert.rejects(readSettledSourceMigration(f.db, f.config, f.command, f.target), /nonce cannot be reused/);
+  assert.deepEqual(await f.balance(), { privateAtoms: original, reservedAtoms: "0" });
 });
