@@ -12,7 +12,7 @@
 
 ## Why now
 
-Solana announced **March 31, 2027** as its target for protocol-level post-quantum asset security. Cloudflare CEO Matthew Prince urged teams to move encrypted systems to post-quantum standards now. Qubit’s protected vault is already live on mainnet, and you can opt in today. [Solana’s announcement](https://x.com/solana/status/2128392754850054634) · [Matthew Prince’s statement](https://x.com/eastdakota/status/2128329678633287903)
+Solana announced **March 31, 2027** as its target for protocol-level post-quantum asset security. NSA Cyber urged its partners and vendors to implement PQC mitigations now, and Cloudflare CEO Matthew Prince called for a faster transition. Qubit’s protected vault is already live on mainnet, and you can opt in today. [Solana’s announcement](https://x.com/solana/status/2128392754850054634) · [NSA Cyber’s guidance](https://x.com/NSACyber/status/2128214519084163363) · [Matthew Prince’s statement](https://x.com/eastdakota/status/2128329678633287903)
 
 ## What you can do today
 
