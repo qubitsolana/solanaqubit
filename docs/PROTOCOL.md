@@ -33,3 +33,11 @@ Use a fresh PostgreSQL schema named `qubit_source_rehearsal_<name>` with migrati
 A hold verifies that the receipt is absent at a finalized slot and moves the amount from available to reserved. The same ledger lock covers ordinary spending. `settleSourceMigration` verifies a matching finalized receipt observed at a later slot, then debits reserved funds and book backing in one database transaction. Repeating settlement returns the existing debit. Missing, stale or conflicting evidence leaves the hold in place. The source hold and the successor credit use separate schemas and transactions.
 
 The rehearsal uses no payout job or automatic refund path. Production integration still requires custody reconciliation and a tested policy for resolving holds when the chain outcome remains unknown. Run the [source hold tests](../tests/quantum-source-migration-rehearsal.test.ts) with `npm run build && node --test build/tests/quantum-source-migration-rehearsal.test.js`.
+
+## Reconcile custody during a migration rehearsal
+
+After reserving the source amount and before submission, use `captureMigrationCustodyBefore` to observe both canonical vaults and confirm the receipt is absent in the same finalized RPC context. After submission, `verifyMigrationCustodyTransfer` reads all three accounts together again at a later finalized slot. It checks the full receipt against the reviewed command and requires the source decrease and successor increase to equal the approved amount.
+
+Use a controlled fixture with no independent activity between snapshots. The account readings represent net balance changes in that interval. The slot records the observation context. Classic SPL amounts are read as exact unsigned 64-bit integers, and native SOL readings outside the RPC client's safe integer range are rejected.
+
+The [cross-ledger rehearsal](../tests/quantum-migration-ledger-replay.test.ts) uses synthetic account observations and independent PostgreSQL schemas. It verifies that source settlement can survive a successor journal failure and a restart, and that both ledgers reconcile with the observed test vaults after replay. Production use requires a trustworthy custody observation and integrated controls for any unrelated vault activity.
