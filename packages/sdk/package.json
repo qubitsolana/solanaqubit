@@ -1,0 +1,54 @@
+{
+  "name": "solana-qubit-sdk",
+  "version": "0.1.0",
+  "description": "TypeScript clients for private Solana payments and optional post-quantum protected accounts.",
+  "homepage": "https://solanaqubit.com/docs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qubitsolana/solanaqubit.git",
+    "directory": "packages/sdk"
+  },
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24 <27"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/client.d.ts",
+      "import": "./dist/client.js"
+    },
+    "./quantum": {
+      "types": "./dist/quantum/client.d.ts",
+      "import": "./dist/quantum/client.js"
+    },
+    "./recovery-key": {
+      "types": "./dist/quantum/crypto.d.ts",
+      "import": "./dist/quantum/crypto.js"
+    },
+    "./quantum/messages": {
+      "types": "./dist/quantum/messages.d.ts",
+      "import": "./dist/quantum/messages.js"
+    }
+  },
+  "files": [
+    "dist/client.js",
+    "dist/client.d.ts",
+    "dist/quantum/client.js",
+    "dist/quantum/client.d.ts",
+    "dist/quantum/crypto.js",
+    "dist/quantum/crypto.d.ts",
+    "dist/quantum/messages.js",
+    "dist/quantum/messages.d.ts"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@noble/hashes": "1.8.0",
+    "@noble/post-quantum": "0.7.1",
+    "@solana/web3.js": "1.99.0",
+    "buffer": "6.0.3"
+  }
+}
