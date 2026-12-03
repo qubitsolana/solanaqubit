@@ -8,13 +8,13 @@ import { verifyReviewedMigrationSuccessor, verifyReviewedSlhMigrationSuccessor }
 import { migrationStateHash, migrationTargetHash, type MigrationTarget } from "../src/quantum/migration.js";
 import { UPGRADEABLE_LOADER } from "../src/quantum/release-preflight.js";
 import { type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
-import { tokenAddress } from "../src/vault.js";
+import { TOKEN_PROGRAM, tokenAddress } from "../src/vault.js";
 
 const key = (byte: number) => new PublicKey(Buffer.alloc(32, byte));
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
 const flip = (bytes: Buffer, offset: number) => { bytes[offset] = bytes[offset]! ^ 1; };
 
-function fixture() {
+function fixture(version: 2 | 3 = 2, mint?: PublicKey) {
   const program = key(13), seed = key(14), wallet = key(15);
   const nonce = Buffer.alloc(32, 16), domain = Buffer.alloc(32, 17);
   const ownerRaw = Buffer.alloc(32, 18), operatorRaw = Buffer.alloc(32, 19);
@@ -23,7 +23,8 @@ function fixture() {
   const [owner] = derive("key", ownerRaw), [operator] = derive("key", operatorRaw);
   const [config, configBump] = derive("config", seed.toBuffer());
   const [policy, policyBump] = derive("policy", config.toBuffer(), nonce);
-  const [vault, vaultBump] = derive("sol", config.toBuffer());
+  const [solVault, vaultBump] = derive("sol", config.toBuffer());
+  const vault = mint ? tokenAddress(config, mint) : solVault;
   const [programData] = PublicKey.findProgramAddressSync([program.toBuffer()], UPGRADEABLE_LOADER);
   const info = (data: Buffer, owner = program, executable = false): AccountInfo<Buffer> => ({
     data, owner, executable, lamports: 1_000_000,
@@ -37,14 +38,26 @@ function fixture() {
   code.writeUInt32LE(3);
   code.writeBigUInt64LE(70n, 4);
   binary.copy(code, 45);
-  const cfg = Buffer.concat([Buffer.from("QSLHCFG1"), seed.toBuffer(), operator.toBuffer(), domain, Buffer.from([configBump])]);
+  const cfg = Buffer.concat([
+    Buffer.from(version === 2 ? "QSLHCFG1" : "QSLHCFG2"), seed.toBuffer(), operator.toBuffer(), domain,
+    Buffer.from(version === 2 ? [configBump] : [configBump, 1]),
+  ]);
   const pol = Buffer.concat([
     Buffer.from("QSLHPOL1"), config.toBuffer(), owner.toBuffer(), wallet.toBuffer(),
     Buffer.alloc(8), nonce, Buffer.from([policyBump]),
   ]);
   const keyBytes = (raw: Buffer) => Buffer.concat([Buffer.from("QSLHKEY1"), raw, hash(raw)]);
-  const pool = Buffer.concat([Buffer.from("QSLHSOL1"), config.toBuffer(), Buffer.from([vaultBump])]);
-  const cfgAccount = info(cfg), polAccount = info(pol), vaultAccount = info(pool);
+  const pool = mint
+    ? Buffer.alloc(165)
+    : Buffer.concat([Buffer.from("QSLHSOL1"), config.toBuffer(), Buffer.from([vaultBump])]);
+  if (mint) {
+    mint.toBuffer().copy(pool);
+    config.toBuffer().copy(pool, 32);
+    pool.writeBigUInt64LE(9_007_199_254_740_993n, 64);
+    pool[108] = 1;
+  }
+  const cfgAccount = info(cfg), polAccount = info(pol);
+  const vaultAccount = info(pool, mint ? TOKEN_PROGRAM : program);
   const ownerAccount = info(keyBytes(ownerRaw)), operatorAccount = info(keyBytes(operatorRaw));
   const codeAccount = info(code, UPGRADEABLE_LOADER);
   const value = [info(deployed, UPGRADEABLE_LOADER, true), codeAccount, cfgAccount, polAccount, ownerAccount, operatorAccount, vaultAccount];
@@ -57,7 +70,7 @@ function fixture() {
   const target: MigrationTarget = {
     program: program.toBase58(), config: config.toBase58(), policy: policy.toBase58(), vault: vault.toBase58(),
     codeHash: hash(binary), stateHash: migrationStateHash(cfg, pol), keyFingerprint: hash(ownerRaw),
-    codeLength: binary.length, protocolVersion: 2, suiteId: 2,
+    codeLength: binary.length, protocolVersion: version, suiteId: 2,
   };
   const review = {
     domain, ownerKeyRecord: owner.toBase58(), operatorKeyRecord: operator.toBase58(), operatorFingerprint: hash(operatorRaw),
@@ -78,7 +91,7 @@ function fixture() {
     get genesisReads() { return genesisReads; },
     setGenesis: (value: string) => { genesis = value; },
     recommit: () => { target.stateHash = migrationStateHash(cfgAccount.data, polAccount.data); },
-    verify: (asset = SOL_ASSET) => verifyReviewedSlhMigrationSuccessor(rpc, deployment, target, review, asset, 115),
+    verify: (asset = mint?.toBase58() ?? SOL_ASSET) => verifyReviewedSlhMigrationSuccessor(rpc, deployment, target, review, asset, 115),
   };
 }
 
@@ -95,18 +108,87 @@ test("verifies an independently reviewed SLH successor in exactly one finalized 
   assert.equal(f.genesisReads, 1);
 });
 
-test("SLH and ML-DSA entry points reject the other suite and SLH rejects SPL before RPC", async () => {
+test("SLH and ML-DSA entry points reject the other suite and version two SLH rejects SPL before RPC", async () => {
   const f = fixture();
   await assert.rejects(verifyReviewedMigrationSuccessor(f.rpc, f.deployment, f.target, f.review, SOL_ASSET));
   f.target.suiteId = 1;
   await assert.rejects(f.verify());
   f.target.suiteId = 2;
-  f.target.protocolVersion = 3;
+  f.target.protocolVersion = 4;
   await assert.rejects(f.verify());
   f.target.protocolVersion = 2;
   const mint = key(99);
   f.target.vault = tokenAddress(f.config, mint).toBase58();
   await assert.rejects(f.verify(mint.toBase58()));
+  assert.equal(f.genesisReads, 0);
+  assert.deepEqual(f.requests, []);
+});
+
+test("version three SLH verifies SOL and a classic SPL ATA in one finalized read each", async () => {
+  for (const mint of [undefined, key(98)]) {
+    const f = fixture(3, mint);
+    assert.deepEqual(await f.verify(), {
+      finalizedSlot: 120, programDataId: f.programData.toBase58(),
+      ownerKeyRecord: f.review.ownerKeyRecord, operatorKeyRecord: f.review.operatorKeyRecord,
+      targetHash: migrationTargetHash(f.target).toString("hex"),
+    });
+    assert.deepEqual(f.requests, [{ keys: f.keys, options: { commitment: "finalized", minContextSlot: 115 } }]);
+    assert.equal(f.genesisReads, 1);
+  }
+  const f = fixture(3);
+  f.target.suiteId = 1;
+  await assert.rejects(verifyReviewedMigrationSuccessor(f.rpc, f.deployment, f.target, f.review, SOL_ASSET));
+  assert.deepEqual(f.requests, []);
+});
+
+test("requires the exact version three capability and rejects relabeled version two state", async () => {
+  const mint = key(98);
+  const oldConfig = fixture(3, mint);
+  oldConfig.cfgAccount.data = oldConfig.cfgAccount.data.subarray(0, 105);
+  Buffer.from("QSLHCFG1").copy(oldConfig.cfgAccount.data);
+  oldConfig.recommit();
+  await assert.rejects(oldConfig.verify(), /configuration/i);
+  for (const flag of [0, 2]) {
+    const f = fixture(3, mint);
+    f.cfgAccount.data[105] = flag;
+    f.recommit();
+    await assert.rejects(f.verify(), /configuration|capability/i);
+  }
+  const wrongTag = fixture(3);
+  Buffer.from("QSLHCFG1").copy(wrongTag.cfgAccount.data);
+  wrongTag.recommit();
+  await assert.rejects(wrongTag.verify(), /configuration/i);
+  const wrongDescriptor = fixture(3);
+  wrongDescriptor.target.protocolVersion = 2;
+  await assert.rejects(wrongDescriptor.verify(), /configuration/i);
+});
+
+test("version three rejects wrong or delegated SPL custody and substituted assets", async () => {
+  const mint = key(98);
+  const changes: [string, (f: Fixture) => void][] = [
+    ["token program", (f) => { f.vaultAccount.owner = key(99); }],
+    ["mint", (f) => { flip(f.vaultAccount.data, 0); }],
+    ["vault authority", (f) => { flip(f.vaultAccount.data, 32); }],
+    ["uninitialized state", (f) => { f.vaultAccount.data[108] = 0; }],
+    ["frozen state", (f) => { f.vaultAccount.data[108] = 2; }],
+    ["delegate", (f) => {
+      f.vaultAccount.data.writeUInt32LE(1, 72);
+      key(99).toBuffer().copy(f.vaultAccount.data, 76);
+    }],
+    ["delegated amount", (f) => { f.vaultAccount.data.writeBigUInt64LE(1n, 121); }],
+    ["close authority", (f) => {
+      f.vaultAccount.data.writeUInt32LE(1, 129);
+      key(99).toBuffer().copy(f.vaultAccount.data, 133);
+    }],
+  ];
+  for (const [name, mutate] of changes) {
+    const f = fixture(3, mint);
+    mutate(f);
+    await assert.rejects(f.verify(), /SPL vault/i, name);
+  }
+  const f = fixture(3, mint);
+  await assert.rejects(f.verify(key(99).toBase58()), /canonical/i);
+  await assert.rejects(f.verify(SOL_ASSET), /canonical/i);
   assert.equal(f.genesisReads, 0);
   assert.deepEqual(f.requests, []);
 });

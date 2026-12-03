@@ -30,6 +30,11 @@ const layouts = {
     pool: Buffer.from("QSLHSOL1"),
   },
 } as const;
+const slhTokenLayout = {
+  ...layouts[2],
+  configSize: 106,
+  config: Buffer.from("QSLHCFG2"),
+};
 
 export type CompatibleSuccessorReview = {
   domain: Uint8Array;
@@ -112,11 +117,13 @@ async function observeReviewedSuccessor(
     "Invalid minimum finalized slot.");
 
   const target = structuredClone(input);
-  demand(target.protocolVersion === 2 && target.suiteId === suite,
+  const slhTokenVault = suite === 2 && target.protocolVersion === 3;
+  demand((target.protocolVersion === 2 || slhTokenVault) && target.suiteId === suite,
     "Unsupported compatible successor protocol or suite.");
   const native = asset === SOL_ASSET;
-  demand(suite !== 2 || native, "The SLH successor rehearsal supports native SOL only.");
-  const layout = layouts[suite];
+  demand(suite !== 2 || native || slhTokenVault,
+    "Classic SPL requires the token-enabled SLH successor.");
+  const layout = slhTokenVault ? slhTokenLayout : layouts[suite];
   const program = canonical(target.program);
   const config = canonical(target.config);
   const policy = canonical(target.policy);
@@ -170,6 +177,7 @@ async function observeReviewedSuccessor(
   );
   demand(configuration.subarray(0, 8).equals(layout.config) &&
     configPda.equals(config) && configuration[104] === configBump &&
+    (!slhTokenVault || configuration[105] === 1) &&
     configuration.subarray(40, 72).equals(operatorKey.toBuffer()) &&
     configuration.subarray(72, 104).equals(domain), "Successor configuration does not match the reviewed domain and operator.");
   const [policyPda, policyBump] = PublicKey.findProgramAddressSync(
@@ -222,7 +230,7 @@ export async function verifyReviewedMigrationSuccessor(
   return evidence;
 }
 
-/** Check the reviewed hash-based successor before signing a native SOL migration. */
+/** Check the reviewed hash-based successor before signing a migration. */
 export async function verifyReviewedSlhMigrationSuccessor(
   connection: BindingRpc,
   deployment: SuccessorReceiptRehearsal,
