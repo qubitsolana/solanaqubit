@@ -20,6 +20,10 @@ import {
   verifyMigrationCustodyTransfer,
 } from "../src/quantum/migration-custody.js";
 import {
+  creditReviewedMigrationSuccessor,
+  verifyReviewedMigrationSuccessor,
+} from "../src/quantum/migration-successor-binding.js";
+import {
   migrationInstruction,
   migrationStateHash,
   migrationTargetHash,
@@ -30,11 +34,7 @@ import {
   reserveSourceMigration,
   settleSourceMigration,
 } from "../src/quantum/source-migration-rehearsal.js";
-import {
-  creditSuccessorReceipt,
-  pinSuccessorReceiptRehearsal,
-  type SuccessorReceiptRehearsal,
-} from "../src/quantum/successor-receipt-credit.js";
+import { pinSuccessorReceiptRehearsal, type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
 import { QuantumVault } from "../src/quantum/vault.js";
 import { quantumFixture } from "./quantum-fixture.js";
 
@@ -145,10 +145,27 @@ test(
       policy, vault: successor.solPool().toBase58(),
       codeHash: hash(elf), codeLength: elf.length,
       stateHash: migrationStateHash(configuration.data, state.data),
-      keyFingerprint: keyFingerprint(actualKey),
+      keyFingerprint: keyFingerprint(user.publicKey),
       protocolVersion: 2, suiteId: 1,
     };
-    assert.deepEqual(Buffer.from(target.keyFingerprint), Buffer.from(keyFingerprint(user.publicKey)));
+    const review = {
+      domain, ownerKeyRecord: keyRecord, operatorKeyRecord: operatorRecord,
+      operatorFingerprint: keyFingerprint(operator.publicKey),
+    };
+    const deployment: SuccessorReceiptRehearsal = {
+      mode: "rehearsal", genesisHash: await f.bank.getGenesisHash(),
+      sourceProgramId: f.vault.program.toBase58(), sourceConfigId: f.vault.config.toBase58(),
+      successorProgramId: target.program, successorConfigId: target.config,
+    };
+    await assert.rejects(verifyReviewedMigrationSuccessor(
+      f.bank, deployment, { ...target, keyFingerprint: keyFingerprint(f.user.publicKey) },
+      review, SOL_ASSET,
+    ), /owner key fingerprint/);
+    const reviewed = await verifyReviewedMigrationSuccessor(
+      f.bank, deployment, target, review, SOL_ASSET,
+    );
+    assert.equal(reviewed.targetHash, migrationTargetHash(target).toString("hex"));
+    assert.equal(reviewed.programDataId, programDataAddress.toBase58());
     const amount = "2000000";
     const depositNonce = randomBytes(32);
     await f.submit([
@@ -163,11 +180,6 @@ test(
     const operatorProof = await f.vault.proof(
       f.operatorRecord, command, f.sign(f.operator, command),
     );
-    const deployment: SuccessorReceiptRehearsal = {
-      mode: "rehearsal", genesisHash: await f.bank.getGenesisHash(),
-      sourceProgramId: f.vault.program.toBase58(), sourceConfigId: f.vault.config.toBase58(),
-      successorProgramId: target.program, successorConfigId: target.config,
-    };
     const suffix = randomBytes(6).toString("hex");
     const sourceDb = new Database(DATABASE, `qubit_source_rehearsal_${suffix}`, [1, 2, 6]);
     const successorDb = new Database(DATABASE, `qubit_successor_rehearsal_${suffix}`, [1, 2, 5]);
@@ -202,7 +214,7 @@ test(
       privateAtoms: "3000000", reservedAtoms: amount,
     });
     const before = await captureMigrationCustodyBefore(
-      f.bank, deployment, command, target, hold.observedAbsentSlot,
+      f.bank, deployment, command, target, Math.max(hold.observedAbsentSlot, reviewed.finalizedSlot),
     );
     f.bank.svm.warpToSlot(f.bank.svm.getClock().slot + 1n);
     const migrate = () => f.submit([
@@ -220,13 +232,31 @@ test(
     const debit = await settleSourceMigration(
       sourceDb, deployment, f.bank, command, target, custody.after.finalizedSlot,
     );
-    const credit = await creditSuccessorReceipt(
-      successorDb, deployment, f.bank, command, target, custody.after.finalizedSlot,
+    const creditRpc = {
+      getGenesisHash: f.bank.getGenesisHash,
+      async getMultipleAccountsInfoAndContext(keys: PublicKey[]) {
+        assert.equal(keys.length, 8);
+        assert.equal(keys.at(-1)?.toBase58(), custody.receipt.address);
+        return f.bank.getMultipleAccountsInfoAndContext(keys);
+      },
+    };
+    await assert.rejects(creditReviewedMigrationSuccessor(
+      successorDb, deployment, creditRpc, command, target,
+      { ...review, operatorFingerprint: keyFingerprint(f.operator.publicKey) },
+      custody.after.finalizedSlot,
+    ), /operator key fingerprint/);
+    assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
+      privateAtoms: "0", reservedAtoms: "0",
+    });
+    const credit = await creditReviewedMigrationSuccessor(
+      successorDb, deployment, creditRpc, command, target, review, custody.after.finalizedSlot,
     );
     assert.equal(debit?.receiptAddress, custody.receipt.address);
     assert.equal(credit?.receiptAddress, custody.receipt.address);
     assert.equal(credit?.successorPolicy, policy);
-    assert.deepEqual(await creditSuccessorReceipt(successorDb, deployment, f.bank, command, target), credit);
+    assert.deepEqual(await creditReviewedMigrationSuccessor(
+      successorDb, deployment, creditRpc, command, target, review, custody.after.finalizedSlot,
+    ), credit);
     assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
       privateAtoms: amount, reservedAtoms: "0",
     });
