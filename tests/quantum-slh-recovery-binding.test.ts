@@ -92,7 +92,7 @@ function fixture() {
   };
   return {
     configAccount, policyAccount, activeAccount, one, two, reviewedPolicy, keys, value,
-    context, requests, target, review, continuation, programData,
+    context, requests, target, review, continuation, programData, activeWallet,
     verify: () => verifyReviewedSlhMigrationAfterRecovery(rpc, deployment, target, review, SOL_ASSET, continuation, 115),
   };
 }
@@ -105,7 +105,15 @@ test("reconstructs the reviewed policy through two finalized recovery hops in on
   assert.equal(result.finalizedSlot, 120);
   assert.equal(result.targetHash, migrationTargetHash(f.target).toString("hex"));
   assert.equal(result.programDataId, f.programData.toBase58());
+  assert.equal(result.ownerKeyRecord, f.review.ownerKeyRecord);
   assert.equal(result.operatorKeyRecord, f.review.operatorKeyRecord);
+  assert.deepEqual(result.recovery, {
+    fromEpoch: "3",
+    toEpoch: "5",
+    activeOwnerKeyRecord: f.continuation.activeOwnerKeyRecord,
+    activeWallet: f.activeWallet.toBase58(),
+    receiptAddresses: [f.one.address.toBase58(), f.two.address.toBase58()],
+  });
   assert.deepEqual(f.requests, [{ keys: f.keys, options: { commitment: "finalized", minContextSlot: 115 } }]);
 });
 

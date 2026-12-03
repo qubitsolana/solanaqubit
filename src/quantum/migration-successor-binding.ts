@@ -75,6 +75,16 @@ type BindingEvidence = {
   programDataId: string;
 };
 
+export type SlhRecoveryBindingEvidence = BindingEvidence & {
+  recovery: {
+    fromEpoch: string;
+    toEpoch: string;
+    activeOwnerKeyRecord: string;
+    activeWallet: string;
+    receiptAddresses: string[];
+  };
+};
+
 function demand(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
@@ -204,7 +214,11 @@ async function observeReviewedSuccessor(
   suite: RehearsalSuite,
   receiptAddress?: PublicKey,
   continuation?: SlhRecoveryContinuation,
-): Promise<{ evidence: BindingEvidence; receipt: AccountInfo<Buffer> | null }> {
+): Promise<{
+  evidence: BindingEvidence;
+  recovery?: SlhRecoveryBindingEvidence["recovery"];
+  receipt: AccountInfo<Buffer> | null;
+}> {
   demand(deployment.mode === "rehearsal", "Successor binding requires rehearsal mode.");
   const { genesisHash } = deployment;
   assertSolanaGenesis("localnet", genesisHash);
@@ -326,6 +340,13 @@ async function observeReviewedSuccessor(
       finalizedSlot: context.slot, targetHash, programDataId: programData.toBase58(),
       ownerKeyRecord: ownerKey.toBase58(), operatorKeyRecord: operatorKey.toBase58(),
     },
+    recovery: chain && {
+      fromEpoch: chain.originalEpoch.readBigUInt64LE().toString(),
+      toEpoch: chain.activeEpoch.readBigUInt64LE().toString(),
+      activeOwnerKeyRecord: chain.activeOwner.toBase58(),
+      activeWallet: new PublicKey(policyData.subarray(72, 104)).toBase58(),
+      receiptAddresses: chain.receipts.map((address) => address.toBase58()),
+    },
     receipt: receipt ?? null,
   };
 }
@@ -369,11 +390,12 @@ export async function verifyReviewedSlhMigrationAfterRecovery(
   asset: string,
   continuation: SlhRecoveryContinuation,
   minContextSlot = 0,
-): Promise<BindingEvidence> {
-  const { evidence } = await observeReviewedSuccessor(
+): Promise<SlhRecoveryBindingEvidence> {
+  const { evidence, recovery } = await observeReviewedSuccessor(
     connection, deployment, target, review, asset, minContextSlot, 2, undefined, continuation,
   );
-  return evidence;
+  demand(recovery, "Missing successor recovery evidence.");
+  return { ...evidence, recovery };
 }
 
 async function creditReviewedSuccessor(
