@@ -1,5 +1,5 @@
 {
-  "name": "solana-qubit-sdk",
+  "name": "@qubitsolana/solana-qubit-sdk",
   "version": "0.1.0",
   "description": "TypeScript clients for private Solana payments and optional post-quantum protected accounts.",
   "homepage": "https://solanaqubit.com/docs",
@@ -10,6 +10,9 @@
   },
   "license": "MIT",
   "type": "module",
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
   "engines": {
     "node": ">=24 <27"
   },

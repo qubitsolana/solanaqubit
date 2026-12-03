@@ -4,10 +4,10 @@ TypeScript clients for Qubit's private payment service and optional protected ac
 
 | Entry point | Use |
 | --- | --- |
-| `solana-qubit-sdk` | `PaymentClient` for ordinary wallet authorization |
-| `solana-qubit-sdk/quantum` | `QuantumClient` and supported protected-account configuration |
-| `solana-qubit-sdk/recovery-key` | Generate, import, back up, and lock a separate recovery key |
-| `solana-qubit-sdk/quantum/messages` | Inspect the versioned protected-account command format |
+| `@qubitsolana/solana-qubit-sdk` | `PaymentClient` for ordinary wallet authorization |
+| `@qubitsolana/solana-qubit-sdk/quantum` | `QuantumClient` and supported protected-account configuration |
+| `@qubitsolana/solana-qubit-sdk/recovery-key` | Generate, import, back up, and lock a separate recovery key |
+| `@qubitsolana/solana-qubit-sdk/quantum/messages` | Inspect the versioned protected-account command format |
 
 The clients receive a transport from your application. `PaymentClient` speaks the compatible `/v2` API and `QuantumClient` speaks `/v3`. Use the configuration from the intended Qubit deployment and keep its credentials server-side. Recovery key material belongs on the user's device. Store the encrypted or offline backup together with the protected account address and verified deployment details. Applications should check feature availability against their deployment before showing payment or recovery controls.
 
@@ -21,4 +21,4 @@ cd packages/sdk
 npm pack
 ```
 
-The package is ESM and supports Node.js 24–26. The source release and package availability are versioned separately.
+The package is ESM and supports Node.js 24–26. [GitHub releases](https://github.com/qubitsolana/solanaqubit/releases) carry the installable SDK archive and its SHA-256 checksum.
