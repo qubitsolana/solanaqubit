@@ -26,6 +26,10 @@ The immutable vault checks both owner and operator authorization for a protected
 
 This repository contains the backend, vault programs, client libraries, and verification tools. [Development history](docs/DEVELOPMENT.md) · [Verify a build](docs/RELEASING.md)
 
+## SOLQ token
+
+Mainnet mint address [`kozYrqNA4J915xX2nwBbTABsDqBNs7CF4VSxAP8RQQQ`](https://explorer.solana.com/address/kozYrqNA4J915xX2nwBbTABsDqBNs7CF4VSxAP8RQQQ).
+
 ## Next release
 
 We plan to use fees to fund daily rewards for eligible stakers.
