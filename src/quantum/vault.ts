@@ -57,6 +57,17 @@ export type QuantumPolicy = {
   nonce: Uint8Array;
 };
 
+export function outboundReceiptAddress(
+  program: PublicKey,
+  config: PublicKey,
+  nonce: Uint8Array,
+): PublicKey {
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from("out"), config.toBuffer(), Buffer.from(nonce)],
+    program,
+  )[0];
+}
+
 export class QuantumVault {
   readonly program: PublicKey;
   readonly config: PublicKey;
@@ -106,15 +117,15 @@ export class QuantumVault {
     direction: "in" | "out",
     payer = this.payer,
   ): PublicKey {
+    if (direction !== "in")
+      return outboundReceiptAddress(this.program, this.config, nonce);
     return PublicKey.findProgramAddressSync(
-      direction === "in"
-        ? [
-            Buffer.from("in"),
-            this.config.toBuffer(),
-            payer.toBuffer(),
-            Buffer.from(nonce),
-          ]
-        : [Buffer.from("out"), this.config.toBuffer(), Buffer.from(nonce)],
+      [
+        Buffer.from("in"),
+        this.config.toBuffer(),
+        payer.toBuffer(),
+        Buffer.from(nonce),
+      ],
       this.program,
     )[0];
   }

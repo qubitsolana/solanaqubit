@@ -16,6 +16,7 @@ import {
   type MigrationTarget,
 } from "../src/quantum/migration.js";
 import { TOKEN_PROGRAM, tokenAddress } from "../src/vault.js";
+import { findFinalizedMigrationReceipt } from "../src/quantum/migration-receipt.js";
 
 const sha = (b: Uint8Array) => createHash("sha256").update(b).digest();
 test("owner-authorized immutable-vault migration binds code, state and destination, consumes once and never uses the old wallet", async (t) => {
@@ -91,6 +92,11 @@ test("owner-authorized immutable-vault migration binds code, state and destinati
     nextKeyHash: migrationTargetHash(target),
     expiresAt: f.expiry(),
   };
+  const sourceDeployment = {
+    genesisHash: await f.connection.getGenesisHash(),
+    programId: f.vault.program.toBase58(),
+    configId: f.vault.config.toBase58(),
+  };
   await f.submit([
     f.vault.depositInstruction(f.policy, SOL_ASSET, "5000000", randomBytes(32)),
   ]);
@@ -149,11 +155,23 @@ test("owner-authorized immutable-vault migration binds code, state and destinati
     (await f.connection.getAccountInfo(pool))!.lamports,
     before + 2_000_000,
   );
-  const receipt = await f.connection.getAccountInfo(
-    f.vault.receiptAddress(command.nonce, "out"),
+  const receipt = await findFinalizedMigrationReceipt(
+    f.connection,
+    sourceDeployment,
+    command,
+    target,
   );
-  assert.equal(receipt!.data.length, 376);
-  assert.equal(receipt!.data.readBigUInt64LE(136), 2_000_000n);
+  assert.deepEqual(receipt, {
+    address: f.vault.receiptAddress(command.nonce, "out").toBase58(),
+    finalizedSlot: Number(f.bank.svm.getClock().slot),
+    genesisHash: sourceDeployment.genesisHash,
+    sourceProgramId: sourceDeployment.programId,
+    sourceConfigId: sourceDeployment.configId,
+    policy: command.policy,
+    asset: SOL_ASSET,
+    amount: "2000000",
+    targetHash: migrationTargetHash(target).toString("hex"),
+  });
   await assert.rejects(f.submit([instruction()]));
   assert.equal(
     (await f.connection.getAccountInfo(pool))!.lamports,
@@ -209,4 +227,21 @@ test("owner-authorized immutable-vault migration binds code, state and destinati
     (await f.connection.getTokenAccountBalance(source)).value.amount,
     "750000",
   );
+  const tokenReceipt = await findFinalizedMigrationReceipt(
+    f.connection,
+    sourceDeployment,
+    tokenCommand,
+    targetToken,
+  );
+  assert.deepEqual(tokenReceipt, {
+    address: f.vault.receiptAddress(tokenCommand.nonce, "out").toBase58(),
+    finalizedSlot: Number(f.bank.svm.getClock().slot),
+    genesisHash: sourceDeployment.genesisHash,
+    sourceProgramId: sourceDeployment.programId,
+    sourceConfigId: sourceDeployment.configId,
+    policy: tokenCommand.policy,
+    asset: mint.toBase58(),
+    amount: "250000",
+    targetHash: migrationTargetHash(targetToken).toString("hex"),
+  });
 });
