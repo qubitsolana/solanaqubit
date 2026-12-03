@@ -10,6 +10,8 @@ For the protected payout worker upgrade that separates account and payout locks,
 
 The protected runtime polls deposits and payouts independently. It bounds individual RPC requests, stops both pollers on shutdown, and waits for active work and HTTP requests before closing the database. A submission whose outcome is still unknown stays reserved for receipt reconciliation after restart.
 
+The protected runtime keeps a 16-connection database budget per process. It reserves 12 connections for queries, three for account locks, and one for payout locks. Lock sessions use the same keys across processes. A session whose unlock could not be confirmed is discarded before another request can use it.
+
 ## Local verification
 
 Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.

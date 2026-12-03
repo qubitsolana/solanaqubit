@@ -34,7 +34,7 @@ const schema = required("ZER0_QUANTUM_SCHEMA");
 if (schema !== "zer0_quantum")
   throw new Error("The runtime must use its separate zer0_quantum schema.");
 const url = required("ZER0_QUANTUM_DATABASE_URL"),
-  db = new Database(url, schema, [1, 2, 3, 4]);
+  db = new Database(url, schema, [1, 2, 3, 4], { isolateQuantumLocks: true });
 const shutdown = new AbortController();
 const connection = createQuantumRpcConnection(
   required("ZER0_QUANTUM_RPC_URL"), shutdown.signal,

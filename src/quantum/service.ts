@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
-import { Database, type Tx } from "../database.js";
+import { Database, type AdvisoryLockScope, type Tx } from "../database.js";
 import { Ledger } from "../ledger.js";
 import { Fault, amount, wallet } from "../domain.js";
 import { assertSolanaGenesis } from "../network.js";
@@ -137,25 +137,12 @@ export class QuantumService {
       assets: this.assets,
     };
   }
-  async lock<T>(
+  lock<T>(
     policy: string,
     work: () => Promise<T>,
-    scope: "account" | "payout" = "account",
+    scope: AdvisoryLockScope = "account",
   ): Promise<T> {
-    const lockKey = scope === "payout" ? `payout:${policy}` : policy;
-    const connection = await this.db.pool.connect();
-    try {
-      await connection.query(
-        "SELECT pg_advisory_lock(hashtextextended($1,73))",
-        [lockKey],
-      );
-      return await work();
-    } finally {
-      await connection
-        .query("SELECT pg_advisory_unlock(hashtextextended($1,73))", [lockKey])
-        .catch(() => {});
-      connection.release();
-    }
+    return this.db.withAdvisoryLock(policy, scope, work);
   }
   async sync(policy: string): Promise<QuantumSession> {
     policyIdentity(policy);
