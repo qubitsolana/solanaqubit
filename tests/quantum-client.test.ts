@@ -145,6 +145,67 @@ test("an altered quantum login challenge never receives a recovery-key signature
   key.destroy();
 });
 
+test("the quantum client uses the deployment selected at construction", async () => {
+  const config = settings();
+  const original = {
+    programId: config.programId,
+    configId: config.configId,
+    domain: config.domain,
+  };
+  const replacement = {
+    programId: keyAddress(),
+    configId: keyAddress(),
+    domain: toBase64(randomBytes(32)),
+  };
+  const key = RecoveryKey.generate();
+  const policy = keyAddress();
+  const wallet = keyAddress();
+  const epoch = "1";
+  const id = "12345678-1234-1234-1234-123456789abc";
+  const expiresAt = new Date(Date.now() + 300000).toISOString();
+  let signatures = 0;
+  let binding = replacement;
+  key.sign = () => {
+    signatures++;
+    return new Uint8Array(2420);
+  };
+  const transport: QuantumTransport = async <T>(path: string) => {
+    if (path === "/v3/auth/challenge") {
+      await Promise.resolve();
+      Object.assign(config, replacement);
+      const message = new TextEncoder().encode(
+        JSON.stringify({
+          purpose: "zer0-quantum-session-v1",
+          ...binding,
+          policy,
+          epoch,
+          id,
+          expiresAt,
+        }),
+      );
+      return { id, epoch, expiresAt, message: toBase64(message) } as T;
+    }
+    assert.equal(path, "/v3/auth/verify");
+    return { policy, wallet, epoch } as T;
+  };
+
+  try {
+    const client = new QuantumClient(config, transport);
+    await assert.rejects(client.signIn(key, policy), /does not match/);
+    assert.equal(signatures, 0);
+
+    binding = original;
+    assert.deepEqual(await client.signIn(key, policy), {
+      policy,
+      wallet,
+      epoch,
+    });
+    assert.equal(signatures, 1);
+  } finally {
+    key.destroy();
+  }
+});
+
 test("a wallet cannot mutate the reviewed quantum deposit in place", async () => {
   const config = settings(),
     key = RecoveryKey.generate(),

@@ -11,6 +11,8 @@ TypeScript clients for Qubit's private payment service and optional protected ac
 
 The clients receive a transport from your application. `PaymentClient` speaks the compatible `/v2` API and `QuantumClient` speaks `/v3`. Use the configuration from the intended Qubit deployment and keep its credentials server-side. Recovery key material belongs on the user's device. Store the encrypted or offline backup together with the protected account address and verified deployment details. Applications should check feature availability against their deployment before showing payment or recovery controls.
 
+`QuantumClient` uses the deployment and asset configuration supplied at construction for every approval. To switch to another verified deployment, create a new client and start a new approval. Existing client instances keep their original configuration for authorization.
+
 ## Build and package
 
 From the repository root, install the reviewed workspace dependencies and pack only the SDK subpackage. The pack step compiles the shared client modules and emits JavaScript and TypeScript declarations.
