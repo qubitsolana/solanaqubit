@@ -17,6 +17,8 @@ test("HTTP wallet flow preserves ownership boundaries and ignores fabricated act
     Keypair.generate().publicKey.toBase58(),
     Keypair.generate().publicKey.toBase58(),
   );
+  const slot = 424_242;
+  const readSlot = t.mock.method(vault.connection, "getSlot", async () => slot);
   const intents = new Intents(f.db, f.ledger, "localhost:4400", "localnet", {
     async assertDestination() {},
   });
@@ -53,6 +55,9 @@ test("HTTP wallet flow preserves ownership boundaries and ignores fabricated act
     });
     return { status: res.status, body: (await res.json()) as any };
   }
+  const publicSlot = { jsonrpc: "2.0", id: 1, method: "getSlot" };
+  const expectedSlot = { status: 200, body: { jsonrpc: "2.0", id: 1, result: slot } };
+  assert.deepEqual(await request("/rpc", publicSlot), expectedSlot);
   assert.equal((await request("/v1/zer0/balances?owner=" + owner)).status, 401);
   const c = (await request("/auth/wallet-login/challenge", { pubkey: owner }))
     .body;
@@ -123,6 +128,9 @@ test("HTTP wallet flow preserves ownership boundaries and ignores fabricated act
   );
   assert.equal(execution.status, 200);
   assert.equal(execution.body.operation.status, "confirmed");
+  assert.deepEqual(await request("/rpc", publicSlot), expectedSlot);
+  assert.ok(readSlot.mock.calls.length > 0);
+  for (const call of readSlot.mock.calls) assert.deepEqual(call.arguments, ["finalized"]);
   assert.equal(
     (await request("/v1/zer0/balances?owner=" + owner, undefined, login.token))
       .body.privateAtoms,

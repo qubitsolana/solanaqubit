@@ -58,6 +58,26 @@ export function createApplication(options: ServerOptions) {
   const transportLimit = new WindowLimiter(2400);
   const loginLimit = new WindowLimiter(30);
   const walletLimit = new WindowLimiter(240);
+  let publicSlot: { value: number; observedAt: number } | undefined;
+  let pendingSlot: Promise<number> | undefined;
+
+  function finalizedSlot(): Promise<number> {
+    if (publicSlot && performance.now() - publicSlot.observedAt < 1_000)
+      return Promise.resolve(publicSlot.value);
+    pendingSlot ??= vault.connection
+      .getSlot("finalized")
+      .then((value) => {
+        if (!Number.isSafeInteger(value) || value < 0)
+          throw new Error("Invalid finalized Solana slot.");
+        publicSlot = { value, observedAt: performance.now() };
+        return value;
+      })
+      .finally(() => {
+        pendingSlot = undefined;
+      });
+    return pendingSlot;
+  }
+
   async function writesAllowed() {
     const state = (
       await db.pool.query("SELECT mode FROM deployment_state WHERE singleton")
@@ -139,14 +159,7 @@ export function createApplication(options: ServerOptions) {
         if (method === "getHealth") result = "ok";
         else if (method === "getVersion")
           result = { "solana-core": "zer0-payment-v2", "feature-set": 0 };
-        else if (method === "getSlot")
-          result = Number(
-            (
-              await db.pool.query(
-                "SELECT COALESCE(max(sequence),0)::text n FROM journal",
-              )
-            ).rows[0].n,
-          );
+        else if (method === "getSlot") result = await finalizedSlot();
         else
           return send(res, 200, {
             jsonrpc: "2.0",
