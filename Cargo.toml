@@ -1,0 +1,16 @@
+[workspace]
+members = ["programs/zer0-vault", "programs/zer0-quantum-vault"]
+resolver = "2"
+
+[profile.release]
+overflow-checks = true
+lto = "fat"
+codegen-units = 1
+
+# The verifier's published release profile uses wrapping kernel arithmetic.
+# Keep checked arithmetic for the vault and all payment/accounting code.
+[profile.release.package.solana-ml-dsa]
+overflow-checks = false
+
+[profile.release.package.solana-shake]
+overflow-checks = false

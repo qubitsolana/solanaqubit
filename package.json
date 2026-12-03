@@ -1,0 +1,40 @@
+{
+  "name": "solana-qubit-payment-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24 <27"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test build/tests/*.test.js",
+    "test:rpc": "npm run build && node --test build/integration/*.test.js",
+    "quantum:demo": "npm run build && node scripts/quantum-demo.mjs",
+    "quantum:start": "node build/src/quantum/cli.js",
+    "start": "node build/src/cli.js serve",
+    "migrate": "node build/src/cli.js migrate",
+    "check": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "0.7.1",
+    "@solana/web3.js": "1.99.0",
+    "buffer": "6.0.3",
+    "jose": "6.2.18",
+    "node-fetch": "2.7.0",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@solana/kit": "8.6.0",
+    "@types/node": "24.10.1",
+    "@types/pg": "8.23.1",
+    "litesvm": "1.6.2",
+    "typescript": "5.9.3"
+  },
+  "overrides": {
+    "uuid": "11.1.1",
+    "stream-json": "3.9.0"
+  },
+  "description": "Private Solana payments and optional post-quantum protected accounts.",
+  "license": "MIT"
+}

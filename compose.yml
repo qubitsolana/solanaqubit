@@ -1,0 +1,16 @@
+services:
+  database:
+    image: postgres:16-alpine
+    ports: ["127.0.0.1:55439:5432"]
+    environment:
+      POSTGRES_USER: zer0_candidate
+      POSTGRES_PASSWORD: local-test-only
+      POSTGRES_DB: zer0_candidate
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zer0_candidate"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+    volumes: ["candidate-db:/var/lib/postgresql/data"]
+volumes:
+  candidate-db:

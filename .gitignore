@@ -1,0 +1,17 @@
+node_modules/
+build/
+target/
+.anchor/
+.local/
+.private/
+.venv/
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*.log
+*-keypair.json
+__pycache__/
+test-ledger/
