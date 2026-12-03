@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { PublicKey, type AccountInfo, type Connection } from "@solana/web3.js";
+import { SOLANA_GENESIS } from "../network.js";
 import { discriminator } from "../vault.js";
 import { keyFingerprint, PQ_PUBLIC_KEY_BYTES } from "./crypto.js";
 import { KEY_SPACE } from "./vault.js";
 
-export const MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+export const MAINNET_GENESIS = SOLANA_GENESIS["mainnet-beta"];
 export const UPGRADEABLE_LOADER = new PublicKey(
   "BPFLoaderUpgradeab1e11111111111111111111111",
 );

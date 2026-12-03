@@ -3,6 +3,7 @@ import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import { Database } from "../database.js";
 import { Ledger } from "../ledger.js";
 import { Fault, amount, wallet } from "../domain.js";
+import { assertSolanaGenesis } from "../network.js";
 import { keyFingerprint, verifyQuantum } from "./crypto.js";
 import {
   REGISTER,
@@ -14,7 +15,10 @@ import {
 } from "./messages.js";
 import type { QuantumPolicy, QuantumVault } from "./vault.js";
 import type { QuantumSponsorship } from "./sponsor.js";
-import { isVerifiedQuantumRelease, type QuantumReleaseReport, MAINNET_GENESIS } from "./release-preflight.js";
+import {
+  isVerifiedQuantumRelease,
+  type QuantumReleaseReport,
+} from "./release-preflight.js";
 
 export type QuantumAsset = { mint: string; symbol: string; decimals: number };
 export type StoredCommand = Omit<QuantumCommand, "nonce" | "nextKeyHash"> & {
@@ -110,21 +114,9 @@ export class QuantumService {
     this.ledger = new Ledger(db, vault.config.toBase58(), policyIdentity);
   }
   async initialize(): Promise<void> {
-    const genesis = await this.vault.connection.getGenesisHash();
-    if (genesis === MAINNET_GENESIS && this.network !== "mainnet-beta")
-      throw new Error("Quantum candidate refuses Solana mainnet.");
-    if (this.network === "mainnet-beta" && (genesis !== MAINNET_GENESIS || !isVerifiedQuantumRelease(this.release)))
+    assertSolanaGenesis(this.network, await this.vault.connection.getGenesisHash());
+    if (this.network === "mainnet-beta" && !isVerifiedQuantumRelease(this.release))
       throw new Error("Quantum release does not match mainnet.");
-    if (
-      this.network === "devnet" &&
-      genesis !== "EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
-    )
-      throw new Error("Quantum RPC does not match devnet.");
-    if (
-      this.network === "localnet" &&
-      genesis === "EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
-    )
-      throw new Error("Quantum local mode cannot use a public chain.");
     const config = await this.vault.configuration();
     if (!Buffer.from(config.domain).equals(Buffer.from(this.domain)))
       throw new Error("Quantum vault domain mismatch.");

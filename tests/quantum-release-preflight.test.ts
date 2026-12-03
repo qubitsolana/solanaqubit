@@ -8,7 +8,6 @@ import {
   type Connection,
 } from "@solana/web3.js";
 import {
-  MAINNET_GENESIS,
   UPGRADEABLE_LOADER,
   verifyQuantumRelease,
   isVerifiedQuantumRelease,
@@ -18,6 +17,9 @@ import {
 import { discriminator } from "../src/vault.js";
 import { RecoveryKey, keyFingerprint } from "../src/quantum/crypto.js";
 import { KEY_SPACE } from "../src/quantum/vault.js";
+import { assertSolanaGenesis, SOLANA_GENESIS } from "../src/network.js";
+
+const rpcMainnetGenesis = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 
 function fixture() {
   const program = Keypair.generate().publicKey;
@@ -98,7 +100,7 @@ function fixture() {
     );
   const seen: { commitment?: unknown; minContextSlot?: number }[] = [];
   const sources = [cloneEntries(), cloneEntries()];
-  let genesis = [MAINNET_GENESIS, MAINNET_GENESIS];
+  let genesis = [rpcMainnetGenesis, rpcMainnetGenesis];
   let slot = 103;
   const rpcs = sources.map((accounts, i) => ({
     provider: `Provider ${i + 1}`,
@@ -138,8 +140,8 @@ function fixture() {
     programData: programData.toBase58(),
     config: config.toBase58(),
     operator: operator.toBase58(),
-    wrongGenesis: () => {
-      genesis = [MAINNET_GENESIS, "not-mainnet"];
+    wrongGenesis: (value = "not-mainnet") => {
+      genesis = [rpcMainnetGenesis, value];
     },
     staleSlot: () => {
       slot = 99;
@@ -165,6 +167,24 @@ test("release preflight verifies immutable exact program and pinned config throu
     ),
   );
   assert.ok(!JSON.stringify(result).includes("never-report-this"));
+});
+
+test("cluster guards require full RPC hashes and keep public networks out of local mode", async () => {
+  const candidate = fixture();
+  const shortMainnetId = rpcMainnetGenesis.slice(0, 32);
+  candidate.wrongGenesis(shortMainnetId);
+  await assert.rejects(
+    verifyQuantumRelease(candidate.manifest, candidate.binary, candidate.rpcs),
+    /Release RPC 2: Release RPC is not Solana mainnet/,
+  );
+  assert.doesNotThrow(() => assertSolanaGenesis("mainnet-beta", rpcMainnetGenesis));
+  assert.doesNotThrow(() => assertSolanaGenesis("devnet", SOLANA_GENESIS.devnet));
+  assert.throws(() => assertSolanaGenesis("mainnet-beta", shortMainnetId));
+  assert.throws(() => assertSolanaGenesis("devnet", SOLANA_GENESIS.devnet.slice(0, 32)));
+  assert.throws(() => assertSolanaGenesis("mainnet-beta", SOLANA_GENESIS.devnet));
+  for (const publicHash of Object.values(SOLANA_GENESIS))
+    assert.throws(() => assertSolanaGenesis("localnet", publicHash));
+  assert.doesNotThrow(() => assertSolanaGenesis("localnet", Keypair.generate().publicKey.toBase58()));
 });
 
 function flip(bytes: Buffer, offset: number) {

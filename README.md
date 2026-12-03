@@ -1,53 +1,42 @@
-# Solana zer0 payment backend
+# Solana Qubit
 
-A new payment-specific backend for Solana zer0: wallet authentication, a transactional private ledger, signed payment intents, finality-checked deposits, durable payout jobs, and an independently implemented Solana vault program.
+Solana Qubit combines private payments with optional post-quantum cryptography (PQC) for protected accounts. Payments between Qubit accounts settle on an operator-managed ledger. Deposits and payouts settle publicly on Solana.
 
-**Candidate only. This code is not the current mainnet deployment.** The existing app remains on its existing backend until an explicitly reviewed migration. This implementation has not received an independent security audit; inherited audit reports do not cover it.
+Protected accounts use a separate ML-DSA-44 key. The Solana vault checks both owner and operator authorization for a protected withdrawal. The owner key can recover the account to a new Solana wallet without a signature from the old wallet. See the [protocol overview](docs/PROTOCOL.md) for the custody and authorization model.
 
-## Structure
+This repository contains the payment service, vault programs, client libraries, and local verification tooling. [Use Qubit](https://solanaqubit.com) · [Read the protected wallet docs](https://solanaqubit.com/docs/quantum-protection) · [Verify a build](docs/RELEASING.md)
 
-| Component | Responsibility |
-| --- | --- |
-| `src/auth.ts` | Wallet challenges, signature verification and revocable sessions |
-| `src/intents.ts` | Domain-bound, expiring payment authorizations |
-| `src/ledger.ts` | Integer balances, balanced journal events and reservations |
-| `src/settlement.ts` | Leased payout jobs, durable signed bytes and receipt reconciliation |
-| `src/vault.ts` | The new vault's wire contract and finalized account verification |
-| `src/deposits.ts` | Receipt observation and failed/expired deposit reconciliation |
-| `src/client.ts` | Browser adapter that checks each review before wallet approval |
-| `src/migration.ts` | Signed, backed snapshots imported into a frozen candidate |
-| `programs/zer0-vault` | New SPL-token custody program with unique deposit/payout receipts |
+See the [development history](docs/DEVELOPMENT.md) for the changes leading to the public source release.
 
-This does not embed the Private Channels runtime or import its crates. It uses standard Solana SDKs, SPL Token, Anchor, PostgreSQL, Node.js and JOSE. The application-facing endpoints intentionally retain compatibility where possible. See [origin and scope](docs/ORIGIN.md).
+## Build and test locally
 
-## Local verification
-
-Requirements: Node 24+, Docker, and Agave 4.2.0's `cargo build-sbf` for the program builds.
+Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The build and type check run without a wallet, database, or RPC provider.
 
 ```sh
-npm ci --ignore-scripts
-docker compose -p solana0-independent up -d --wait
+npm ci --ignore-scripts --include=optional
+npm run check
+npm run build
+```
+
+Run the full suite with fresh local test keys and loopback services. The named Compose project starts a database on port 55439. The validator suite uses separate loopback ports and refuses public-chain genesis hashes.
+
+```sh
+docker compose -p qubit-source-test up -d --wait
 cargo build-sbf --tools-version v1.54 --manifest-path programs/zer0-vault/Cargo.toml --sbf-out-dir target/deploy -- --locked
 cargo build-sbf --tools-version v1.54 --arch v3 --manifest-path programs/zer0-quantum-vault/Cargo.toml --sbf-out-dir target/deploy -- --locked
 npm test
+python3 scripts/test-rpc.py
+docker compose -p qubit-source-test down -v
 ```
 
-The standard tests use a fresh schema in the isolated local PostgreSQL database and execute the compiled program in LiteSVM. No mainnet wallet or RPC credential is needed. `npm run test:rpc` additionally runs against a local validator preloaded with this program at `127.0.0.1:18991`; it refuses public-chain genesis hashes.
+The two program directory names retain their stable artifact names. The standard local builds use development addresses. The protected program reads an explicit program address at build time for reviewed release binaries.
 
-The fixed program address in this candidate is a **development address**. Its local key is test material, not an approved production deployment authority. A reviewed release must use fresh production authorities and record the final binary hash and program address.
+| Path | Responsibility |
+| --- | --- |
+| `src/` | Authentication, journal, payment intents, and settlement |
+| `src/quantum/` | Protected accounts, signing, recovery, and release verification |
+| `programs/` | Solana custody and post-quantum verification |
+| `sql/` | Versioned PostgreSQL schemas |
+| `tests/` and `integration/` | Unit, ledger, SVM, and local validator coverage |
 
-## Configuration and operation
-
-`npm run migrate` applies the schema. `npm start` starts the API. `node build/src/cli.js worker` starts deposit observation and payout reconciliation. Required environment names are listed in [.env.example](.env.example). Database URLs may be read from `DATABASE_URL_FILE`; operator signatures come from a remote Vault Transit signer. Keep session and operator credentials in separate processes and grants.
-
-The default listen address is loopback. Public writes stay disabled outside local mode unless the database is explicitly in `serving` mode and the observer, settlement worker and reconciliation checks are fresh and healthy. No API route activates production mode or performs a migration.
-
-The program currently supports standard SPL Token assets. The live product's current USDC features are the compatibility target. Native SOL, arbitrary program execution, Token-2022 extensions, permissionless emergency exits and token utility are not silently claimed by this candidate.
-
-## Cutover
-
-See [migration and rollback](docs/CUTOVER.md). Building this code does not migrate existing balances. Never point the live app at an empty candidate ledger, and never enable both ledgers to spend the same funds.
-
-## Independent-key recovery candidate
-
-[Quantum custody and recovery](docs/QUANTUM.md) adds a separate ML-DSA key, on-chain owner/operator authorization, and recovery to a new wallet with old-key revocation. It uses a separate ledger schema, API and opt-in frontend route. It is not enabled on the live service and does not automatically protect or migrate existing balances.
+See [origin and notices](docs/ORIGIN.md) and the [MIT license](LICENSE).

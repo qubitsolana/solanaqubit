@@ -19,6 +19,7 @@ import {
 import { SettlementWorker } from "../src/settlement.js";
 import { fixture, signed } from "../tests/support.js";
 import { setTimeout } from "node:timers/promises";
+import { assertSolanaGenesis } from "../src/network.js";
 
 const rpc = "http://127.0.0.1:18991";
 const program = new PublicKey("B6cPFKXvUfofqHcjGQo3mfpw54RYwpyr2EdQUudKL8Ut");
@@ -45,8 +46,7 @@ test(
       }
     }
     assert(genesis, "The isolated validator did not start");
-    assert.notEqual(genesis, "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp");
-    assert.notEqual(genesis, "EtWTRABZaYq6iMfeYKouRu166VU2xqa1");
+    assertSolanaGenesis("localnet", genesis);
     assert.equal(
       (await c.getAccountInfo(program))?.executable,
       true,

@@ -1,7 +1,11 @@
-.git
-.private
-.env
+**/.git
+**/.private
+**/.local
+**/.env*
+**/*-keypair.json
+**/*.pem
+**/*.key
+**/*.log
 node_modules
 build
 target
-*.log

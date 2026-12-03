@@ -13,6 +13,7 @@ import { SettlementWorker } from "./settlement.js";
 import { TransitSigner } from "./signer.js";
 import { DepositObserver } from "./deposits.js";
 import { reconcileCustody } from "./reconciliation.js";
+import { assertSolanaGenesis } from "./network.js";
 
 function required(key: string): string {
   const value =
@@ -39,22 +40,7 @@ if (action === "migrate") {
   if (!["localnet", "devnet", "mainnet-beta"].includes(network))
     throw new Error("Invalid network");
   const connection = new Connection(required("SOLANA_RPC_URL"), "finalized");
-  const genesis = await connection.getGenesisHash();
-  if (
-    network === "mainnet-beta" &&
-    genesis !== "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
-  )
-    throw new Error("RPC is not Solana mainnet");
-  if (network === "devnet" && genesis !== "EtWTRABZaYq6iMfeYKouRu166VU2xqa1")
-    throw new Error("RPC is not Solana devnet");
-  if (
-    network === "localnet" &&
-    [
-      "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
-      "EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
-    ].includes(genesis)
-  )
-    throw new Error("Local mode cannot use a public chain");
+  assertSolanaGenesis(network, await connection.getGenesisHash());
   const vault = new VaultClient(
     connection,
     required("VAULT_PROGRAM_ID"),

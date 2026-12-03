@@ -21,6 +21,7 @@ import { fixture, signed } from "./support.js";
 import { setTimeout } from "node:timers/promises";
 import { svmConnection } from "./svm.js";
 import { Intents } from "../src/intents.js";
+import { assertSolanaGenesis } from "../src/network.js";
 import { createApplication } from "../src/server.js";
 import {
   PaymentClient,
@@ -55,8 +56,7 @@ test(
       }
     }
     assert(genesis, "The isolated validator did not start");
-    assert.notEqual(genesis, "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp");
-    assert.notEqual(genesis, "EtWTRABZaYq6iMfeYKouRu166VU2xqa1");
+    assertSolanaGenesis("localnet", genesis);
     assert.equal(
       (await c.getAccountInfo(program))?.executable,
       true,

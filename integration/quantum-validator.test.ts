@@ -10,6 +10,7 @@ import {
   type TransactionInstruction,
 } from "@solana/web3.js";
 import { QuantumVault, QUANTUM_PROGRAM } from "../src/quantum/vault.js";
+import { assertSolanaGenesis } from "../src/network.js";
 import { RecoveryKey, keyFingerprint } from "../src/quantum/crypto.js";
 import {
   REGISTER,
@@ -26,8 +27,7 @@ test(
   async (t) => {
     const connection = new Connection("http://127.0.0.1:18991", "confirmed");
     const genesis = await connection.getGenesisHash();
-    assert.notEqual(genesis, "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp");
-    assert.notEqual(genesis, "EtWTRABZaYq6iMfeYKouRu166VU2xqa1");
+    assertSolanaGenesis("localnet", genesis);
     const program = new PublicKey(QUANTUM_PROGRAM);
     assert.equal(
       (await connection.getAccountInfo(program, "confirmed"))?.executable,

@@ -1,7 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { createPrivateKey, sign } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import { Database } from "../database.js";
+import { assertSolanaGenesis } from "../network.js";
 import { RemoteQuantumSigner } from "./signer.js";
 import { QuantumVault } from "./vault.js";
 import { QuantumService, type QuantumAsset } from "./service.js";
@@ -31,16 +33,9 @@ if (schema !== "zer0_quantum")
   throw new Error("The runtime must use its separate zer0_quantum schema.");
 const url = required("ZER0_QUANTUM_DATABASE_URL"),
   db = new Database(url, schema, [1, 2, 3, 4]);
+const connection = new Connection(required("ZER0_QUANTUM_RPC_URL"), "finalized");
+assertSolanaGenesis(network, await connection.getGenesisHash());
 await db.migrate();
-const connection = new Connection(
-    required("ZER0_QUANTUM_RPC_URL"),
-    "finalized",
-  ),
-  genesis = await connection.getGenesisHash();
-if (genesis === "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" && network !== "mainnet-beta")
-  throw new Error("Quantum candidate refuses mainnet RPC.");
-if (network === "devnet" && genesis !== "EtWTRABZaYq6iMfeYKouRu166VU2xqa1")
-  throw new Error("RPC does not match devnet.");
 const payer = Keypair.fromSecretKey(
   Uint8Array.from(
     JSON.parse(await readFile(required("ZER0_QUANTUM_PAYER_FILE"), "utf8")),
@@ -56,7 +51,8 @@ const privateKey = createPrivateKey({
   ]),
 });
 const submit = async (instructions: any[], extras: Keypair[] = []) => {
-  const latest = await connection.getLatestBlockhash("finalized");
+  const { context, value: latest } =
+    await connection.getLatestBlockhashAndContext("confirmed");
   const transaction = new Transaction({
     feePayer: payer.publicKey,
     blockhash: latest.blockhash,
@@ -69,15 +65,27 @@ const submit = async (instructions: any[], extras: Keypair[] = []) => {
   );
   const signature = await connection.sendRawTransaction(
     transaction.serialize(),
-    { skipPreflight: false, preflightCommitment: "finalized" },
+    {
+      skipPreflight: false,
+      preflightCommitment: "confirmed",
+      minContextSlot: context.slot,
+      maxRetries: 5,
+    },
   );
-  const result = await connection.confirmTransaction(
-    { signature, ...latest },
-    "finalized",
-  );
-  if (result.value.err)
-    throw new Error("Candidate transaction failed on-chain.");
-  return signature;
+  // Follow finality from HTTP status rather than depending on a provider's
+  // websocket transport for each instruction in a multi-step operation.
+  const deadline = Date.now() + 120_000;
+  while (Date.now() < deadline) {
+    const { value: [status] } = await connection.getSignatureStatuses([signature]);
+    if (status?.confirmationStatus === "finalized") {
+      if (status.err) throw new Error("Quantum transaction failed on-chain.");
+      return signature;
+    }
+    if (!status && (await connection.getBlockHeight("finalized")) > latest.lastValidBlockHeight)
+      break;
+    await delay(1_000);
+  }
+  throw new Error("Quantum transaction finality is unresolved.");
 };
 const vault = new QuantumVault(
   connection,

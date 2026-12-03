@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Keypair } from "@solana/web3.js";
 import { createSignerConnection } from "../src/quantum/signer-rpc.js";
+import { SOLANA_GENESIS } from "../src/network.js";
 
 test("signer RPC performs real HTTP account reads without invoking global fetch", async (t) => {
   const oldFetch = globalThis.fetch;
@@ -30,7 +31,7 @@ test("signer RPC performs real HTTP account reads without invoking global fetch"
         id: body.id,
         result:
           body.method === "getGenesisHash"
-            ? "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
+            ? SOLANA_GENESIS["mainnet-beta"]
             : {
                 context: { slot: 123 },
                 value: {
@@ -54,7 +55,7 @@ test("signer RPC performs real HTTP account reads without invoking global fetch"
   );
   assert.equal(
     await connection.getGenesisHash(),
-    "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+    SOLANA_GENESIS["mainnet-beta"],
   );
   const result = await connection.getAccountInfoAndContext(
     account,

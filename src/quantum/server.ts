@@ -181,12 +181,27 @@ export function createQuantumApplication(
     } catch (error) {
       if (error instanceof Fault)
         send(res, error.status, { error: error.message, code: error.code });
-      else
+      else {
+        // RPC exception text can contain credential URLs. Keep a structured
+        // error category and omit the raw request, message, and stack.
+        const name = error instanceof Error ? error.name : "UnknownError";
+        const message = error instanceof Error ? error.message : "";
+        const category = /blockhash|last valid block/i.test(message)
+          ? "blockhash"
+          : /computational budget|compute units/i.test(message)
+            ? "compute_budget"
+            : /429|rate limit/i.test(message)
+              ? "rate_limit"
+              : /timed?\s*out|timeout/i.test(message)
+                ? "timeout"
+                : "other";
+        console.error("Quantum API failure", /^[A-Za-z]{1,80}$/.test(name) ? name : "Error", category);
         send(res, 503, {
           error:
             "The quantum service could not complete the request. Check activity before retrying.",
           code: "service_unavailable",
         });
+      }
     }
   });
   app.requestTimeout = 15000;
