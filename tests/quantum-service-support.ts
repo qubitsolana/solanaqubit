@@ -19,12 +19,12 @@ import {
 import { QuantumService, type QuantumRail } from "../src/quantum/service.js";
 import type { QuantumPolicy } from "../src/quantum/vault.js";
 
-export async function serviceFixture() {
+export async function serviceFixture(migrationVersions: readonly number[] = [1, 2, 3]) {
   const schema = `test_pq_${randomBytes(6).toString("hex")}`;
   const db = new Database(
     "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate",
     schema,
-    [1, 2, 3],
+    migrationVersions,
     { isolateQuantumLocks: true },
   );
   await db.migrate();

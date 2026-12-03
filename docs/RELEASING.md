@@ -14,6 +14,8 @@ The protected runtime keeps a 16-connection database budget per process. It rese
 
 When a protected operation detects that its lock session disconnected, it cancels that operation's RPC requests and rolls back any ledger transaction that has not started committing. A submission that reached Solana before the disconnect stays reserved and is reconciled against its finalized receipt. Idle session failures allow the pool to reconnect without terminating the service.
 
+A lost transaction connection is discarded and its result is reported as unresolved. Retried enrollment and recovery plans must verify the finalized wallet, key record and epoch before completing bookkeeping and clearing the stored allocation key.
+
 ## Local verification
 
 Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.
