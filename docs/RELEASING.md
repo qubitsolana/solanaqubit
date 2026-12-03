@@ -5,3 +5,19 @@ Use a reviewed commit and build both vaults with the pinned SBF toolchain. Prese
 A mainnet deployment requires observing the deployed bytes, upgrade authority, configuration, and operator identity from independently configured RPC providers. Use separate canary accounts and verify a deposit, transfer, recovery, and payout before announcing availability. Record the receipts and distinguish local tests from production evidence.
 
 Publish source and verification artifacts associated with the tested commit. Run checks on every PR and create release notes from reviewed changes. Keep environment credentials, signing material, recovery backups, deployment hosts, and service configuration out of the repository and artifacts.
+
+## Local verification
+
+Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.
+
+```sh
+npm ci --ignore-scripts --include=optional
+docker compose -p qubit-source-test up -d --wait
+cargo build-sbf --tools-version v1.54 --manifest-path programs/zer0-vault/Cargo.toml --sbf-out-dir target/deploy -- --locked
+cargo build-sbf --tools-version v1.54 --arch v3 --manifest-path programs/zer0-quantum-vault/Cargo.toml --sbf-out-dir target/deploy -- --locked
+npm test
+python3 scripts/test-rpc.py
+docker compose -p qubit-source-test down -v
+```
+
+The standard local builds use development addresses. The protected program reads an explicit program address at build time for reviewed release binaries.
