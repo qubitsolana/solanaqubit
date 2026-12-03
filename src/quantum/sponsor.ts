@@ -40,6 +40,11 @@ export class QuantumSponsorBudget implements QuantumSponsorship {
     });
   }
   async complete(planId: string): Promise<void> {
-    await this.db.pool.query("UPDATE quantum_sponsor_plans SET completed_at=COALESCE(completed_at,now()) WHERE plan_id=$1",[planId]);
+    await this.db.atomic(async (tx) => {
+      await tx.query(
+        "UPDATE quantum_sponsor_plans SET completed_at=COALESCE(completed_at,now()) WHERE plan_id=$1",
+        [planId],
+      );
+    });
   }
 }

@@ -2,6 +2,7 @@ import { Pool, type PoolClient } from "pg";
 import { setTimeout } from "node:timers/promises";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 export type Tx = PoolClient;
 export type AdvisoryLockScope = "account" | "payout";
@@ -9,12 +10,16 @@ export type AdvisoryLockScope = "account" | "payout";
 export class Database {
   readonly pool: Pool;
   private readonly lockPools?: Record<AdvisoryLockScope, Pool>;
+  private readonly advisoryContext = new AsyncLocalStorage<AbortSignal>();
 
   constructor(
     url: string,
     readonly schema = "zer0",
     readonly migrationVersions: readonly number[] = [1, 2],
-    { isolateQuantumLocks = false }: { isolateQuantumLocks?: boolean } = {},
+    private readonly options: {
+      isolateQuantumLocks?: boolean;
+      onConnectionError?: () => void;
+    } = {},
   ) {
     if (!/^[a-z][a-z0-9_]*$/.test(schema)) throw new Error("Invalid schema");
     const config = {
@@ -23,41 +28,68 @@ export class Database {
       connectionTimeoutMillis: 5000,
       options: `-c search_path=${schema}`,
     };
-    this.pool = new Pool({ ...config, max: isolateQuantumLocks ? 12 : 16 });
-    if (isolateQuantumLocks) {
+    const createPool = (max: number) =>
+      new Pool({ ...config, max }).on("error", () => options.onConnectionError?.());
+    this.pool = createPool(options.isolateQuantumLocks ? 12 : 16);
+    if (options.isolateQuantumLocks) {
       this.lockPools = {
-        account: new Pool({ ...config, max: 3 }),
-        payout: new Pool({ ...config, max: 1 }),
+        account: createPool(3),
+        payout: createPool(1),
       };
     }
+  }
+  get advisoryLockSignal(): AbortSignal | undefined {
+    return this.advisoryContext.getStore();
   }
   async withAdvisoryLock<T>(
     key: string,
     scope: AdvisoryLockScope,
     work: () => Promise<T>,
   ): Promise<T> {
+    const parent = this.advisoryLockSignal;
+    parent?.throwIfAborted();
     const connection = await (this.lockPools?.[scope] ?? this.pool).connect();
     const lockKey = scope === "payout" ? `payout:${key}` : key;
+    const controller = new AbortController();
+    const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
+    const onDisconnect = () => {
+      if (controller.signal.aborted) return;
+      controller.abort(new Error("Database advisory lock connection was lost."));
+      this.options.onConnectionError?.();
+    };
+    connection.on("error", onDisconnect);
+    connection.on("end", onDisconnect);
     let unlocked = false;
     try {
+      signal.throwIfAborted();
       await connection.query(
         "SELECT pg_advisory_lock(hashtextextended($1,73))",
         [lockKey],
       );
       try {
-        return await work();
+        signal.throwIfAborted();
+        const result = await this.advisoryContext.run(signal, work);
+        signal.throwIfAborted();
+        return result;
       } finally {
-        try {
-          const { rows: [result] } = await connection.query<{ unlocked: boolean }>(
-            "SELECT pg_advisory_unlock(hashtextextended($1,73)) AS unlocked",
-            [lockKey],
-          );
-          unlocked = result?.unlocked === true;
-        } catch {
-          // An uncertain unlock leaves this session unsafe to reuse.
+        if (!controller.signal.aborted) {
+          try {
+            const { rows: [result] } = await connection.query<{ unlocked: boolean }>(
+              "SELECT pg_advisory_unlock(hashtextextended($1,73)) AS unlocked",
+              [lockKey],
+            );
+            unlocked = result?.unlocked === true;
+          } catch {
+            // An uncertain unlock leaves this session unsafe to reuse.
+          }
         }
       }
+    } catch (error) {
+      signal.throwIfAborted();
+      throw error;
     } finally {
+      connection.off("error", onDisconnect);
+      connection.off("end", onDisconnect);
       connection.release(!unlocked);
     }
   }
@@ -109,19 +141,48 @@ export class Database {
     });
   }
   async atomic<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
+    const lock = this.advisoryLockSignal;
     for (let attempt = 0; ; attempt++) {
+      lock?.throwIfAborted();
       const tx = await this.pool.connect();
+      let disconnected = false;
+      let reusable = true;
+      const onDisconnect = () => {
+        if (disconnected) return;
+        disconnected = true;
+        reusable = false;
+        this.options.onConnectionError?.();
+      };
+      const assertConnected = () => {
+        if (disconnected) throw new Error("Database transaction connection was lost.");
+        lock?.throwIfAborted();
+      };
+      tx.on("error", onDisconnect);
+      tx.on("end", onDisconnect);
       try {
+        assertConnected();
         await tx.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+        assertConnected();
         const result = await work(tx);
+        assertConnected();
         await tx.query("COMMIT");
         return result;
       } catch (error) {
-        await tx.query("ROLLBACK").catch(() => {});
+        if (!disconnected) {
+          try {
+            await tx.query("ROLLBACK");
+          } catch {
+            reusable = false;
+          }
+        }
+        assertConnected();
         const code = (error as { code?: string }).code;
-        if (attempt >= 7 || (code !== "40001" && code !== "40P01")) throw error;
+        if (!reusable || attempt >= 7 || (code !== "40001" && code !== "40P01"))
+          throw error;
       } finally {
-        tx.release();
+        tx.off("error", onDisconnect);
+        tx.off("end", onDisconnect);
+        tx.release(!reusable);
       }
       await setTimeout(2 ** attempt + Math.floor(Math.random() * 8));
     }

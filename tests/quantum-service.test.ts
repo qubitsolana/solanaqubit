@@ -4,6 +4,8 @@ import { Keypair } from "@solana/web3.js";
 import { RecoveryKey } from "../src/quantum/crypto.js";
 import { QuantumWorker } from "../src/quantum/worker.js";
 import { SOL_ASSET } from "../src/quantum/messages.js";
+import { QuantumService } from "../src/quantum/service.js";
+import { QuantumSponsorBudget } from "../src/quantum/sponsor.js";
 import { serviceFixture } from "./quantum-service-support.js";
 
 type ServiceFixture = Awaited<ReturnType<typeof serviceFixture>>;
@@ -178,6 +180,120 @@ test("quantum recovery needs no old wallet, revokes old sessions and preserves b
   alice.key.destroy();
   bob.key.destroy();
   next.destroy();
+});
+
+test("an authorized retry finalizes a plan after the chain applies it before bookkeeping", async (t) => {
+  for (const kind of ["enroll", "recover"] as const) {
+    await t.test(kind, async (subtest) => {
+      const f = await serviceFixture([1, 2, 3, 4]);
+      subtest.after(() => f.close());
+      const replacement = RecoveryKey.generate();
+      subtest.after(() => replacement.destroy());
+      const previous = kind === "recover" ? await f.enroll() : null;
+      if (previous) subtest.after(() => previous.key.destroy());
+      const newService = () =>
+        new QuantumService(
+          f.db,
+          f.rail,
+          f.service.domain,
+          f.service.assets,
+          f.service.network,
+          new QuantumSponsorBudget(
+            f.db, 1n, { enroll: 10n, recover: 10n }, async () => 100n, 1n,
+          ),
+        );
+      const service = newService();
+      const wallet = Keypair.generate().publicKey.toBase58();
+      const publicKey = Buffer.from(replacement.publicKey).toString("base64");
+      const plan = previous
+        ? await service.prepareRecovery({
+            policy: previous.policy, newWallet: wallet, publicKey,
+          })
+        : await service.prepareEnrollment({ wallet, publicKey });
+      const expected = {
+        policy: plan.policy, wallet, epoch: kind === "recover" ? "1" : "0",
+      };
+      const message = Buffer.from(plan.message, "base64");
+      const signature = Buffer.from((previous?.key ?? replacement).sign(message)).toString(
+        "base64",
+      );
+
+      const submit = subtest.mock.method(f.rail, kind === "enroll" ? "register" : "recover");
+      const policyWithContext = f.rail.policyWithContext.bind(f.rail);
+      const interrupted = new Error("Interrupted after the plan finalized on the chain");
+      let interrupt = true;
+      subtest.mock.method(f.rail, "policyWithContext", async (policy: string) => {
+        const observation = await policyWithContext(policy);
+        if (interrupt && observation.policy.keyRecord === plan.keyRecord) {
+          interrupt = false;
+          throw interrupted;
+        }
+        return observation;
+      });
+      async function completion() {
+        const { rows: [row] } = await f.db.pool.query(
+          `SELECT plan.completed_at::text,
+                  plan.allocation_secret = decode(repeat('00',64),'hex') AS erased,
+                  sponsor.completed_at::text AS sponsor_completed_at
+             FROM quantum_plans plan JOIN quantum_sponsor_plans sponsor ON sponsor.plan_id=plan.id
+            WHERE plan.id=$1`,
+          [plan.id],
+        );
+        return row;
+      }
+      const unfinished = { completed_at: null, erased: false, sponsor_completed_at: null };
+      await assert.rejects(service.completePlan(kind, plan.id, signature), interrupted);
+      assert.deepEqual(await completion(), unfinished);
+      const restarted = newService();
+      const unauthorized = previous
+        ? Buffer.from(replacement.sign(message))
+        : Buffer.alloc(2420);
+      await assert.rejects(
+        restarted.completePlan(kind, plan.id, unauthorized.toString("base64")),
+        { code: "invalid_signature" },
+      );
+      assert.deepEqual(await completion(), unfinished);
+
+      assert.deepEqual(await restarted.completePlan(kind, plan.id, signature), expected);
+      const finalized = await completion();
+      assert.ok(finalized.completed_at);
+      assert.equal(finalized.erased, true);
+      assert.ok(finalized.sponsor_completed_at);
+      assert.deepEqual(await restarted.completePlan(kind, plan.id, signature), expected);
+      assert.deepEqual(await completion(), finalized);
+      assert.equal(submit.mock.callCount(), 1);
+    });
+  }
+});
+
+test("a matching wallet and key with an unexpected epoch cannot finalize enrollment", async (t) => {
+  const f = await serviceFixture();
+  t.after(() => f.close());
+  const key = RecoveryKey.generate();
+  t.after(() => key.destroy());
+  const plan = await f.service.prepareEnrollment({
+    wallet: Keypair.generate().publicKey.toBase58(),
+    publicKey: Buffer.from(key.publicKey).toString("base64"),
+  });
+  const register = f.rail.register.bind(f.rail);
+  t.mock.method(f.rail, "register", async (...args: Parameters<typeof register>) => {
+    const result = await register(...args);
+    const state = f.policies.get(plan.policy);
+    assert.ok(state);
+    f.policies.set(plan.policy, { ...state, epoch: "1" });
+    return result;
+  });
+  const signature = Buffer.from(key.sign(Buffer.from(plan.message, "base64"))).toString("base64");
+  await assert.rejects(
+    f.service.completePlan("enroll", plan.id, signature),
+    /finalized policy does not match the signed request/,
+  );
+  const { rows } = await f.db.pool.query(
+    `SELECT completed_at, allocation_secret = decode(repeat('00',64),'hex') AS erased
+       FROM quantum_plans WHERE id=$1`,
+    [plan.id],
+  );
+  assert.deepEqual(rows, [{ completed_at: null, erased: false }]);
 });
 
 test("wallet signatures cannot create quantum sessions and challenge replay is rejected", async (t) => {

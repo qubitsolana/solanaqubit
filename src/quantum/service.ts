@@ -307,20 +307,23 @@ export class QuantumService {
     if (!row)
       throw new Fault("unknown_plan", "This request was not found.", 404);
     return this.lock(row.policy, async () => {
+      const lock = this.db.advisoryLockSignal;
       const command = loadCommand(row.command);
+      const expectedEpoch = (
+        BigInt(command.epoch) + (kind === "recover" ? 1n : 0n)
+      ).toString();
+      const matchesPlan = (state: QuantumSession) =>
+        state.wallet === command.destination &&
+        state.keyRecord === command.nextKey &&
+        state.epoch === expectedEpoch;
       let current: QuantumSession | null = null;
       try {
         current = await this.sync(row.policy);
       } catch (error) {
         if (kind === "recover") throw error;
       }
+      lock?.throwIfAborted();
       const signer = kind === "enroll" ? row.public_key : current!.publicKey;
-      const alreadyApplied =
-        current &&
-        current.wallet === command.destination &&
-        current.keyRecord === command.nextKey &&
-        current.epoch ===
-          (BigInt(command.epoch) + (kind === "recover" ? 1n : 0n)).toString();
       // After successful rotation the prior verifier is retained in the plan for
       // idempotent retry; a completed response never performs another rotation.
       const original =
@@ -338,20 +341,14 @@ export class QuantumService {
           "The separate zer0 key did not authorize this request.",
           401,
         );
-      if (alreadyApplied || row.completed_at) {
-        if (!alreadyApplied)
-          throw new Fault(
-            "recovery_changed",
-            "The account has changed since this request.",
-            409,
-          );
-        await this.sponsorship?.complete(id);
-        return {
-          policy: current!.policy,
-          wallet: current!.wallet,
-          epoch: current!.epoch,
-        };
-      }
+      if (current && matchesPlan(current))
+        return this.finishPlan(id, current);
+      if (row.completed_at)
+        throw new Fault(
+          "recovery_changed",
+          "The account has changed since this request.",
+          409,
+        );
       if (new Date(row.expires_at).getTime() <= Date.now())
         throw new Fault("expired_plan", "Prepare this request again.");
       if (kind === "recover" && current!.epoch !== command.epoch)
@@ -363,18 +360,24 @@ export class QuantumService {
       // Reserve operator storage costs only after verifying the user's signature.
       // Reservations are idempotent and survive crashes and service restarts.
       await this.sponsorship?.reserve(id, kind);
-      if (kind === "recover")
-        await this.db.pool.query(
-          "INSERT INTO quantum_plan_signers(plan_id,recovery_signer) VALUES($1,$2) ON CONFLICT DO NOTHING",
-          [id, Buffer.from(signer)],
-        );
+      if (kind === "recover") {
+        await this.db.atomic(async (tx) => {
+          await tx.query(
+            "INSERT INTO quantum_plan_signers(plan_id,recovery_signer) VALUES($1,$2) ON CONFLICT DO NOTHING",
+            [id, Buffer.from(signer)],
+          );
+        });
+      }
+      lock?.throwIfAborted();
       const allocation = Keypair.fromSecretKey(row.allocation_secret);
       await this.vault.createKey(row.public_key, allocation);
+      lock?.throwIfAborted();
       const proof = await this.vault.proof(
         kind === "enroll" ? command.nextKey : current!.keyRecord,
         command,
         sig,
       );
+      lock?.throwIfAborted();
       if (kind === "enroll")
         await this.vault.register(proof, new PublicKey(row.policy));
       else
@@ -384,20 +387,22 @@ export class QuantumService {
           command.nextKey,
         );
       const state = await this.sync(row.policy);
-      if (
-        state.wallet !== command.destination ||
-        state.keyRecord !== command.nextKey
-      )
+      if (!matchesPlan(state))
         throw new Error(
           "The finalized policy does not match the signed request.",
         );
-      await this.db.pool.query(
-        "UPDATE quantum_plans SET completed_at=now(),allocation_secret=$2 WHERE id=$1",
+      return this.finishPlan(id, state);
+    });
+  }
+  private async finishPlan(id: string, state: QuantumSession) {
+    await this.db.atomic(async (tx) => {
+      await tx.query(
+        "UPDATE quantum_plans SET completed_at=COALESCE(completed_at,now()),allocation_secret=$2 WHERE id=$1",
         [id, Buffer.alloc(64)],
       );
-      await this.sponsorship?.complete(id);
-      return { policy: state.policy, wallet: state.wallet, epoch: state.epoch };
     });
+    await this.sponsorship?.complete(id);
+    return { policy: state.policy, wallet: state.wallet, epoch: state.epoch };
   }
   async challenge(policy: unknown) {
     const state = await this.sync(policyIdentity(policy));
