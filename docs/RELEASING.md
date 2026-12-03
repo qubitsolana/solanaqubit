@@ -8,6 +8,8 @@ Publish source and verification artifacts associated with the tested commit. Run
 
 For the protected payout worker upgrade that separates account and payout locks, drain and stop the old worker before starting the replacement. The two versions use different advisory lock keys. The replacement resumes from durable payout reservations and finalized receipts.
 
+The protected runtime polls deposits and payouts independently. It bounds individual RPC requests, stops both pollers on shutdown, and waits for active work and HTTP requests before closing the database. A submission whose outcome is still unknown stays reserved for receipt reconciliation after restart.
+
 ## Local verification
 
 Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.
