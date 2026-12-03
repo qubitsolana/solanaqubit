@@ -109,6 +109,81 @@ test("losing a held advisory session aborts an in-flight mutation and allows lat
   assert.deepEqual((await db.pool.query("SELECT mint FROM assets")).rows, [{ mint: "valid-reacquisition" }]);
 });
 
+test("a separate transaction backend can disconnect without losing its advisory lock or committing its write", { timeout: 12_000 }, async (t) => {
+  const wrote = gate(), connectionError = gate(), finishWrite = gate(), rejected = gate(), retry = gate();
+  const reports: unknown[][] = [];
+  const db = fixture((...args: unknown[]) => { reports.push(args); connectionError.open(); });
+  const lock = `${db.schema}:transaction-backend`, sqlKey = `payout:${lock}`;
+  const insert = `INSERT INTO assets(mint,symbol,decimals) VALUES($1,$2,$3) /* ${db.schema}:fixture-writer */`;
+  const params = ["exact-retry", "TEST", 9];
+  const context: { writerPid?: number } = {};
+  let pending: Promise<unknown> | undefined;
+  t.after(async () => {
+    finishWrite.open();
+    retry.open();
+    await pending;
+    try {
+      await db.pool.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`);
+    } finally {
+      await db.close();
+    }
+  });
+  await db.migrate();
+  let failedWrites = 0, retryWrites = 0;
+  const attempt = db.withAdvisoryLock(lock, "payout", async () => {
+    const signal = db.advisoryLockSignal;
+    assert.ok(signal && !signal.aborted);
+    const transaction = db.atomic(async (tx) => {
+      const { rows: [writer] } = await tx.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+      assert.ok(writer);
+      context.writerPid = writer.pid;
+      assert.equal((await tx.query(insert, params)).rowCount, 1);
+      failedWrites++;
+      wrote.open();
+      await finishWrite.promise;
+      return "must not commit";
+    });
+    await assert.rejects(transaction, { message: "Database transaction connection was lost." });
+    assert.equal(signal.aborted, false);
+    rejected.open();
+    await retry.promise;
+    return db.atomic(async (tx) => {
+      const { rows: [writer] } = await tx.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+      assert.ok(writer && writer.pid !== context.writerPid);
+      assert.equal((await tx.query(insert, params)).rowCount, 1);
+      retryWrites++;
+      return "committed";
+    });
+  });
+  pending = Promise.allSettled([attempt]);
+  const earlyExit = attempt.then(() => { throw new Error("Advisory fixture exited before retry was released."); });
+  await Promise.race([wrote.promise, earlyExit]);
+  assert.deepEqual((await db.pool.query("SELECT mint FROM assets")).rows, []);
+  const holder = await lockHolder(db, sqlKey);
+  assert.ok(context.writerPid);
+  assert.notEqual(context.writerPid, holder.pid);
+  assert.notEqual(context.writerPid, holder.monitor_pid);
+  const { rows } = await db.pool.query<{ terminated: boolean }>(
+    `SELECT pg_terminate_backend(pid) AS terminated FROM pg_stat_activity
+     WHERE pid=$1 AND pid<>pg_backend_pid() AND datname=current_database() AND usename=current_user
+       AND backend_type='client backend' AND state='idle in transaction' AND xact_start IS NOT NULL AND query=$2`,
+    [context.writerPid, insert],
+  );
+  assert.deepEqual(rows, [{ terminated: true }]);
+  await Promise.race([connectionError.promise, earlyExit]);
+  assert.deepEqual(reports, [[]]);
+  finishWrite.open();
+  await Promise.race([rejected.promise, earlyExit]);
+  assert.deepEqual((await db.pool.query("SELECT mint FROM assets")).rows, []);
+  assert.equal((await lockHolder(db, sqlKey)).pid, holder.pid);
+  assert.equal(failedWrites, 1);
+
+  retry.open();
+  assert.equal(await attempt, "committed");
+  assert.equal(retryWrites, 1);
+  assert.deepEqual((await db.pool.query("SELECT mint FROM assets")).rows, [{ mint: "exact-retry" }]);
+});
+
 test("an idle advisory client disconnect is reported without details and the pool replaces it", { timeout: 12_000 }, async (t) => {
   const observed = gate(), reports: unknown[][] = [];
   const db = fixture((...args: unknown[]) => { reports.push(args); observed.open(); });

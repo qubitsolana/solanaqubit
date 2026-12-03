@@ -145,20 +145,44 @@ export class Database {
     for (let attempt = 0; ; attempt++) {
       lock?.throwIfAborted();
       const tx = await this.pool.connect();
+      let disconnected = false;
+      let reusable = true;
+      const onDisconnect = () => {
+        if (disconnected) return;
+        disconnected = true;
+        reusable = false;
+        this.options.onConnectionError?.();
+      };
+      const assertConnected = () => {
+        if (disconnected) throw new Error("Database transaction connection was lost.");
+        lock?.throwIfAborted();
+      };
+      tx.on("error", onDisconnect);
+      tx.on("end", onDisconnect);
       try {
-        lock?.throwIfAborted();
+        assertConnected();
         await tx.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
-        lock?.throwIfAborted();
+        assertConnected();
         const result = await work(tx);
-        lock?.throwIfAborted();
+        assertConnected();
         await tx.query("COMMIT");
         return result;
       } catch (error) {
-        await tx.query("ROLLBACK").catch(() => {});
+        if (!disconnected) {
+          try {
+            await tx.query("ROLLBACK");
+          } catch {
+            reusable = false;
+          }
+        }
+        assertConnected();
         const code = (error as { code?: string }).code;
-        if (attempt >= 7 || (code !== "40001" && code !== "40P01")) throw error;
+        if (!reusable || attempt >= 7 || (code !== "40001" && code !== "40P01"))
+          throw error;
       } finally {
-        tx.release();
+        tx.off("error", onDisconnect);
+        tx.off("end", onDisconnect);
+        tx.release(!reusable);
       }
       await setTimeout(2 ** attempt + Math.floor(Math.random() * 8));
     }
