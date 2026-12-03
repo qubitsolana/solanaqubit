@@ -41,6 +41,7 @@ test("recovery key is independent, survives backup import, rejects corruption an
     exported = key.export(),
     restored = RecoveryKey.import(exported),
     message = randomBytes(100);
+  assert.equal(key.locked, false);
   assert.deepEqual(key.publicKey, restored.publicKey);
   assert(verifyQuantum(key.publicKey, message, restored.sign(message)));
   assert(
@@ -58,6 +59,8 @@ test("recovery key is independent, survives backup import, rejects corruption an
   assert(verifyQuantum(key.publicKey, message, key.sign(message)));
   key.destroy();
   restored.destroy();
+  assert.equal(key.locked, true);
+  assert.deepEqual(key.publicKey, restored.publicKey);
   assert.throws(() => key.sign(message), /locked/);
 });
 
@@ -116,6 +119,97 @@ test("recovery client rejects a substituted destination or new public-key finger
     assert.equal(signatures, 0);
     oldKey.destroy();
     next.destroy();
+  }
+});
+
+test("recovery requires an open replacement key through approval", async (t) => {
+  for (const scenario of [
+    "locked before review",
+    "locked during review",
+    "open current key",
+  ]) {
+    await t.test(scenario, async (t) => {
+      const config = settings(),
+        key = RecoveryKey.generate(),
+        next = scenario === "open current key" ? key : RecoveryKey.generate(),
+        policy = keyAddress(),
+        newWallet = keyAddress(),
+        record = keyAddress();
+      t.after(() => {
+        key.destroy();
+        next.destroy();
+      });
+      const fingerprint = keyFingerprint(next.publicKey);
+      const command = {
+        kind: RECOVER,
+        policy,
+        epoch: "7",
+        nonce: randomBytes(32),
+        asset: SOL_ASSET,
+        amount: "0",
+        destination: newWallet,
+        nextKey: record,
+        nextKeyHash: fingerprint,
+        expiresAt: String(Math.floor(Date.now() / 1000) + 300),
+      };
+      const message = quantumMessage(
+        config.programId,
+        config.configId,
+        Buffer.from(config.domain, "base64"),
+        command,
+      );
+      const requests: string[] = [];
+      let signatures = 0;
+      const sign = key.sign.bind(key);
+      key.sign = (bytes) => {
+        signatures++;
+        return sign(bytes);
+      };
+      const result = { policy, wallet: newWallet, epoch: "8" };
+      const transport: QuantumTransport = async <T>(path: string) => {
+        requests.push(path);
+        if (path === "/v3/recovery/prepare") {
+          await Promise.resolve();
+          if (scenario === "locked during review") next.destroy();
+          return {
+            id: "12345678-1234-1234-1234-123456789abc",
+            policy,
+            keyRecord: record,
+            publicKey: toBase64(next.publicKey),
+            keyFingerprint: toBase64(fingerprint),
+            command: commandJson(command),
+            message: toBase64(message),
+            expiresAt: command.expiresAt,
+          } as T;
+        }
+        assert.equal(path, "/v3/recovery/complete");
+        return result as T;
+      };
+      const client = new QuantumClient(config, transport);
+
+      if (scenario === "open current key") {
+        assert.deepEqual(
+          await client.recover(key, policy, newWallet, next),
+          result,
+        );
+        assert.deepEqual(requests, [
+          "/v3/recovery/prepare",
+          "/v3/recovery/complete",
+        ]);
+        assert.equal(signatures, 1);
+      } else {
+        if (scenario === "locked before review") next.destroy();
+        await assert.rejects(
+          client.recover(key, policy, newWallet, next),
+          /replacement recovery key is locked/,
+        );
+        assert.deepEqual(
+          requests,
+          scenario === "locked before review" ? [] : ["/v3/recovery/prepare"],
+        );
+        assert.equal(signatures, 0);
+      }
+    });
   }
 });
 
