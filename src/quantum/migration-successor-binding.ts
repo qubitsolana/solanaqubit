@@ -15,6 +15,21 @@ import {
 import { KEY_SPACE } from "./vault.js";
 
 type BindingRpc = Pick<Connection, "getGenesisHash" | "getMultipleAccountsInfoAndContext">;
+type RehearsalSuite = 1 | 2;
+const layouts = {
+  1: {
+    configSize: 113,
+    config: discriminator("account", "QuantumConfig"),
+    policy: discriminator("account", "QuantumPolicy"),
+    pool: discriminator("account", "SolPool"),
+  },
+  2: {
+    configSize: 105,
+    config: Buffer.from("QSLHCFG1"),
+    policy: Buffer.from("QSLHPOL1"),
+    pool: Buffer.from("QSLHSOL1"),
+  },
+} as const;
 
 export type CompatibleSuccessorReview = {
   domain: Uint8Array;
@@ -57,7 +72,21 @@ function verifyKey(
   program: PublicKey,
   expected: Buffer,
   role: "owner" | "operator",
+  record: PublicKey,
+  suite: RehearsalSuite,
 ): void {
+  if (suite === 2) {
+    const key = accountData(account, program, `${role} key`, 72);
+    demand(key.subarray(0, 8).equals(Buffer.from("QSLHKEY1")),
+      `Invalid successor SLH ${role} key layout.`);
+    const raw = key.subarray(8, 40);
+    const [canonicalRecord] = PublicKey.findProgramAddressSync([Buffer.from("key"), raw], program);
+    demand(canonicalRecord.equals(record), `Successor SLH ${role} key record is not canonical.`);
+    demand(key.subarray(40, 72).equals(expected) &&
+      createHash("sha256").update(raw).digest().equals(expected),
+    `Successor SLH ${role} key fingerprint does not match the reviewed enrollment.`);
+    return;
+  }
   const key = accountData(account, program, `${role} key`, KEY_SPACE);
   demand(key.subarray(0, 8).equals(discriminator("account", "QuantumKey")) &&
     key.readBigUInt64LE(72) === 1n, `Successor ${role} key is not sealed.`);
@@ -73,6 +102,7 @@ async function observeReviewedSuccessor(
   review: CompatibleSuccessorReview,
   asset: string,
   minContextSlot: number,
+  suite: RehearsalSuite,
   receiptAddress?: PublicKey,
 ): Promise<{ evidence: BindingEvidence; receipt: AccountInfo<Buffer> | null }> {
   demand(deployment.mode === "rehearsal", "Successor binding requires rehearsal mode.");
@@ -82,8 +112,11 @@ async function observeReviewedSuccessor(
     "Invalid minimum finalized slot.");
 
   const target = structuredClone(input);
-  demand(target.protocolVersion === 2 && target.suiteId === 1,
+  demand(target.protocolVersion === 2 && target.suiteId === suite,
     "Unsupported compatible successor protocol or suite.");
+  const native = asset === SOL_ASSET;
+  demand(suite !== 2 || native, "The SLH successor rehearsal supports native SOL only.");
+  const layout = layouts[suite];
   const program = canonical(target.program);
   const config = canonical(target.config);
   const policy = canonical(target.policy);
@@ -106,7 +139,6 @@ async function observeReviewedSuccessor(
   const [solPool, solBump] = PublicKey.findProgramAddressSync(
     [Buffer.from("sol"), config.toBuffer()], program,
   );
-  const native = asset === SOL_ASSET;
   demand(vault.equals(native ? solPool : tokenAddress(config, mint)),
     "The reviewed successor vault is not canonical for this asset.");
   demand((await connection.getGenesisHash()) === genesisHash, "Successor binding RPC is on the wrong network.");
@@ -131,30 +163,30 @@ async function observeReviewedSuccessor(
   demand(createHash("sha256").update(code.subarray(45, codeEnd)).digest().equals(target.codeHash) &&
     code.subarray(codeEnd).every((byte) => byte === 0), "Successor code differs from the reviewed artifact.");
 
-  const configuration = accountData(rawConfig, program, "configuration", 113);
+  const configuration = accountData(rawConfig, program, "configuration", layout.configSize);
   const policyData = accountData(rawPolicy, program, "policy", 145);
   const [configPda, configBump] = PublicKey.findProgramAddressSync(
     [Buffer.from("config"), configuration.subarray(8, 40)], program,
   );
-  demand(configuration.subarray(0, 8).equals(discriminator("account", "QuantumConfig")) &&
+  demand(configuration.subarray(0, 8).equals(layout.config) &&
     configPda.equals(config) && configuration[104] === configBump &&
     configuration.subarray(40, 72).equals(operatorKey.toBuffer()) &&
     configuration.subarray(72, 104).equals(domain), "Successor configuration does not match the reviewed domain and operator.");
   const [policyPda, policyBump] = PublicKey.findProgramAddressSync(
     [Buffer.from("policy"), config.toBuffer(), policyData.subarray(112, 144)], program,
   );
-  demand(policyData.subarray(0, 8).equals(discriminator("account", "QuantumPolicy")) &&
+  demand(policyData.subarray(0, 8).equals(layout.policy) &&
     policyPda.equals(policy) && policyData[144] === policyBump &&
     policyData.subarray(8, 40).equals(config.toBuffer()) &&
     policyData.subarray(40, 72).equals(ownerKey.toBuffer()), "Successor policy does not match the reviewed owner and configuration.");
   demand(migrationStateHash(configuration, policyData).equals(target.stateHash),
     "Successor state differs from the reviewed commitment.");
-  verifyKey(rawOwner, program, ownerFingerprint, "owner");
-  verifyKey(rawOperator, program, operatorFingerprint, "operator");
+  verifyKey(rawOwner, program, ownerFingerprint, "owner", ownerKey, suite);
+  verifyKey(rawOperator, program, operatorFingerprint, "operator", operatorKey, suite);
 
   if (native) {
     const pool = accountData(rawVault, program, "SOL vault", 41);
-    demand(pool.subarray(0, 8).equals(discriminator("account", "SolPool")) &&
+    demand(pool.subarray(0, 8).equals(layout.pool) &&
       pool.subarray(8, 40).equals(config.toBuffer()) && pool[40] === solBump,
     "Successor SOL vault does not match its configuration.");
   } else {
@@ -185,13 +217,28 @@ export async function verifyReviewedMigrationSuccessor(
   minContextSlot = 0,
 ): Promise<BindingEvidence> {
   const { evidence } = await observeReviewedSuccessor(
-    connection, deployment, target, review, asset, minContextSlot,
+    connection, deployment, target, review, asset, minContextSlot, 1,
   );
   return evidence;
 }
 
-/** Require a committed source debit and a receipt in the verified successor bank. */
-export async function creditReviewedMigrationSuccessor(
+/** Check the reviewed hash-based successor before signing a native SOL migration. */
+export async function verifyReviewedSlhMigrationSuccessor(
+  connection: BindingRpc,
+  deployment: SuccessorReceiptRehearsal,
+  target: MigrationTarget,
+  review: CompatibleSuccessorReview,
+  asset: string,
+  minContextSlot = 0,
+): Promise<BindingEvidence> {
+  const { evidence } = await observeReviewedSuccessor(
+    connection, deployment, target, review, asset, minContextSlot, 2,
+  );
+  return evidence;
+}
+
+async function creditReviewedSuccessor(
+  suite: RehearsalSuite,
   sourceDb: Database,
   successorDb: Database,
   deployment: SuccessorReceiptRehearsal,
@@ -199,7 +246,7 @@ export async function creditReviewedMigrationSuccessor(
   command: QuantumCommand,
   target: MigrationTarget,
   review: CompatibleSuccessorReview,
-  minContextSlot = 0,
+  minContextSlot: number,
 ) {
   demand(Number.isSafeInteger(minContextSlot) && minContextSlot >= 0,
     "Invalid minimum finalized slot.");
@@ -219,9 +266,39 @@ export async function creditReviewedMigrationSuccessor(
         "The source debit belongs to a different migration receipt.");
       const { evidence, receipt } = await observeReviewedSuccessor(
         connection, pinnedDeployment, pinnedTarget, pinnedReview,
-        pinnedCommand.asset, floor, receiptAddress,
+        pinnedCommand.asset, floor, suite, receiptAddress,
       );
       return { context: { slot: evidence.finalizedSlot }, value: receipt };
     },
   }, pinnedCommand, pinnedTarget, floor);
+}
+
+/** Require a committed source debit and a receipt in the verified ML-DSA successor bank. */
+export function creditReviewedMigrationSuccessor(
+  sourceDb: Database,
+  successorDb: Database,
+  deployment: SuccessorReceiptRehearsal,
+  connection: BindingRpc,
+  command: QuantumCommand,
+  target: MigrationTarget,
+  review: CompatibleSuccessorReview,
+  minContextSlot = 0,
+) {
+  return creditReviewedSuccessor(1, sourceDb, successorDb, deployment, connection,
+    command, target, review, minContextSlot);
+}
+
+/** Require a committed source debit and a receipt in the verified SLH successor bank. */
+export function creditReviewedSlhMigrationSuccessor(
+  sourceDb: Database,
+  successorDb: Database,
+  deployment: SuccessorReceiptRehearsal,
+  connection: BindingRpc,
+  command: QuantumCommand,
+  target: MigrationTarget,
+  review: CompatibleSuccessorReview,
+  minContextSlot = 0,
+) {
+  return creditReviewedSuccessor(2, sourceDb, successorDb, deployment, connection,
+    command, target, review, minContextSlot);
 }
