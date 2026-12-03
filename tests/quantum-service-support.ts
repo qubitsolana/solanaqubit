@@ -25,6 +25,7 @@ export async function serviceFixture() {
     "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate",
     schema,
     [1, 2, 3],
+    { isolateQuantumLocks: true },
   );
   await db.migrate();
   const program = Keypair.generate().publicKey,

@@ -14,7 +14,7 @@
 
 Solana announced **March 31, 2027** as its target for protocol-level post-quantum asset security. NSA Cyber urged its partners and vendors to implement PQC mitigations now, and Cloudflare CEO Matthew Prince called for a faster transition. Qubit’s protected vault is already live on mainnet, and you can opt in today. [Solana’s announcement](https://x.com/solana/status/2128392754850054634) · [NSA Cyber’s guidance](https://x.com/NSACyber/status/2128214519084163363) · [Matthew Prince’s statement](https://x.com/eastdakota/status/2128329678633287903)
 
-Recent lattice research puts a second question on the table. How do users move a protected balance if a signature scheme needs replacing? Qubit’s v1 vault includes an owner-authorized migration instruction. Local tests exercise that instruction for SOL and SPL custody. A successor vault still needs its own verifier, ledger import, and funded migration test. [Post-quantum readiness and review guide](docs/POST_QUANTUM_READINESS.md)
+Recent lattice research puts a second question on the table. How do users move a protected balance if a signature scheme needs replacing? Qubit’s v1 vault includes an owner-authorized migration instruction. Local tests exercise SOL and SPL custody, and a separate review rehearses successor credit. Production migration still requires a reviewed successor deployment, integrated ledger reconciliation, and a funded migration test. [Post-quantum readiness and review guide](docs/POST_QUANTUM_READINESS.md)
 
 ## What you can do today
 

@@ -1,10 +1,58 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { Keypair } from "@solana/web3.js";
 import { RecoveryKey } from "../src/quantum/crypto.js";
 import { QuantumWorker } from "../src/quantum/worker.js";
 import { SOL_ASSET } from "../src/quantum/messages.js";
 import { serviceFixture } from "./quantum-service-support.js";
+
+type ServiceFixture = Awaited<ReturnType<typeof serviceFixture>>;
+
+function afterSessionRead(
+  t: TestContext,
+  service: ServiceFixture["service"],
+  nth: number,
+  update: () => Promise<unknown>,
+) {
+  const session = service.session.bind(service);
+  let reads = 0;
+  // Return the already-read snapshot after applying the fixture transition.
+  return t.mock.method(service, "session", async (token: unknown) => {
+    const snapshot = await session(token);
+    if (++reads === nth) await update();
+    return snapshot;
+  });
+}
+
+async function storeRecoveredFixturePolicy(f: ServiceFixture, policy: string, key: RecoveryKey) {
+  const current = f.policies.get(policy);
+  assert.ok(current);
+  const keyRecord = await f.rail.createKey(key.publicKey);
+  const wallet = Keypair.generate().publicKey.toBase58();
+  const recovered = { ...current, keyRecord, wallet, epoch: (BigInt(current.epoch) + 1n).toString() };
+  f.policies.set(policy, recovered);
+  const synced = await f.service.sync(policy);
+  assert.equal(synced.epoch, recovered.epoch);
+  assert.equal(synced.keyRecord, keyRecord);
+  assert.equal(synced.wallet, wallet);
+}
+
+async function paymentState(f: ServiceFixture, policy: string) {
+  const { rows: [counts] } = await f.db.pool.query(`SELECT
+    (SELECT count(*)::int FROM operations) AS operations,
+    (SELECT count(*)::int FROM journal) AS journal,
+    (SELECT count(*)::int FROM payout_jobs) AS payout_jobs,
+    (SELECT count(*)::int FROM quantum_payouts) AS quantum_payouts,
+    (SELECT count(*)::int FROM quantum_intents) AS quantum_intents`);
+  return { counts, balance: await f.service.ledger.balance(policy, SOL_ASSET) };
+}
+
+async function assertIntentUnused(f: ServiceFixture, id: string) {
+  const { rows } = await f.db.pool.query(
+    "SELECT consumed_at, operation_id FROM quantum_intents WHERE id=$1", [id],
+  );
+  assert.deepEqual(rows, [{ consumed_at: null, operation_id: null }]);
+}
 
 test("quantum recovery needs no old wallet, revokes old sessions and preserves balances for payout to a fresh wallet", async (t) => {
   const f = await serviceFixture();
@@ -233,4 +281,94 @@ test("an RPC response from before recovery cannot restore the old key or wallet"
   assert.notEqual(stored.key_record, old.keyRecord);
   a.key.destroy();
   next.destroy();
+});
+
+test("a durably observed recovery blocks an in-flight old-key payment before ledger mutation", async (t) => {
+  for (const action of ["send", "withdraw"] as const) {
+    await t.test(action, async (subtest) => {
+      const f = await serviceFixture();
+      subtest.after(() => f.close());
+      const sender = await f.enroll(), recipient = await f.enroll(), replacement = RecoveryKey.generate();
+      subtest.after(() => {
+        sender.key.destroy();
+        recipient.key.destroy();
+        replacement.destroy();
+      });
+      await f.credit(sender.policy);
+      const input = {
+        action, recipient: action === "send" ? recipient.policy : recipient.wallet,
+        asset: SOL_ASSET, amountAtoms: "100",
+      };
+      const pending = await f.service.prepareIntent(sender.token, input);
+      const signature = Buffer.from(sender.key.sign(Buffer.from(pending.message, "base64"))).toString("base64");
+      const before = await paymentState(f, sender.policy);
+      const hook = afterSessionRead(subtest, f.service, 2, () => storeRecoveredFixturePolicy(f, sender.policy, replacement));
+      try {
+        await assert.rejects(f.service.executeIntent(sender.token, pending.id, signature), { code: "stale_session" });
+        assert.equal(hook.mock.callCount(), 2);
+      } finally {
+        hook.mock.restore();
+      }
+      await assertIntentUnused(f, pending.id);
+      assert.deepEqual(await paymentState(f, sender.policy), before);
+      assert.deepEqual(await f.service.ledger.balance(recipient.policy, SOL_ASSET), { privateAtoms: "0", reservedAtoms: "0" });
+
+      const challenge = await f.service.challenge(sender.policy);
+      const session = await f.service.login(
+        challenge.id, Buffer.from(replacement.sign(Buffer.from(challenge.message, "base64"))).toString("base64"),
+      );
+      assert.equal(session.epoch, "1");
+      const fresh = await f.service.prepareIntent(session.token, { ...input, action: "send", recipient: recipient.policy });
+      const result = await f.service.executeIntent(
+        session.token, fresh.id, Buffer.from(replacement.sign(Buffer.from(fresh.message, "base64"))).toString("base64"),
+      );
+      assert.equal(result.operation.status, "confirmed");
+      assert.deepEqual(await f.service.ledger.balance(sender.policy, SOL_ASSET), { privateAtoms: "900", reservedAtoms: "0" });
+      assert.deepEqual(await f.service.ledger.balance(recipient.policy, SOL_ASSET), { privateAtoms: "100", reservedAtoms: "0" });
+    });
+  }
+});
+
+test("a logout after authentication blocks payment execution without reserving funds", async (t) => {
+  const f = await serviceFixture();
+  t.after(() => f.close());
+  const sender = await f.enroll();
+  t.after(() => sender.key.destroy());
+  await f.credit(sender.policy);
+  const pending = await f.service.prepareIntent(sender.token, {
+    action: "withdraw", recipient: sender.wallet, asset: SOL_ASSET, amountAtoms: "100",
+  });
+  const signature = Buffer.from(sender.key.sign(Buffer.from(pending.message, "base64"))).toString("base64");
+  const before = await paymentState(f, sender.policy);
+  const hook = afterSessionRead(t, f.service, 2, () => f.service.logout(sender.token));
+  try {
+    await assert.rejects(f.service.executeIntent(sender.token, pending.id, signature), { code: "unauthorized" });
+    assert.equal(hook.mock.callCount(), 2);
+  } finally {
+    hook.mock.restore();
+  }
+  await assertIntentUnused(f, pending.id);
+  assert.deepEqual(await paymentState(f, sender.policy), before);
+});
+
+test("a durably observed recovery blocks insertion of a stale payment intent", async (t) => {
+  const f = await serviceFixture();
+  t.after(() => f.close());
+  const sender = await f.enroll(), recipient = await f.enroll(), replacement = RecoveryKey.generate();
+  t.after(() => {
+    sender.key.destroy();
+    recipient.key.destroy();
+    replacement.destroy();
+  });
+  const before = await paymentState(f, sender.policy);
+  const hook = afterSessionRead(t, f.service, 1, () => storeRecoveredFixturePolicy(f, sender.policy, replacement));
+  try {
+    await assert.rejects(f.service.prepareIntent(sender.token, {
+      action: "send", recipient: recipient.policy, asset: SOL_ASSET, amountAtoms: "100",
+    }), { code: "stale_session" });
+    assert.equal(hook.mock.callCount(), 1);
+  } finally {
+    hook.mock.restore();
+  }
+  assert.deepEqual(await paymentState(f, sender.policy), before);
 });

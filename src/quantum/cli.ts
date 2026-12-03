@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { createPrivateKey, sign } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { Connection, Keypair, PublicKey, Transaction } from "@solana/web3.js";
+import { Keypair, Transaction } from "@solana/web3.js";
 import { Database } from "../database.js";
 import { assertSolanaGenesis } from "../network.js";
 import { RemoteQuantumSigner } from "./signer.js";
@@ -10,6 +10,8 @@ import { QuantumService, type QuantumAsset } from "./service.js";
 import { createQuantumApplication } from "./server.js";
 import { QuantumWorker } from "./worker.js";
 import { QuantumSponsorBudget } from "./sponsor.js";
+import { startQuantumReconciliation } from "./reconciliation.js";
+import { createQuantumRpcConnection } from "./rpc.js";
 import { verifyQuantumRelease, type QuantumReleaseManifest } from "./release-preflight.js";
 
 function required(key: string): string {
@@ -32,8 +34,11 @@ const schema = required("ZER0_QUANTUM_SCHEMA");
 if (schema !== "zer0_quantum")
   throw new Error("The runtime must use its separate zer0_quantum schema.");
 const url = required("ZER0_QUANTUM_DATABASE_URL"),
-  db = new Database(url, schema, [1, 2, 3, 4]);
-const connection = new Connection(required("ZER0_QUANTUM_RPC_URL"), "finalized");
+  db = new Database(url, schema, [1, 2, 3, 4], { isolateQuantumLocks: true });
+const shutdown = new AbortController();
+const connection = createQuantumRpcConnection(
+  required("ZER0_QUANTUM_RPC_URL"), shutdown.signal,
+);
 assertSolanaGenesis(network, await connection.getGenesisHash());
 await db.migrate();
 const payer = Keypair.fromSecretKey(
@@ -51,6 +56,7 @@ const privateKey = createPrivateKey({
   ]),
 });
 const submit = async (instructions: any[], extras: Keypair[] = []) => {
+  shutdown.signal.throwIfAborted();
   const { context, value: latest } =
     await connection.getLatestBlockhashAndContext("confirmed");
   const transaction = new Transaction({
@@ -83,7 +89,7 @@ const submit = async (instructions: any[], extras: Keypair[] = []) => {
     }
     if (!status && (await connection.getBlockHeight("finalized")) > latest.lastValidBlockHeight)
       break;
-    await delay(1_000);
+    await delay(1_000, undefined, { signal: shutdown.signal });
   }
   throw new Error("Quantum transaction finality is unresolved.");
 };
@@ -101,7 +107,12 @@ const release = network === "mainnet-beta" ? await verifyQuantumRelease(
   await readFile(required("ZER0_QUANTUM_RELEASE_BINARY")),
   [
     { provider:required("ZER0_QUANTUM_PRIMARY_PROVIDER"), connection },
-    { provider:required("ZER0_QUANTUM_FALLBACK_PROVIDER"), connection:new Connection(required("ZER0_QUANTUM_FALLBACK_RPC_URL"), "finalized") },
+    {
+      provider: required("ZER0_QUANTUM_FALLBACK_PROVIDER"),
+      connection: createQuantumRpcConnection(
+        required("ZER0_QUANTUM_FALLBACK_RPC_URL"), shutdown.signal,
+      ),
+    },
   ],
 ) : undefined;
 const sponsorship = new QuantumSponsorBudget(
@@ -142,21 +153,27 @@ const server = createQuantumApplication(
 server.listen(Number(process.env.ZER0_QUANTUM_PORT ?? 4401), "127.0.0.1", () =>
   console.log("Isolated quantum candidate listening"),
 );
-let stopping = false;
-async function loop() {
-  while (!stopping) {
-    try {
-      await worker.observe();
-      await worker.tick();
-    } catch {
-      console.error("Quantum candidate reconciliation requires retry.");
-    }
-    await new Promise((r) => setTimeout(r, 1500));
-  }
+const reconciliation = startQuantumReconciliation(worker, (lane) => {
+  console.error(`Quantum ${lane} reconciliation requires retry.`);
+});
+
+async function close() {
+  if (shutdown.signal.aborted) return;
+  const workersClosed = reconciliation.stop();
+  const httpClosed = new Promise<void>((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+  });
+  shutdown.abort();
+  const results = await Promise.allSettled([workersClosed, httpClosed]);
+  await db.close();
+  if (results.some((result) => result.status === "rejected"))
+    throw new Error("Quantum runtime shutdown is incomplete.");
 }
-void loop();
+
 for (const signal of ["SIGINT", "SIGTERM"])
   process.on(signal, () => {
-    stopping = true;
-    server.close(() => void db.close().then(() => process.exit(0)));
+    void close().catch(() => {
+      console.error("Quantum runtime could not shut down cleanly.");
+      process.exitCode = 1;
+    });
   });

@@ -4,21 +4,62 @@ import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 
 export type Tx = PoolClient;
+export type AdvisoryLockScope = "account" | "payout";
+
 export class Database {
   readonly pool: Pool;
+  private readonly lockPools?: Record<AdvisoryLockScope, Pool>;
+
   constructor(
     url: string,
     readonly schema = "zer0",
     readonly migrationVersions: readonly number[] = [1, 2],
+    { isolateQuantumLocks = false }: { isolateQuantumLocks?: boolean } = {},
   ) {
     if (!/^[a-z][a-z0-9_]*$/.test(schema)) throw new Error("Invalid schema");
-    this.pool = new Pool({
+    const config = {
       connectionString: url,
-      max: 16,
       statement_timeout: 10000,
       connectionTimeoutMillis: 5000,
       options: `-c search_path=${schema}`,
-    });
+    };
+    this.pool = new Pool({ ...config, max: isolateQuantumLocks ? 12 : 16 });
+    if (isolateQuantumLocks) {
+      this.lockPools = {
+        account: new Pool({ ...config, max: 3 }),
+        payout: new Pool({ ...config, max: 1 }),
+      };
+    }
+  }
+  async withAdvisoryLock<T>(
+    key: string,
+    scope: AdvisoryLockScope,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const connection = await (this.lockPools?.[scope] ?? this.pool).connect();
+    const lockKey = scope === "payout" ? `payout:${key}` : key;
+    let unlocked = false;
+    try {
+      await connection.query(
+        "SELECT pg_advisory_lock(hashtextextended($1,73))",
+        [lockKey],
+      );
+      try {
+        return await work();
+      } finally {
+        try {
+          const { rows: [result] } = await connection.query<{ unlocked: boolean }>(
+            "SELECT pg_advisory_unlock(hashtextextended($1,73)) AS unlocked",
+            [lockKey],
+          );
+          unlocked = result?.unlocked === true;
+        } catch {
+          // An uncertain unlock leaves this session unsafe to reuse.
+        }
+      }
+    } finally {
+      connection.release(!unlocked);
+    }
   }
   async migrate(): Promise<void> {
     const migrations = await Promise.all(
@@ -86,6 +127,7 @@ export class Database {
     }
   }
   async close(): Promise<void> {
-    await this.pool.end();
+    await Promise.all([this.pool, ...Object.values(this.lockPools ?? {})]
+      .map((pool) => pool.end()));
   }
 }

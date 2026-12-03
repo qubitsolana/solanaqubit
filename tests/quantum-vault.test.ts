@@ -6,6 +6,7 @@ import {
   sign as signEd25519,
 } from "node:crypto";
 import {
+  Connection,
   Keypair,
   PublicKey,
   Transaction,
@@ -13,6 +14,7 @@ import {
   TransactionInstruction,
 } from "@solana/web3.js";
 import { quantumFixture } from "./quantum-fixture.js";
+import { QuantumVault } from "../src/quantum/vault.js";
 import { RecoveryKey, keyFingerprint } from "../src/quantum/crypto.js";
 import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 import { address } from "@solana/kit";
@@ -30,6 +32,25 @@ import {
   ASSOCIATED_PROGRAM,
   discriminator,
 } from "../src/vault.js";
+
+test("receipt absence requires the requested finalized slot", async (t) => {
+  const connection = new Connection("http://127.0.0.1:8899");
+  let slot = 119;
+  const read = t.mock.method(connection, "getAccountInfoAndContext", async () => ({
+    context: { slot },
+    value: null,
+  }));
+  const identity = () => Keypair.generate().publicKey.toBase58();
+  const vault = new QuantumVault(connection, identity(), identity(), identity(), async () => {
+    throw new Error("Receipt lookup cannot submit a transaction.");
+  });
+  const address = vault.receiptAddress(randomBytes(32), "out");
+  await assert.rejects(vault.findReceipt(address.toBase58(), 120), /stale finalized slot/);
+  slot = 120;
+  assert.equal(await vault.findReceipt(address.toBase58(), 120), null);
+  for (const call of read.mock.calls)
+    assert.deepEqual(call.arguments, [address, { commitment: "finalized", minContextSlot: 120 }]);
+});
 
 test(
   "ML-DSA vault survives a compromised wallet, invalidates pre-recovery approvals, and pays SOL/SPL to a new wallet",

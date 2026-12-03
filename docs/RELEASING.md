@@ -27,6 +27,14 @@ The report includes the program and configuration IDs, signature suite, immutabl
 
 Use `--artifact /path/to/reviewed.so` in place of `--from-chain` to compare a local release ELF against the same manifest and finalized program state. The `--from-chain` mode checks the deployed bytes against the pinned digest. Reproducing the ELF from source requires a separately verified build. Both modes use read-only RPC calls and need no wallet, signer, or database.
 
+## Roll out the protected runtime
+
+For the protected payout worker upgrade that separates account and payout locks, drain and stop the old worker before starting the replacement. The two versions use different advisory lock keys. The replacement resumes from durable payout reservations and finalized receipts.
+
+The protected runtime polls deposits and payouts independently. It bounds individual RPC requests, stops both pollers on shutdown, and waits for active work and HTTP requests before closing the database. A submission whose outcome is still unknown stays reserved for receipt reconciliation after restart.
+
+The protected runtime keeps a 16-connection database budget per process. It reserves 12 connections for queries, three for account locks, and one for payout locks. Lock sessions use the same keys across processes. A session whose unlock could not be confirmed is discarded before another request can use it.
+
 ## Local verification
 
 Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.

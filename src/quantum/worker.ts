@@ -14,7 +14,7 @@ export class QuantumWorker {
     readonly signer: QuantumOperator,
   ) {}
   async tick(): Promise<boolean> {
-    const { db, vault, ledger } = this.service;
+    const { db, vault } = this.service;
     const row = (
       await db.pool.query(
         "SELECT p.id,o.owner,o.mint,o.recipient,o.amount,q.command,q.owner_key_record,q.owner_signature FROM payout_jobs p JOIN operations o USING(id) JOIN quantum_payouts q USING(id) WHERE p.phase IN ('reserved','prepared','submitted') ORDER BY p.updated_at LIMIT 1",
@@ -46,34 +46,10 @@ export class QuantumWorker {
           await this.settle(row.id, command, receipt, address);
           return true;
         }
-        const state = await vault.policyWithContext(command.policy);
-        const observedEpoch = BigInt(state.policy.epoch);
-        const authorizedEpoch = BigInt(command.epoch);
-        if (observedEpoch < authorizedEpoch)
-          throw new Error("RPC policy predates this withdrawal authorization");
-        const clock = await vault.clockWithContext();
-        if (
-          observedEpoch > authorizedEpoch ||
-          BigInt(clock.unixTimestamp) >= BigInt(command.expiresAt)
-        ) {
-          // An old-epoch/expired payout cannot execute in this bank or later.
-          // Do not refund against a receipt read from an earlier RPC bank.
-          const settled = await vault.findReceipt(
-            address,
-            Math.max(state.slot, clock.slot),
-          );
-          if (settled) await this.settle(row.id, command, settled, address);
-          else {
-            await ledger.refundUnsubmitted(row.id);
-            await db.pool.query("UPDATE operations SET reason=$2 WHERE id=$1", [
-              row.id,
-              observedEpoch > authorizedEpoch
-                ? "This withdrawal was cancelled by account recovery. Funds remain in your quantum balance."
-                : "This withdrawal expired before settlement. Funds remain in your quantum balance.",
-            ]);
-          }
-          return true;
-        }
+        const stillAuthorized = (checkExpiry = false) => this.checkPayoutAuthorization(
+          row.id, command, row.owner_key_record, address, checkExpiry,
+        );
+        if (!(await stillAuthorized(true))) return true;
         const config = await vault.configuration(),
           operatorKey = await vault.publicKey(config.operatorKey);
         if (
@@ -82,8 +58,6 @@ export class QuantumWorker {
           throw new Error(
             "Configured quantum operator does not match on-chain key.",
           );
-        if (state.policy.keyRecord !== row.owner_key_record)
-          throw new Error("Owner key changed without an epoch transition.");
         const message = quantumMessage(
           vault.program.toBase58(),
           vault.config.toBase58(),
@@ -98,6 +72,7 @@ export class QuantumWorker {
           throw new Error(
             "Operator returned an invalid post-quantum signature.",
           );
+        if (!(await stillAuthorized())) return true;
         const ownerProof = await vault.proof(
           row.owner_key_record,
           command,
@@ -108,6 +83,7 @@ export class QuantumWorker {
           command,
           signature,
         );
+        if (!(await stillAuthorized())) return true;
         const publicSignature = await vault.submit([
           vault.withdrawInstruction(command, ownerProof, operatorProof),
         ]);
@@ -131,7 +107,39 @@ export class QuantumWorker {
         );
       }
       return true;
-    });
+    }, "payout");
+  }
+  private async checkPayoutAuthorization(
+    id: string,
+    command: QuantumCommand,
+    ownerKeyRecord: string,
+    address: string,
+    checkExpiry: boolean,
+  ): Promise<boolean> {
+    const { vault, ledger } = this.service;
+    const { policy, slot } = await vault.policyWithContext(command.policy);
+    const observedEpoch = BigInt(policy.epoch);
+    const authorizedEpoch = BigInt(command.epoch);
+    if (observedEpoch < authorizedEpoch)
+      throw new Error("RPC policy predates this withdrawal authorization");
+    const recovered = observedEpoch > authorizedEpoch;
+    if (!recovered && policy.keyRecord !== ownerKeyRecord)
+      throw new Error("Owner key changed without an epoch transition.");
+    const clock = !recovered && checkExpiry ? await vault.clockWithContext() : undefined;
+    if (!recovered && (!clock || BigInt(clock.unixTimestamp) < BigInt(command.expiresAt)))
+      return true;
+
+    // A finalized newer epoch alone invalidates the payout. Receipt absence
+    // must be observed at or after the invalidating epoch or expiry evidence.
+    const settled = await vault.findReceipt(address, Math.max(slot, clock?.slot ?? slot));
+    if (settled) await this.settle(id, command, settled, address);
+    else await ledger.refundUnsubmitted(
+      id,
+      recovered
+        ? "This withdrawal was cancelled by account recovery. Funds remain in your quantum balance."
+        : "This withdrawal expired before settlement. Funds remain in your quantum balance.",
+    );
+    return false;
   }
   private async settle(
     id: string,
