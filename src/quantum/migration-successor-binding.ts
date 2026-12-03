@@ -42,8 +42,12 @@ const slhRecoveryLayout = {
 };
 const recoverySeed = Buffer.from("recovery");
 const recoveryDiscriminator = Buffer.from("QSLHREC1");
+const operatorHistorySeed = Buffer.from("operator-history");
+const operatorHistoryDiscriminator = Buffer.from("QSLHOPR1");
 // Reserve nine of the RPC's 100 accounts for binding and migration evidence.
 const maxRecoveryReceipts = 91n;
+// A combined review adds the active operator key and both history accounts.
+const maxRecoveryReceiptsWithOperatorRotation = maxRecoveryReceipts - 3n;
 
 export type CompatibleSuccessorReview = {
   domain: Uint8Array;
@@ -57,6 +61,12 @@ export type SlhRecoveryContinuation = {
   toEpoch: string;
   activeOwnerKeyRecord: string;
   activeOwnerFingerprint: Uint8Array;
+};
+
+export type SlhOperatorRotationContinuation = {
+  activeOperatorKeyRecord: string;
+  activeOperatorFingerprint: Uint8Array;
+  recovery?: SlhRecoveryContinuation;
 };
 
 type RecoveryChain = {
@@ -83,6 +93,15 @@ export type SlhRecoveryBindingEvidence = BindingEvidence & {
     activeWallet: string;
     receiptAddresses: string[];
   };
+};
+
+export type SlhOperatorRotationBindingEvidence = BindingEvidence & {
+  operatorRotation: {
+    activeOperatorKeyRecord: string;
+    priorHistoryAddress: string;
+    activeHistoryAddress: string;
+  };
+  recovery?: SlhRecoveryBindingEvidence["recovery"];
 };
 
 function demand(condition: unknown, message: string): asserts condition {
@@ -139,12 +158,13 @@ function recoveryChain(
   program: PublicKey,
   config: PublicKey,
   policy: PublicKey,
+  receiptLimit: bigint,
 ): RecoveryChain {
   const originalEpoch = writeU64(continuation.fromEpoch);
   const activeEpoch = writeU64(continuation.toEpoch);
   const from = originalEpoch.readBigUInt64LE();
   const hops = activeEpoch.readBigUInt64LE() - from;
-  demand(hops > 0n && hops <= maxRecoveryReceipts,
+  demand(hops > 0n && hops <= receiptLimit,
     "The recovery epoch range must fit in one finalized snapshot.");
   const activeFingerprint = Buffer.from(continuation.activeOwnerFingerprint);
   demand(activeFingerprint.length === 32 && activeFingerprint.some((byte) => byte !== 0),
@@ -204,6 +224,26 @@ function reconstructReviewedPolicy(
   return original;
 }
 
+function operatorHistoryAddress(program: PublicKey, config: PublicKey, record: PublicKey): PublicKey {
+  const [address] = PublicKey.findProgramAddressSync(
+    [operatorHistorySeed, config.toBuffer(), record.toBuffer()], program,
+  );
+  return address;
+}
+
+function verifyOperatorHistory(
+  account: AccountInfo<Buffer> | null | undefined,
+  program: PublicKey,
+  config: PublicKey,
+  record: PublicKey,
+) {
+  const data = accountData(account, program, "operator history", 72);
+  demand(data.subarray(0, 8).equals(operatorHistoryDiscriminator) &&
+    data.subarray(8, 40).equals(config.toBuffer()) &&
+    data.subarray(40, 72).equals(record.toBuffer()),
+  "Successor operator history does not match the configuration and key record.");
+}
+
 async function observeReviewedSuccessor(
   connection: BindingRpc,
   deployment: SuccessorReceiptRehearsal,
@@ -214,9 +254,11 @@ async function observeReviewedSuccessor(
   suite: RehearsalSuite,
   receiptAddress?: PublicKey,
   continuation?: SlhRecoveryContinuation,
+  rotation?: Omit<SlhOperatorRotationContinuation, "recovery">,
 ): Promise<{
   evidence: BindingEvidence;
   recovery?: SlhRecoveryBindingEvidence["recovery"];
+  operatorRotation?: SlhOperatorRotationBindingEvidence["operatorRotation"];
   receipt: AccountInfo<Buffer> | null;
 }> {
   demand(deployment.mode === "rehearsal", "Successor binding requires rehearsal mode.");
@@ -234,6 +276,7 @@ async function observeReviewedSuccessor(
   demand(suite !== 2 || native || slhTokenVault,
     "Classic SPL requires the token-enabled SLH successor.");
   demand(!continuation || slhRecoveryVault, "Successor does not support recovery receipts.");
+  demand(!rotation || slhRecoveryVault, "Successor does not support reviewed operator rotation.");
   const layout = slhRecoveryVault ? slhRecoveryLayout : slhTokenVault ? slhTokenLayout : layouts[suite];
   const program = canonical(target.program);
   const config = canonical(target.config);
@@ -253,9 +296,21 @@ async function observeReviewedSuccessor(
     operatorFingerprint.some((byte) => byte !== 0), "Invalid reviewed successor domain or operator fingerprint.");
   demand(!ownerKey.equals(operatorKey) && !ownerFingerprint.equals(operatorFingerprint),
     "Successor owner and operator must use distinct keys.");
-  const chain = continuation && recoveryChain(continuation, program, config, policy);
-  demand(!chain || (!chain.activeOwner.equals(operatorKey) &&
-    !chain.activeFingerprint.equals(operatorFingerprint)),
+  const chain = continuation && recoveryChain(
+    continuation, program, config, policy,
+    rotation ? maxRecoveryReceiptsWithOperatorRotation : maxRecoveryReceipts,
+  );
+  const activeOperator = rotation ? canonical(rotation.activeOperatorKeyRecord) : operatorKey;
+  const activeOperatorFingerprint = rotation
+    ? Buffer.from(rotation.activeOperatorFingerprint)
+    : operatorFingerprint;
+  demand(!rotation || (activeOperatorFingerprint.length === 32 &&
+    activeOperatorFingerprint.some((byte) => byte !== 0) &&
+    !activeOperator.equals(operatorKey) &&
+    !activeOperatorFingerprint.equals(operatorFingerprint)),
+  "Successor rotation requires a distinct reviewed operator key and fingerprint.");
+  demand(!(chain?.activeOwner ?? ownerKey).equals(activeOperator) &&
+    !(chain?.activeFingerprint ?? ownerFingerprint).equals(activeOperatorFingerprint),
   "Successor active owner and operator must use distinct keys.");
   const [programData] = PublicKey.findProgramAddressSync([program.toBuffer()], UPGRADEABLE_LOADER);
   const [solPool, solBump] = PublicKey.findProgramAddressSync(
@@ -267,6 +322,12 @@ async function observeReviewedSuccessor(
 
   const keys = [program, programData, config, policy, ownerKey, operatorKey, vault];
   if (chain) keys.push(chain.activeOwner, ...chain.receipts);
+  const operatorIndex = keys.length;
+  const operatorHistory = rotation && {
+    prior: operatorHistoryAddress(program, config, operatorKey),
+    active: operatorHistoryAddress(program, config, activeOperator),
+  };
+  if (operatorHistory) keys.push(activeOperator, operatorHistory.prior, operatorHistory.active);
   if (receiptAddress) keys.push(receiptAddress);
   const { context, value } = await connection.getMultipleAccountsInfoAndContext(
     keys, { commitment: "finalized", minContextSlot },
@@ -296,7 +357,7 @@ async function observeReviewedSuccessor(
     configPda.equals(config) && configuration[104] === configBump &&
     (!slhTokenVault || configuration[105] === 1) &&
     (!slhRecoveryVault || configuration[106] === 1) &&
-    configuration.subarray(40, 72).equals(operatorKey.toBuffer()) &&
+    configuration.subarray(40, 72).equals(activeOperator.toBuffer()) &&
     configuration.subarray(72, 104).equals(domain), "Successor configuration does not match the reviewed domain and operator.");
   const [policyPda, policyBump] = PublicKey.findProgramAddressSync(
     [Buffer.from("policy"), config.toBuffer(), policyData.subarray(112, 144)], program,
@@ -316,7 +377,20 @@ async function observeReviewedSuccessor(
       chain, recoveryReceipts, program, config, policy, ownerKey, policyData,
     );
   }
-  demand(migrationStateHash(configuration, reviewedPolicy).equals(target.stateHash),
+  let reviewedConfiguration = configuration;
+  if (operatorHistory) {
+    const [rawActiveOperator, rawPriorHistory, rawActiveHistory] = value.slice(
+      operatorIndex, operatorIndex + 3,
+    );
+    verifyKey(rawActiveOperator, program, activeOperatorFingerprint, "operator", activeOperator, suite);
+    verifyOperatorHistory(rawPriorHistory, program, config, operatorKey);
+    verifyOperatorHistory(rawActiveHistory, program, config, activeOperator);
+    // The reviewed immutable program never reinstalls a retired operator.
+    // Restoring just the old pointer reconstructs the signed config bytes.
+    reviewedConfiguration = Buffer.from(configuration);
+    operatorKey.toBuffer().copy(reviewedConfiguration, 40);
+  }
+  demand(migrationStateHash(reviewedConfiguration, reviewedPolicy).equals(target.stateHash),
     "Successor state differs from the reviewed commitment.");
   verifyKey(rawOwner, program, ownerFingerprint, "owner", ownerKey, suite);
   verifyKey(rawOperator, program, operatorFingerprint, "operator", operatorKey, suite);
@@ -346,6 +420,11 @@ async function observeReviewedSuccessor(
       activeOwnerKeyRecord: chain.activeOwner.toBase58(),
       activeWallet: new PublicKey(policyData.subarray(72, 104)).toBase58(),
       receiptAddresses: chain.receipts.map((address) => address.toBase58()),
+    },
+    operatorRotation: operatorHistory && {
+      activeOperatorKeyRecord: activeOperator.toBase58(),
+      priorHistoryAddress: operatorHistory.prior.toBase58(),
+      activeHistoryAddress: operatorHistory.active.toBase58(),
     },
     receipt: receipt ?? null,
   };
@@ -398,6 +477,24 @@ export async function verifyReviewedSlhMigrationAfterRecovery(
   return { ...evidence, recovery };
 }
 
+/** Verify retirement and replacement of the original operator in one finalized bank. */
+export async function verifyReviewedSlhMigrationAfterOperatorRotation(
+  connection: BindingRpc,
+  deployment: SuccessorReceiptRehearsal,
+  target: MigrationTarget,
+  review: CompatibleSuccessorReview,
+  asset: string,
+  rotation: SlhOperatorRotationContinuation,
+  minContextSlot = 0,
+): Promise<SlhOperatorRotationBindingEvidence> {
+  const { evidence, recovery, operatorRotation } = await observeReviewedSuccessor(
+    connection, deployment, target, review, asset, minContextSlot, 2,
+    undefined, rotation.recovery, rotation,
+  );
+  demand(operatorRotation, "Missing successor operator rotation evidence.");
+  return { ...evidence, operatorRotation, ...(recovery && { recovery }) };
+}
+
 async function creditReviewedSuccessor(
   suite: RehearsalSuite,
   sourceDb: Database,
@@ -409,6 +506,7 @@ async function creditReviewedSuccessor(
   review: CompatibleSuccessorReview,
   minContextSlot: number,
   continuation?: SlhRecoveryContinuation,
+  rotation?: Omit<SlhOperatorRotationContinuation, "recovery">,
 ) {
   demand(Number.isSafeInteger(minContextSlot) && minContextSlot >= 0,
     "Invalid minimum finalized slot.");
@@ -417,6 +515,7 @@ async function creditReviewedSuccessor(
   const pinnedTarget = structuredClone(target);
   const pinnedReview = structuredClone(review);
   const pinnedContinuation = continuation && structuredClone(continuation);
+  const pinnedRotation = rotation && structuredClone(rotation);
   const debit = await readSettledSourceMigration(
     sourceDb, pinnedDeployment, pinnedCommand, pinnedTarget,
   );
@@ -429,7 +528,7 @@ async function creditReviewedSuccessor(
         "The source debit belongs to a different migration receipt.");
       const { evidence, receipt } = await observeReviewedSuccessor(
         connection, pinnedDeployment, pinnedTarget, pinnedReview,
-        pinnedCommand.asset, floor, suite, receiptAddress, pinnedContinuation,
+        pinnedCommand.asset, floor, suite, receiptAddress, pinnedContinuation, pinnedRotation,
       );
       return { context: { slot: evidence.finalizedSlot }, value: receipt };
     },
@@ -480,4 +579,20 @@ export function creditReviewedSlhMigrationAfterRecovery(
 ) {
   return creditReviewedSuccessor(2, sourceDb, successorDb, deployment, connection,
     command, target, review, minContextSlot, continuation);
+}
+
+/** Credit the original policy after a reviewed operator rotation and optional owner recovery. */
+export function creditReviewedSlhMigrationAfterOperatorRotation(
+  sourceDb: Database,
+  successorDb: Database,
+  deployment: SuccessorReceiptRehearsal,
+  connection: BindingRpc,
+  command: QuantumCommand,
+  target: MigrationTarget,
+  review: CompatibleSuccessorReview,
+  rotation: SlhOperatorRotationContinuation,
+  minContextSlot = 0,
+) {
+  return creditReviewedSuccessor(2, sourceDb, successorDb, deployment, connection,
+    command, target, review, minContextSlot, rotation.recovery, rotation);
 }
