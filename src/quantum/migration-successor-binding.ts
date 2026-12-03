@@ -161,6 +161,8 @@ async function observeReviewedSuccessor(
     demand(pool.subarray(0, 32).equals(mint.toBuffer()) &&
       pool.subarray(32, 64).equals(config.toBuffer()) && pool[108] === 1,
     "Successor SPL vault has an invalid mint, authority or state.");
+    demand(pool.readUInt32LE(72) === 0 && pool.readBigUInt64LE(121) === 0n &&
+      pool.readUInt32LE(129) === 0, "Successor SPL vault has a delegate or close authority.");
   }
 
   return {

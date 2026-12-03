@@ -261,7 +261,7 @@ test("requires canonical vault addresses and verified SOL or initialized classic
     flip(f.vaultAccount.data, offset);
     await assert.rejects(f.verify(), /SOL vault/, `SOL vault byte ${offset}`);
   }
-  for (const offset of [0, 32, 108]) {
+  for (const offset of [0, 32, 72, 108, 121, 129]) {
     const f = fixture(false);
     flip(f.vaultAccount.data, offset);
     await assert.rejects(f.verify(), /SPL vault/, `SPL vault byte ${offset}`);
