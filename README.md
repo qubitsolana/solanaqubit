@@ -26,6 +26,10 @@ The immutable vault checks both owner and operator authorization for a protected
 
 This repository contains the backend, vault programs, client libraries, and verification tools. [Development history](docs/DEVELOPMENT.md) · [Verify a build](docs/RELEASING.md)
 
+## Next release
+
+We plan to use fees to fund daily rewards for eligible stakers.
+
 ## Build locally
 
 Use Node.js 24–26. The build and type check run without a wallet, database, or RPC provider.
