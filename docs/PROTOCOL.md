@@ -24,4 +24,12 @@ The [successor accounting rehearsal](../src/quantum/successor-receipt-credit.ts)
 
 The rehearsal verifies the finalized source receipt, then claims its identity, credits the successor policy and writes the ledger journal in one transaction. An identical retry returns the original operation and observation slot. A conflicting receipt or a failure during journal writing leaves the prior ledger state intact.
 
-Production migration still requires source balance debits, successor policy and key authorization, and finalized custody reconciliation. The rehearsal checks receipt consumption and balance accounting in isolation. Run its [local PostgreSQL tests](../tests/quantum-successor-credit.test.ts) with `npm run build && node --test build/tests/quantum-successor-credit.test.js`.
+Production migration requires source balance debits, successor policy and key authorization, and finalized custody reconciliation. The rehearsal checks receipt consumption and balance accounting in isolation. Run its [local PostgreSQL tests](../tests/quantum-successor-credit.test.ts) with `npm run build && node --test build/tests/quantum-successor-credit.test.js`.
+
+## Rehearse a source balance hold
+
+Use a fresh PostgreSQL schema named `qubit_source_rehearsal_<name>` with migrations `[1, 2, 6]`. Pin the source and successor deployments with `pinSourceMigrationRehearsal`, then reserve the reviewed command with `reserveSourceMigration` before submitting a transaction on the isolated test chain.
+
+A hold verifies that the receipt is absent at a finalized slot and moves the amount from available to reserved. The same ledger lock covers ordinary spending. `settleSourceMigration` verifies a matching finalized receipt observed at a later slot, then debits reserved funds and book backing in one database transaction. Repeating settlement returns the existing debit. Missing, stale or conflicting evidence leaves the hold in place. The source hold and the successor credit use separate schemas and transactions.
+
+The rehearsal uses no payout job or automatic refund path. Production integration still requires custody reconciliation and a tested policy for resolving holds when the chain outcome remains unknown. Run the [source hold tests](../tests/quantum-source-migration-rehearsal.test.ts) with `npm run build && node --test build/tests/quantum-source-migration-rehearsal.test.js`.
