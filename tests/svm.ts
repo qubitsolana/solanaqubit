@@ -103,6 +103,13 @@ export function svmConnection(program: PublicKey, artifact = "zer0_vault.so") {
     async getMultipleAccountsInfo(keys: PublicKey[]) {
       return keys.map(account);
     },
+    async getMultipleAccountsInfoAndContext(keys: PublicKey[]) {
+      // The synchronous reads all come from this same simulator bank.
+      return {
+        context: { slot: Number(svm.getClock().slot) },
+        value: keys.map(account),
+      };
+    },
     async getMinimumBalanceForRentExemption(size: number) {
       return Number(svm.minimumBalanceForRentExemption(BigInt(size)));
     },

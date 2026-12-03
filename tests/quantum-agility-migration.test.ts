@@ -16,7 +16,11 @@ import {
   type MigrationTarget,
 } from "../src/quantum/migration.js";
 import { TOKEN_PROGRAM, tokenAddress } from "../src/vault.js";
-import { findFinalizedMigrationReceipt } from "../src/quantum/migration-receipt.js";
+import {
+  captureMigrationCustodyBefore,
+  verifyMigrationCustodyTransfer,
+} from "../src/quantum/migration-custody.js";
+import { type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
 
 const sha = (b: Uint8Array) => createHash("sha256").update(b).digest();
 test("owner-authorized immutable-vault migration binds code, state and destination, consumes once and never uses the old wallet", async (t) => {
@@ -92,10 +96,13 @@ test("owner-authorized immutable-vault migration binds code, state and destinati
     nextKeyHash: migrationTargetHash(target),
     expiresAt: f.expiry(),
   };
-  const sourceDeployment = {
-    genesisHash: await f.connection.getGenesisHash(),
-    programId: f.vault.program.toBase58(),
-    configId: f.vault.config.toBase58(),
+  const deployment: SuccessorReceiptRehearsal = {
+    mode: "rehearsal",
+    genesisHash: await f.bank.getGenesisHash(),
+    sourceProgramId: f.vault.program.toBase58(),
+    sourceConfigId: f.vault.config.toBase58(),
+    successorProgramId: target.program,
+    successorConfigId: target.config,
   };
   await f.submit([
     f.vault.depositInstruction(f.policy, SOL_ASSET, "5000000", randomBytes(32)),
@@ -150,23 +157,32 @@ test("owner-authorized immutable-vault migration binds code, state and destinati
     /owner-approved/,
   );
   assert.equal((await f.connection.getAccountInfo(pool))!.lamports, before);
+  const beforeSol = await captureMigrationCustodyBefore(f.bank, deployment, command, target);
+  assert.equal(beforeSol.source.address, f.vault.solPool().toBase58());
+  assert.equal(beforeSol.successor.atoms, before.toString());
+  f.bank.svm.warpToSlot(f.bank.svm.getClock().slot + 1n);
+  assert.equal(await verifyMigrationCustodyTransfer(f.bank, deployment, command, target, beforeSol), null);
   await f.submit([instruction()]);
   assert.equal(
     (await f.connection.getAccountInfo(pool))!.lamports,
     before + 2_000_000,
   );
-  const receipt = await findFinalizedMigrationReceipt(
-    f.connection,
-    sourceDeployment,
+  const solCustody = await verifyMigrationCustodyTransfer(
+    f.bank,
+    deployment,
     command,
     target,
+    beforeSol,
   );
-  assert.deepEqual(receipt, {
+  assert.ok(solCustody);
+  assert.equal(solCustody.after.source.atoms, (BigInt(beforeSol.source.atoms) - 2_000_000n).toString());
+  assert.equal(solCustody.after.successor.atoms, (before + 2_000_000).toString());
+  assert.deepEqual(solCustody.receipt, {
     address: f.vault.receiptAddress(command.nonce, "out").toBase58(),
     finalizedSlot: Number(f.bank.svm.getClock().slot),
-    genesisHash: sourceDeployment.genesisHash,
-    sourceProgramId: sourceDeployment.programId,
-    sourceConfigId: sourceDeployment.configId,
+    genesisHash: deployment.genesisHash,
+    sourceProgramId: deployment.sourceProgramId,
+    sourceConfigId: deployment.sourceConfigId,
     policy: command.policy,
     asset: SOL_ASSET,
     amount: "2000000",
@@ -216,6 +232,12 @@ test("owner-authorized immutable-vault migration binds code, state and destinati
     tokenCommand,
     f.sign(f.operator, tokenCommand),
   );
+  const beforeToken = await captureMigrationCustodyBefore(
+    f.bank, deployment, tokenCommand, targetToken,
+  );
+  assert.deepEqual(beforeToken.source, { address: source.toBase58(), atoms: "1000000" });
+  assert.deepEqual(beforeToken.successor, { address: destination.toBase58(), atoms: "0" });
+  f.bank.svm.warpToSlot(f.bank.svm.getClock().slot + 1n);
   await f.submit([
     migrationInstruction(f.vault, tokenCommand, tp, to, targetToken),
   ]);
@@ -227,18 +249,22 @@ test("owner-authorized immutable-vault migration binds code, state and destinati
     (await f.connection.getTokenAccountBalance(source)).value.amount,
     "750000",
   );
-  const tokenReceipt = await findFinalizedMigrationReceipt(
-    f.connection,
-    sourceDeployment,
+  const tokenCustody = await verifyMigrationCustodyTransfer(
+    f.bank,
+    deployment,
     tokenCommand,
     targetToken,
+    beforeToken,
   );
-  assert.deepEqual(tokenReceipt, {
+  assert.ok(tokenCustody);
+  assert.equal(tokenCustody.after.source.atoms, "750000");
+  assert.equal(tokenCustody.after.successor.atoms, "250000");
+  assert.deepEqual(tokenCustody.receipt, {
     address: f.vault.receiptAddress(tokenCommand.nonce, "out").toBase58(),
     finalizedSlot: Number(f.bank.svm.getClock().slot),
-    genesisHash: sourceDeployment.genesisHash,
-    sourceProgramId: sourceDeployment.programId,
-    sourceConfigId: sourceDeployment.configId,
+    genesisHash: deployment.genesisHash,
+    sourceProgramId: deployment.sourceProgramId,
+    sourceConfigId: deployment.sourceConfigId,
     policy: tokenCommand.policy,
     asset: mint.toBase58(),
     amount: "250000",
