@@ -40,7 +40,15 @@ jobs:
           cargo build-sbf --tools-version v1.54 --arch v3 --manifest-path programs/zer0-quantum-vault/Cargo.toml --sbf-out-dir target/deploy -- --locked
           sha256sum target/deploy/zer0_vault.so
           sha256sum target/deploy/zer0_quantum_vault.so
+      - name: Build the compatible successor fixture
+        env:
+          ZER0_QUANTUM_BUILD_PROGRAM_ID: 7DYCAhqwQSKqqL1h8V1XmY1BTcMWxrASQYKNMy87jeg3
+        run: |
+          cargo build-sbf --tools-version v1.54 --arch v3 --manifest-path programs/zer0-quantum-vault/Cargo.toml --sbf-out-dir target/rehearsal-successor -- --locked
+          sha256sum target/rehearsal-successor/zer0_quantum_vault.so
       - name: Ledger, API, migration and SVM tests
+        env:
+          QUANTUM_REHEARSAL_SUCCESSOR_ELF: target/rehearsal-successor/zer0_quantum_vault.so
         run: npm test
       - name: Full validator RPC test
         run: python3 scripts/test-rpc.py

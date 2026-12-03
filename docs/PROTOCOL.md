@@ -45,3 +45,19 @@ Use a controlled fixture with no independent activity between snapshots. The acc
 The [cross-ledger rehearsal](../tests/quantum-migration-ledger-replay.test.ts) uses synthetic account observations and independent PostgreSQL schemas. It verifies that source settlement can survive a successor journal failure and a restart, and that both ledgers reconcile with the observed test vaults after replay. Production use requires a trustworthy custody observation and integrated controls for any unrelated vault activity.
 
 The [source program rehearsal](../tests/quantum-agility-migration.test.ts) runs the compiled vault in LiteSVM. It verifies custody changes and receipts emitted by the source program for SOL and classic SPL migrations. The successor program metadata in this fixture is synthetic. This checks source execution and custody reconciliation in simulation.
+
+## Rehearse a withdrawal from a compatible successor
+
+The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.
+
+Both executables use ML-DSA-44. The fixture requests an explicit compute budget because checking the full successor executable uses more than the default single-instruction budget. CI builds the successor at the test-only program address. To reproduce locally with the ordinary vault artifacts and the test PostgreSQL instance on port 55439:
+
+```sh
+ZER0_QUANTUM_BUILD_PROGRAM_ID=7DYCAhqwQSKqqL1h8V1XmY1BTcMWxrASQYKNMy87jeg3 \
+  cargo build-sbf --tools-version v1.54 --arch v3 \
+  --manifest-path programs/zer0-quantum-vault/Cargo.toml \
+  --sbf-out-dir target/rehearsal-successor -- --locked
+npm run build
+QUANTUM_REHEARSAL_SUCCESSOR_ELF=target/rehearsal-successor/zer0_quantum_vault.so \
+  node --test build/tests/quantum-compatible-successor.test.js
+```
