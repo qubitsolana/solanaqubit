@@ -149,19 +149,22 @@ function unexpiredDate(value: string): void {
 export class QuantumClient {
   private access: Access | null = null;
   private busy = false;
+  readonly #deployment: QuantumConfig;
   private readonly domain: Uint8Array;
   constructor(
     readonly config: QuantumConfig,
     readonly transport: QuantumTransport,
   ) {
-    validateQuantumProtocol(config);
-    address(config.programId);
-    address(config.configId);
-    this.domain = fromBase64(config.domain, 32);
-    for (const asset of config.assets) address(asset.mint);
+    const deployment = { ...config };
+    validateQuantumProtocol(deployment);
+    address(deployment.programId);
+    address(deployment.configId);
+    this.domain = fromBase64(deployment.domain, 32);
+    deployment.assets = deployment.assets.map((asset) => ({ ...asset }));
+    for (const asset of deployment.assets) address(asset.mint);
+    this.#deployment = deployment;
   }
   private async exclusive<T>(work: () => Promise<T>): Promise<T> {
-    validateQuantumProtocol(this.config);
     if (this.busy) throw new Error("Finish the current approval first.");
     this.busy = true;
     try {
@@ -171,7 +174,6 @@ export class QuantumClient {
     }
   }
   private signRecovery(key: RecoveryKey, message: Uint8Array): string {
-    validateQuantumProtocol(this.config);
     return toBase64(key.sign(message));
   }
   private checkCommand(
@@ -193,8 +195,8 @@ export class QuantumClient {
         );
     }
     const message = quantumMessage(
-      this.config.programId,
-      this.config.configId,
+      this.#deployment.programId,
+      this.#deployment.configId,
       this.domain,
       c,
     );
@@ -236,10 +238,10 @@ export class QuantumClient {
       const policy = PublicKey.findProgramAddressSync(
         [
           Buffer.from("policy"),
-          new PublicKey(this.config.configId).toBuffer(),
+          new PublicKey(this.#deployment.configId).toBuffer(),
           Buffer.from(c.nonce),
         ],
-        new PublicKey(this.config.programId),
+        new PublicKey(this.#deployment.programId),
       )[0].toBase58();
       if (c.policy !== policy || plan.policy !== policy)
         throw new Error("The account address does not match its registration.");
@@ -270,9 +272,9 @@ export class QuantumClient {
       integer(plan.epoch);
       const expected = {
         purpose: "zer0-quantum-session-v1",
-        programId: this.config.programId,
-        configId: this.config.configId,
-        domain: this.config.domain,
+        programId: this.#deployment.programId,
+        configId: this.#deployment.configId,
+        domain: this.#deployment.domain,
         policy,
         epoch: plan.epoch,
         id: plan.id,
@@ -293,7 +295,6 @@ export class QuantumClient {
     });
   }
   async account(): Promise<QuantumAccount> {
-    validateQuantumProtocol(this.config);
     const result = await this.transport<QuantumAccount>("/v3/account");
     address(result.policy);
     wallet(result.wallet);
@@ -327,7 +328,7 @@ export class QuantumClient {
       integer(amountAtoms);
       if (BigInt(amountAtoms) <= 0n)
         throw new Error("Enter a positive amount.");
-      if (!this.config.assets.some((x) => x.mint === asset))
+      if (!this.#deployment.assets.some((x) => x.mint === asset))
         throw new Error("This asset is not enabled.");
       const plan = await this.transport<Plan>("/v3/intents", {
         action,
@@ -351,9 +352,9 @@ export class QuantumClient {
         unexpiredDate(plan.expiresAt);
         const expected = {
           purpose: "zer0-quantum-send-v1",
-          programId: this.config.programId,
-          configId: this.config.configId,
-          domain: this.config.domain,
+          programId: this.#deployment.programId,
+          configId: this.#deployment.configId,
+          domain: this.#deployment.domain,
           policy: account.policy,
           epoch: account.epoch,
           id: plan.id,
@@ -437,7 +438,7 @@ export class QuantumClient {
       integer(amountAtoms);
       if (BigInt(amountAtoms) <= 0n)
         throw new Error("Enter a positive amount.");
-      if (!this.config.assets.some((x) => x.mint === asset))
+      if (!this.#deployment.assets.some((x) => x.mint === asset))
         throw new Error("This asset is not enabled.");
       const built = await this.transport<{
         transaction: string;
@@ -446,8 +447,8 @@ export class QuantumClient {
       const tx = Transaction.from(Buffer.from(fromBase64(built.transaction)));
       const ix = tx.instructions[0],
         payer = new PublicKey(owner),
-        config = new PublicKey(this.config.configId),
-        program = new PublicKey(this.config.programId);
+        config = new PublicKey(this.#deployment.configId),
+        program = new PublicKey(this.#deployment.programId);
       if (!ix || tx.instructions.length !== 1 || ix.data.length !== 48)
         throw new Error("The deposit transaction was changed.");
       const nonce = ix.data.subarray(8, 40);
@@ -511,7 +512,6 @@ export class QuantumClient {
         );
       if (signer.address() !== owner)
         throw new Error("The funding wallet changed.");
-      validateQuantumProtocol(this.config);
       const signed = await signer.signTransaction(tx);
       if (
         signer.address() !== owner ||
