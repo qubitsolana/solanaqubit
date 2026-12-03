@@ -11,3 +11,9 @@ Protected accounts are opt-in. A separate deposit funds the new balance. The app
 Legacy wire labels inside message, backup, and program formats are compatibility identifiers. Comparisons use exact bytes so old clients and backups keep their meaning.
 
 The operator manages the ledger and relays transactions. The availability and security of the underlying Solana network and supported token issuers remain part of the custody model.
+
+## Verify a vault migration receipt
+
+The [receipt reader](../src/quantum/migration-receipt.ts) takes a pinned source deployment and a previously reviewed migration command and target. It derives the source receipt address and the expected successor SOL pool or SPL token account. It then compares the finalized program-owned receipt with the entire expected payload. A missing receipt returns no evidence. A different cluster, stale context, ordinary payout receipt, or changed amount or destination fails verification. Use an independently verified source deployment and corroborate finalized state across RPC providers before crediting funds.
+
+A matching receipt verifies the transfer from the source vault into the successor pool. The reported slot is when the RPC observed the receipt. The successor still needs to honor the committed policy and key, record credit exactly once by cluster genesis, source program and receipt address, and reconcile that credit with custody. A successor should commit consumption and credit together so a retry after an interrupted import cannot duplicate the credit.
