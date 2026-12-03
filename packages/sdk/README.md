@@ -1,0 +1,24 @@
+# Solana Qubit SDK
+
+TypeScript clients for Qubit's private payment service and optional protected accounts. The protected account client uses an ML-DSA-44 key for post-quantum authorization and recovery. The SDK checks authorization details before prompting a wallet or signing with a recovery key.
+
+| Entry point | Use |
+| --- | --- |
+| `solana-qubit-sdk` | `PaymentClient` for ordinary wallet authorization |
+| `solana-qubit-sdk/quantum` | `QuantumClient` and supported protected-account configuration |
+| `solana-qubit-sdk/recovery-key` | Generate, import, back up, and lock a separate recovery key |
+| `solana-qubit-sdk/quantum/messages` | Inspect the versioned protected-account command format |
+
+The clients receive a transport from your application. `PaymentClient` speaks the compatible `/v2` API and `QuantumClient` speaks `/v3`. Use the configuration from the intended Qubit deployment and keep its credentials server-side. Recovery key material belongs on the user's device. Store the encrypted or offline backup together with the protected account address and verified deployment details. Applications should check feature availability against their deployment before showing payment or recovery controls.
+
+## Build and package
+
+From the repository root, install the reviewed workspace dependencies and pack only the SDK subpackage. The pack step compiles the shared client modules and emits JavaScript and TypeScript declarations.
+
+```sh
+npm ci --ignore-scripts --include=optional
+cd packages/sdk
+npm pack
+```
+
+The package is ESM and supports Node.js 24–26. The source release and package availability are versioned separately.

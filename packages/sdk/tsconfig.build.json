@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "rootDir": "../../src",
+    "outDir": "dist",
+    "declaration": true,
+    "noEmitOnError": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "files": [
+    "../../src/client.ts",
+    "../../src/quantum/client.ts",
+    "../../src/quantum/crypto.ts",
+    "../../src/quantum/messages.ts"
+  ]
+}
