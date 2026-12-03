@@ -91,6 +91,10 @@ test("workers lease a payout exclusively and persist signed bytes before broadca
   });
   let prepared = 0,
     broadcasts = 0;
+  let signalBroadcast!: () => void;
+  let releaseBroadcast!: () => void;
+  const broadcasting = new Promise<void>((resolve) => { signalBroadcast = resolve; });
+  const finishBroadcast = new Promise<void>((resolve) => { releaseBroadcast = resolve; });
   const rail: SettlementRail = {
     async payoutExists() {
       return false;
@@ -108,7 +112,10 @@ test("workers lease a payout exclusively and persist signed bytes before broadca
         await f.db.pool.query("SELECT signed_transaction FROM payout_jobs")
       ).rows[0];
       assert.equal(row.signed_transaction, encoded);
-      broadcasts++;
+      if (++broadcasts === 1) {
+        signalBroadcast();
+        await finishBroadcast;
+      }
       return "durable-signature";
     },
     async blockHeight() {
@@ -124,10 +131,20 @@ test("workers lease a payout exclusively and persist signed bytes before broadca
       return new Uint8Array(64);
     },
   };
-  await Promise.all([
-    new SettlementWorker(f.db, f.ledger, rail, signer).tick(),
-    new SettlementWorker(f.db, f.ledger, rail, signer).tick(),
-  ]);
+  const first = new SettlementWorker(f.db, f.ledger, rail, signer).tick();
+  try {
+    await Promise.race([
+      broadcasting,
+      first.then(() => assert.fail("The first worker did not reach broadcast")),
+    ]);
+    const second = new SettlementWorker(f.db, f.ledger, rail, signer);
+    assert.equal(await second.tick(), false);
+    assert.equal(prepared, 1);
+    assert.equal(broadcasts, 1);
+  } finally {
+    releaseBroadcast();
+    await first;
+  }
   assert.equal(prepared, 1);
   assert.equal(broadcasts, 1);
 });
