@@ -32,7 +32,9 @@ Use a fresh PostgreSQL schema named `qubit_source_rehearsal_<name>` with migrati
 
 A hold verifies that the receipt is absent at a finalized slot and moves the amount from available to reserved. The same ledger lock covers ordinary spending. `settleSourceMigration` verifies a matching finalized receipt observed at a later slot, then debits reserved funds and book backing in one database transaction. Repeating settlement returns the existing debit. Missing, stale or conflicting evidence leaves the hold in place. The source hold and the successor credit use separate schemas and transactions.
 
-The rehearsal uses no payout job or automatic refund path. Production integration still requires custody reconciliation and a tested policy for resolving holds when the chain outcome remains unknown. Run the [source hold tests](../tests/quantum-source-migration-rehearsal.test.ts) with `npm run build && node --test build/tests/quantum-source-migration-rehearsal.test.js`.
+To rehearse an expiry release, apply migration 7 and use `[1, 2, 6, 7]`. This preserves existing hold and debit records. Call `releaseExpiredSourceMigration` with the approved command and the trusted local RPC. It checks the Clock sysvar and the exact receipt address at the same finalized slot. At or past the deadline, an empty receipt address allows the held amount to return to the available balance. An existing receipt goes through settlement. Missing or conflicting evidence keeps the hold in place.
+
+Release and debit share one durable terminal record. A released nonce is retired from the rehearsal workflow. Any later migration requires a fresh nonce and fresh authorization. This assumes the source program and its Clock rules have been verified and all rehearsal signers submit the exact reviewed command. Run the [source hold tests](../tests/quantum-source-migration-rehearsal.test.ts) with `npm run build && node --test build/tests/quantum-source-migration-rehearsal.test.js`.
 
 ## Reconcile custody during a migration rehearsal
 

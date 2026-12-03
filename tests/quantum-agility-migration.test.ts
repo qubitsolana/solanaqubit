@@ -157,11 +157,40 @@ test("owner-authorized immutable-vault migration binds code, state and destinati
     /owner-approved/,
   );
   assert.equal((await f.connection.getAccountInfo(pool))!.lamports, before);
+
+  const expiredCommand = {
+    ...command,
+    nonce: randomBytes(32),
+    expiresAt: (BigInt(command.expiresAt) - 1n).toString(),
+  };
+  const expiredOwner = await f.vault.proof(
+    f.keyRecord, expiredCommand, f.sign(f.user, expiredCommand),
+  );
+  const expiredOperator = await f.vault.proof(
+    f.operatorRecord, expiredCommand, f.sign(f.operator, expiredCommand),
+  );
+  const expiryBaseline = await captureMigrationCustodyBefore(
+    f.bank, deployment, expiredCommand, target,
+  );
+  f.bank.svm.warpToSlot(f.bank.svm.getClock().slot + 1n);
+  const clock = f.bank.svm.getClock();
+  clock.unixTimestamp = BigInt(expiredCommand.expiresAt);
+  f.bank.svm.setClock(clock);
+  await assert.rejects(f.submit([
+    migrationInstruction(f.vault, expiredCommand, expiredOwner, expiredOperator, target),
+  ]), /Expired/);
+  const failedMigration = await captureMigrationCustodyBefore(
+    f.bank, deployment, expiredCommand, target, expiryBaseline.finalizedSlot + 1,
+  );
+  assert.deepEqual(failedMigration.source, expiryBaseline.source);
+  assert.deepEqual(failedMigration.successor, expiryBaseline.successor);
+
   const beforeSol = await captureMigrationCustodyBefore(f.bank, deployment, command, target);
   assert.equal(beforeSol.source.address, f.vault.solPool().toBase58());
   assert.equal(beforeSol.successor.atoms, before.toString());
   f.bank.svm.warpToSlot(f.bank.svm.getClock().slot + 1n);
   assert.equal(await verifyMigrationCustodyTransfer(f.bank, deployment, command, target, beforeSol), null);
+  assert.equal(f.bank.svm.getClock().unixTimestamp + 1n, BigInt(command.expiresAt));
   await f.submit([instruction()]);
   assert.equal(
     (await f.connection.getAccountInfo(pool))!.lamports,
@@ -221,6 +250,7 @@ test("owner-authorized immutable-vault migration binds code, state and destinati
     amount: "250000",
     destination: destination.toBase58(),
     nextKeyHash: migrationTargetHash(targetToken),
+    expiresAt: f.expiry(),
   };
   const tp = await f.vault.proof(
     f.keyRecord,
