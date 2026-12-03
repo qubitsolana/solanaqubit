@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { PublicKey, type AccountInfo, type GetMultipleAccountsConfig } from "@solana/web3.js";
-import { SOL_ASSET, writeU64 } from "../src/quantum/messages.js";
+import { PublicKey, type AccountInfo, type GetAccountInfoConfig, type GetMultipleAccountsConfig } from "@solana/web3.js";
+import { Database } from "../src/database.js";
+import { Ledger } from "../src/ledger.js";
+import { MIGRATE, SOL_ASSET, writeU64, type QuantumCommand } from "../src/quantum/messages.js";
 import {
+  creditReviewedSlhMigrationAfterOperatorRotation,
   verifyReviewedSlhMigrationAfterOperatorRotation,
   type SlhOperatorRotationContinuation,
 } from "../src/quantum/migration-successor-binding.js";
-import { migrationStateHash, migrationTargetHash, type MigrationTarget } from "../src/quantum/migration.js";
+import { encodeMigrationTarget, migrationStateHash, migrationTargetHash, type MigrationTarget } from "../src/quantum/migration.js";
 import { UPGRADEABLE_LOADER } from "../src/quantum/release-preflight.js";
-import { type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
+import { pinSourceMigrationRehearsal, reserveSourceMigration, settleSourceMigration } from "../src/quantum/source-migration-rehearsal.js";
+import { pinSuccessorReceiptRehearsal, type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
+import { outboundReceiptAddress } from "../src/quantum/vault.js";
+import { discriminator } from "../src/vault.js";
 
 const key = (byte: number) => new PublicKey(Buffer.alloc(32, byte));
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
@@ -112,7 +118,7 @@ function fixture(recovered = false) {
   };
   return {
     cfg, target, review, rotation, config, activeOperatorAccount, activeWallet, first, second, prior, active,
-    programData, requests, value, reviewedPolicy, keys: keys.map((p) => p.toBase58()),
+    deployment, programData, requests, value, reviewedPolicy, keys: keys.map((p) => p.toBase58()),
     verify: () => verifyReviewedSlhMigrationAfterOperatorRotation(rpc, deployment, target, review, SOL_ASSET, rotation, 115),
   };
 }
@@ -210,4 +216,135 @@ test("rejects identical active roles and excessive history before reading accoun
   excessive.rotation.recovery!.toEpoch = "93";
   await assert.rejects(excessive.verify(), /fit in one finalized snapshot/);
   assert.deepEqual(excessive.requests, []);
+});
+
+test("a settled migration credits the original policy once after operator rotation and owner recoveries", { timeout: 15_000 }, async (t) => {
+  const database = process.env.TEST_DATABASE_URL ??
+    "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate";
+  const url = new URL(database);
+  assert.ok(["127.0.0.1", "localhost"].includes(url.hostname));
+  assert.equal(url.pathname, "/zer0_candidate");
+  assert.equal(url.search, "");
+  const suffix = randomBytes(6).toString("hex");
+  const sourceSchema = `qubit_source_rehearsal_${suffix}`;
+  const successorSchema = `qubit_successor_rehearsal_${suffix}`;
+  const sourceDb = new Database(database, sourceSchema, [1, 2, 6]);
+  const successorDb = new Database(database, successorSchema, [1, 2, 5]);
+  t.after(async () => {
+    try {
+      await sourceDb.pool.query(`DROP SCHEMA IF EXISTS ${sourceSchema}, ${successorSchema} CASCADE`);
+    } finally {
+      await Promise.all([sourceDb.close(), successorDb.close()]);
+    }
+  });
+  await Promise.all([sourceDb.migrate(), successorDb.migrate()]);
+
+  const f = fixture(true);
+  const { deployment, target, review, rotation } = f;
+  await Promise.all([
+    pinSourceMigrationRehearsal(sourceDb, deployment),
+    pinSuccessorReceiptRehearsal(successorDb, deployment),
+  ]);
+  const canonical = (value: unknown) => new PublicKey(value as string).toBase58();
+  const source = new Ledger(sourceDb, deployment.sourceConfigId, canonical);
+  const successor = new Ledger(successorDb, deployment.successorConfigId, canonical);
+  const sourcePolicy = key(30);
+  const amount = "42";
+  await Promise.all([source.addAsset(SOL_ASSET, "SOL", 9), successor.addAsset(SOL_ASSET, "SOL", 9)]);
+  await source.deposit({
+    id: "fund:source", owner: sourcePolicy.toBase58(), recipient: sourcePolicy.toBase58(),
+    mint: SOL_ASSET, amount: "50",
+  }, "receipt:source");
+
+  const command: QuantumCommand = {
+    kind: MIGRATE, policy: sourcePolicy.toBase58(), epoch: "1", nonce: Buffer.alloc(32, 29),
+    asset: SOL_ASSET, amount, destination: target.vault, nextKey: target.program,
+    nextKeyHash: migrationTargetHash(target), expiresAt: String(Math.floor(Date.now() / 1000) + 600),
+  };
+  const sourceProgram = new PublicKey(deployment.sourceProgramId);
+  const sourceConfig = new PublicKey(deployment.sourceConfigId);
+  const address = outboundReceiptAddress(sourceProgram, sourceConfig, command.nonce);
+  const receiptData = Buffer.concat([
+    discriminator("account", "MigrationReceipt"), sourceConfig.toBuffer(), sourcePolicy.toBuffer(),
+    command.nonce, new PublicKey(SOL_ASSET).toBuffer(), writeU64(amount), encodeMigrationTarget(target),
+  ]);
+  const receipt = { executable: false, owner: sourceProgram, data: receiptData, lamports: 1 };
+  let slot = 120;
+  let receiptPresent = false;
+  let snapshots = 0;
+  let waitForPeer: (() => Promise<void>) | undefined;
+  const rpc = {
+    async getGenesisHash() { return deployment.genesisHash; },
+    async getAccountInfoAndContext(receiptAddress: PublicKey, options?: GetAccountInfoConfig | string) {
+      assert.ok(receiptAddress.equals(address));
+      assert.ok(options && typeof options === "object" && options.commitment === "finalized");
+      return { context: { slot }, value: receiptPresent ? receipt : null };
+    },
+    async getMultipleAccountsInfoAndContext(addresses: PublicKey[], options?: GetMultipleAccountsConfig | string) {
+      assert.deepEqual(addresses.map((key) => key.toBase58()), [...f.keys, address.toBase58()]);
+      assert.deepEqual(options, { commitment: "finalized", minContextSlot: 121 });
+      snapshots++;
+      await waitForPeer?.();
+      return { context: { slot }, value: [...f.value, receiptPresent ? receipt : null] };
+    },
+  };
+  const credit = (from = sourceDb, to = successorDb) => creditReviewedSlhMigrationAfterOperatorRotation(
+    from, to, deployment, rpc, command, target, review, rotation,
+  );
+
+  const hold = await reserveSourceMigration(sourceDb, deployment, rpc, command, target);
+  assert.deepEqual(await source.balance(command.policy, SOL_ASSET), { privateAtoms: "8", reservedAtoms: amount });
+  slot = 121;
+  receiptPresent = true;
+  await assert.rejects(credit(), /source migration debit must be committed/);
+  assert.equal(snapshots, 0);
+  const debit = await settleSourceMigration(sourceDb, deployment, rpc, command, target);
+  assert.deepEqual(debit, { ...hold, finalizedSlot: 121 });
+  assert.deepEqual(await source.balance(command.policy, SOL_ASSET), { privateAtoms: "8", reservedAtoms: "0" });
+
+  slot = 120;
+  await assert.rejects(credit(), /stale finalized snapshot/);
+  slot = 122;
+  const historyIndex = f.keys.indexOf(f.prior.address.toBase58());
+  assert.notEqual(historyIndex, -1);
+  f.value[historyIndex] = null;
+  await assert.rejects(credit(), /successor operator history/i);
+  f.value[historyIndex] = f.prior.account;
+  receiptPresent = false;
+  assert.equal(await credit(), null);
+  assert.deepEqual(await successor.balance(target.policy, SOL_ASSET), { privateAtoms: "0", reservedAtoms: "0" });
+  assert.equal((await successorDb.pool.query("SELECT count(*)::int AS count FROM successor_receipt_credits")).rows[0].count, 0);
+
+  const resumedSource = new Database(database, sourceSchema, [1, 2, 6]);
+  const resumedSuccessor = new Database(database, successorSchema, [1, 2, 5]);
+  t.after(() => Promise.all([resumedSource.close(), resumedSuccessor.close()]));
+  let joined = 0;
+  let release: () => void;
+  const together = new Promise<void>((resolve) => { release = resolve; });
+  waitForPeer = async () => {
+    if (++joined === 2) release();
+    await together;
+  };
+  receiptPresent = true;
+  const [first, retried] = await Promise.all([credit(), credit(resumedSource, resumedSuccessor)]);
+  assert.ok(first);
+  assert.match(first.operationId, /^migration:[a-f0-9]{64}$/);
+  assert.deepEqual(first, {
+    operationId: first.operationId, receiptAddress: hold.receiptAddress, successorPolicy: target.policy,
+    asset: SOL_ASSET, amount, finalizedSlot: 122,
+  });
+  assert.deepEqual(retried, first);
+  slot = 125;
+  assert.deepEqual(await credit(resumedSource, resumedSuccessor), first);
+  assert.deepEqual(await successor.balance(target.policy, SOL_ASSET), { privateAtoms: amount, reservedAtoms: "0" });
+  assert.deepEqual(await successor.balance(f.activeWallet.toBase58(), SOL_ASSET), { privateAtoms: "0", reservedAtoms: "0" });
+  assert.deepEqual(await source.audit(), [{ mint: SOL_ASSET, backing: "8", liabilities: "8", balanced: true }]);
+  assert.deepEqual(await successor.audit(), [{ mint: SOL_ASSET, backing: amount, liabilities: amount, balanced: true }]);
+  const claim = await successorDb.pool.query("SELECT operation_id FROM successor_receipt_credits");
+  assert.deepEqual(claim.rows, [{ operation_id: first.operationId }]);
+  const journal = await successorDb.pool.query("SELECT entries FROM journal WHERE operation_id=$1", [first.operationId]);
+  assert.deepEqual(journal.rows, [{ entries: [
+    { owner: target.policy, bucket: "available", delta: amount },
+    { owner: "@vault", bucket: "custody", delta: `-${amount}` },
+  ] }]);
 });
