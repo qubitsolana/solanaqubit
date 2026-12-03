@@ -4,7 +4,7 @@ Solana Qubit combines private payments with optional post-quantum cryptography (
 
 Protected accounts use a separate ML-DSA-44 key. The Solana vault checks both owner and operator authorization for a protected withdrawal. The owner key can recover the account to a new Solana wallet without a signature from the old wallet. See the [protocol overview](docs/PROTOCOL.md) for the custody and authorization model.
 
-This repository contains the payment service, vault programs, client libraries, and local verification tooling. [Use Qubit](https://solanaqubit.com) · [Read the protected wallet docs](https://solanaqubit.com/docs/quantum-protection) · [Verify a build](docs/RELEASING.md)
+This repository contains the payment service, vault programs, client libraries, and local verification tooling. [Use Qubit](https://solanaqubit.com) · [Verify mainnet deployment and recovery](docs/MAINNET.md) · [Verify a build](docs/RELEASING.md)
 
 ## Build and test locally
 
