@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
-import { Database } from "../database.js";
+import { Database, type Tx } from "../database.js";
 import { Ledger } from "../ledger.js";
 import { Fault, amount, wallet } from "../domain.js";
 import { assertSolanaGenesis } from "../network.js";
@@ -478,13 +478,16 @@ export class QuantumService {
   private tokenHash(token: string) {
     return createHash("sha256").update(token).digest("hex");
   }
-  async session(token: unknown): Promise<QuantumSession> {
+  private sessionTokenHash(token: unknown): string {
     if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token))
       throw new Fault("unauthorized", "Unlock your separate zer0 key.", 401);
+    return this.tokenHash(token);
+  }
+  async session(token: unknown): Promise<QuantumSession> {
     const row = (
       await this.db.pool.query(
         "SELECT * FROM quantum_sessions WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now()",
-        [this.tokenHash(token)],
+        [this.sessionTokenHash(token)],
       )
     ).rows[0];
     if (!row)
@@ -497,6 +500,32 @@ export class QuantumService {
         401,
       );
     return state;
+  }
+  private async requireCurrentPaymentSession(
+    tx: Tx,
+    token: unknown,
+    state: QuantumSession,
+  ) {
+    // Use the same account-before-session lock order as sync. Keep both locks
+    // through the intent or journal commit so a recorded recovery wins the race.
+    const { rows: [account] } = await tx.query<{
+      epoch: string;
+      wallet: string;
+      key_record: string;
+    }>(
+      "SELECT epoch,wallet,key_record FROM quantum_accounts WHERE policy=$1 FOR SHARE",
+      [state.policy],
+    );
+    if (account?.epoch !== state.epoch || account.wallet !== state.wallet ||
+        account.key_record !== state.keyRecord)
+      throw new Fault("stale_session", "This session was revoked by recovery.", 401);
+
+    const session = await tx.query(
+      "SELECT 1 FROM quantum_sessions WHERE token_hash=$1 AND policy=$2 AND epoch=$3 AND revoked_at IS NULL AND expires_at>clock_timestamp() FOR SHARE",
+      [this.sessionTokenHash(token), state.policy, state.epoch],
+    );
+    if (!session.rowCount)
+      throw new Fault("unauthorized", "Unlock your separate zer0 key.", 401);
   }
   async logout(token: string) {
     await this.db.pool.query(
@@ -592,18 +621,21 @@ export class QuantumService {
         command,
       );
     }
-    await this.db.pool.query(
-      "INSERT INTO quantum_intents(id,policy,epoch,action,payload,message,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7)",
-      [
-        id,
-        state.policy,
-        state.epoch,
-        input.action,
-        payload,
-        message,
-        expiresAt,
-      ],
-    );
+    await this.db.atomic(async (tx) => {
+      await this.requireCurrentPaymentSession(tx, token, state);
+      await tx.query(
+        "INSERT INTO quantum_intents(id,policy,epoch,action,payload,message,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7)",
+        [
+          id,
+          state.policy,
+          state.epoch,
+          input.action,
+          payload,
+          message,
+          expiresAt,
+        ],
+      );
+    });
     return {
       id,
       action: input.action,
@@ -626,6 +658,7 @@ export class QuantumService {
     return this.lock(state.policy, async () => {
       const current = await this.session(token);
       return this.db.atomic(async (tx) => {
+        await this.requireCurrentPaymentSession(tx, token, current);
         const row = (
           await tx.query(
             "SELECT * FROM quantum_intents WHERE id=$1 AND policy=$2 FOR UPDATE",
