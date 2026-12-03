@@ -22,6 +22,7 @@ export class QuantumWorker {
     ).rows[0];
     if (!row) return false;
     return this.service.lock(row.owner, async () => {
+      const lock = db.advisoryLockSignal;
       const job = (
         await db.pool.query("SELECT phase FROM payout_jobs WHERE id=$1", [
           row.id,
@@ -67,44 +68,53 @@ export class QuantumWorker {
         const ownerKey = await vault.publicKey(row.owner_key_record);
         if (!verifyQuantum(ownerKey, message, row.owner_signature))
           throw new Error("Stored owner authorization is invalid.");
+        lock?.throwIfAborted();
         const signature = await this.signer.sign(message);
+        lock?.throwIfAborted();
         if (!verifyQuantum(operatorKey, message, signature))
           throw new Error(
             "Operator returned an invalid post-quantum signature.",
           );
         if (!(await stillAuthorized())) return true;
+        lock?.throwIfAborted();
         const ownerProof = await vault.proof(
           row.owner_key_record,
           command,
           row.owner_signature,
         );
+        lock?.throwIfAborted();
         const operatorProof = await vault.proof(
           config.operatorKey,
           command,
           signature,
         );
         if (!(await stillAuthorized())) return true;
+        lock?.throwIfAborted();
         const publicSignature = await vault.submit([
           vault.withdrawInstruction(command, ownerProof, operatorProof),
         ]);
-        await db.pool.query(
-          "UPDATE quantum_payouts SET public_signature=$2 WHERE id=$1",
-          [row.id, publicSignature],
-        );
+        await db.atomic(async (tx) => {
+          await tx.query(
+            "UPDATE quantum_payouts SET public_signature=$2 WHERE id=$1",
+            [row.id, publicSignature],
+          );
+        });
         const observed = await vault.findReceipt(address);
         if (observed)
           await this.settle(row.id, command, observed, publicSignature);
       } catch {
         // Partial proof uploads, transport failures and unknown submission
         // results never release reserved balances. The nonce stays unchanged.
-        await db.pool.query(
-          "UPDATE operations SET reason='Payout confirmation is unavailable. Your funds remain reserved while the same authorization is reconciled.',updated_at=now() WHERE id=$1 AND state='pending'",
-          [row.id],
-        );
-        await db.pool.query(
-          "UPDATE payout_jobs SET updated_at=now() WHERE id=$1",
-          [row.id],
-        );
+        await db.atomic(async (tx) => {
+          await tx.query(
+            "UPDATE operations SET reason='Payout confirmation is unavailable. Your funds remain reserved while the same authorization is reconciled.',updated_at=now() WHERE id=$1 AND state='pending'",
+            [row.id],
+          );
+          await tx.query(
+            "UPDATE payout_jobs SET updated_at=now() WHERE id=$1",
+            [row.id],
+          );
+        });
       }
       return true;
     }, "payout");

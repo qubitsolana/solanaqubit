@@ -34,10 +34,14 @@ const schema = required("ZER0_QUANTUM_SCHEMA");
 if (schema !== "zer0_quantum")
   throw new Error("The runtime must use its separate zer0_quantum schema.");
 const url = required("ZER0_QUANTUM_DATABASE_URL"),
-  db = new Database(url, schema, [1, 2, 3, 4], { isolateQuantumLocks: true });
+  db = new Database(url, schema, [1, 2, 3, 4], {
+    isolateQuantumLocks: true,
+    onConnectionError: () => console.error("Quantum database connection dropped."),
+  });
 const shutdown = new AbortController();
 const connection = createQuantumRpcConnection(
   required("ZER0_QUANTUM_RPC_URL"), shutdown.signal,
+  { advisoryLockSignal: () => db.advisoryLockSignal },
 );
 assertSolanaGenesis(network, await connection.getGenesisHash());
 await db.migrate();
@@ -56,7 +60,9 @@ const privateKey = createPrivateKey({
   ]),
 });
 const submit = async (instructions: any[], extras: Keypair[] = []) => {
-  shutdown.signal.throwIfAborted();
+  const lock = db.advisoryLockSignal;
+  const signal = lock ? AbortSignal.any([shutdown.signal, lock]) : shutdown.signal;
+  signal.throwIfAborted();
   const { context, value: latest } =
     await connection.getLatestBlockhashAndContext("confirmed");
   const transaction = new Transaction({
@@ -89,7 +95,7 @@ const submit = async (instructions: any[], extras: Keypair[] = []) => {
     }
     if (!status && (await connection.getBlockHeight("finalized")) > latest.lastValidBlockHeight)
       break;
-    await delay(1_000, undefined, { signal: shutdown.signal });
+    await delay(1_000, undefined, { signal });
   }
   throw new Error("Quantum transaction finality is unresolved.");
 };

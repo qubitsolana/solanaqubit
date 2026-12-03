@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { once } from "node:events";
 import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -28,11 +29,39 @@ test("the RPC deadline covers both response headers and body", { timeout: 5000 }
           res.write('{"jsonrpc":"2.0",');
         }
       });
-      const rpc = createQuantumRpcConnection(url, new AbortController().signal, 400);
+      const rpc = createQuantumRpcConnection(url, new AbortController().signal, { timeoutMs: 400 });
       await assert.rejects(rpc.getGenesisHash(), /abort|timed out/i);
       assert.equal(requests, 1);
     });
   }
+});
+
+test("losing one advisory lock aborts its RPC while unrelated requests can continue", { timeout: 5000 }, async (t) => {
+  let requestCount = 0;
+  let started!: () => void;
+  const stalled = new Promise<void>((resolve) => { started = resolve; });
+  const url = await localRpc(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "application/json" });
+    if (++requestCount === 1) {
+      res.write('{"jsonrpc":"2.0",');
+      started();
+      return;
+    }
+    res.end('{"jsonrpc":"2.0","id":"fixture","result":"independent-genesis"}');
+  });
+  const scopes = new AsyncLocalStorage<AbortSignal>();
+  const lock = new AbortController();
+  const rpc = createQuantumRpcConnection(url, new AbortController().signal, {
+    advisoryLockSignal: () => scopes.getStore(),
+  });
+  const pending = scopes.run(lock.signal, () => rpc.getGenesisHash());
+  const aborted = assert.rejects(pending, /abort|advisory lock/i);
+  await stalled;
+  lock.abort(new Error("Database advisory lock connection was lost."));
+  await aborted;
+  assert.equal(await rpc.getGenesisHash(), "independent-genesis");
+  assert.equal(requestCount, 2);
 });
 
 test("a shutdown stops an active RPC and rate limits do not retry internally", { timeout: 5000 }, async (t) => {
