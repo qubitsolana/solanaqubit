@@ -6,6 +6,29 @@ A mainnet deployment requires observing the deployed bytes, upgrade authority, c
 
 Publish source and verification artifacts associated with the tested commit. Run checks on every PR and create release notes from reviewed changes. Keep environment credentials, signing material, recovery backups, deployment hosts, and service configuration out of the repository and artifacts.
 
+## Verify the mainnet vault
+
+The [v1 mainnet manifest](releases/mainnet-v1.json) pins the binary digest, vault configuration, and the operator's public verification key. The release ELF previously used in the staging test matched two independent finalized Solana RPC observations on December 3, 2026. The program had no upgrade authority.
+
+With Node.js 24–26, run:
+
+```sh
+npm ci --ignore-scripts --include=optional
+npm run build
+
+QUBIT_RPC_PRIMARY_NAME=Solana \
+QUBIT_RPC_PRIMARY_URL=https://api.mainnet-beta.solana.com \
+QUBIT_RPC_SECONDARY_NAME=PublicNode \
+QUBIT_RPC_SECONDARY_URL=https://solana-rpc.publicnode.com \
+node scripts/verify-mainnet.mjs --manifest docs/releases/mainnet-v1.json --from-chain
+```
+
+The report includes the program and configuration IDs, signature suite, immutable program status, artifact digest, and the finalized slot observed at each provider. The public endpoints can be rate-limited. If needed, set the four environment variables for two other independently operated HTTPS RPCs.
+
+Use `--artifact /path/to/reviewed.so` in place of `--from-chain` to compare a local release ELF against the same manifest and finalized program state. The `--from-chain` mode checks the deployed bytes against the pinned digest. Reproducing the ELF from source requires a separately verified build. Both modes use read-only RPC calls and need no wallet, signer, or database.
+
+## Roll out the protected runtime
+
 For the protected payout worker upgrade that separates account and payout locks, drain and stop the old worker before starting the replacement. The two versions use different advisory lock keys. The replacement resumes from durable payout reservations and finalized receipts.
 
 The protected runtime polls deposits and payouts independently. It bounds individual RPC requests, stops both pollers on shutdown, and waits for active work and HTTP requests before closing the database. A submission whose outcome is still unknown stays reserved for receipt reconciliation after restart.
