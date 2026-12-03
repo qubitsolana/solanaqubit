@@ -5,7 +5,7 @@ import { assertSolanaGenesis } from "../network.js";
 import { discriminator, TOKEN_PROGRAM, tokenAddress } from "../vault.js";
 import { keyFingerprint, PQ_PUBLIC_KEY_BYTES } from "./crypto.js";
 import { migrationStateHash, migrationTargetHash, type MigrationTarget } from "./migration.js";
-import { SOL_ASSET, type QuantumCommand } from "./messages.js";
+import { SOL_ASSET, writeU64, type QuantumCommand } from "./messages.js";
 import { UPGRADEABLE_LOADER } from "./release-preflight.js";
 import { readSettledSourceMigration } from "./source-migration-rehearsal.js";
 import {
@@ -35,12 +35,36 @@ const slhTokenLayout = {
   configSize: 106,
   config: Buffer.from("QSLHCFG2"),
 };
+const slhRecoveryLayout = {
+  ...slhTokenLayout,
+  configSize: 107,
+  config: Buffer.from("QSLHCFG3"),
+};
+const recoverySeed = Buffer.from("recovery");
+const recoveryDiscriminator = Buffer.from("QSLHREC1");
+// Reserve nine of the RPC's 100 accounts for binding and migration evidence.
+const maxRecoveryReceipts = 91n;
 
 export type CompatibleSuccessorReview = {
   domain: Uint8Array;
   ownerKeyRecord: string;
   operatorKeyRecord: string;
   operatorFingerprint: Uint8Array;
+};
+
+export type SlhRecoveryContinuation = {
+  fromEpoch: string;
+  toEpoch: string;
+  activeOwnerKeyRecord: string;
+  activeOwnerFingerprint: Uint8Array;
+};
+
+type RecoveryChain = {
+  originalEpoch: Buffer;
+  activeEpoch: Buffer;
+  activeOwner: PublicKey;
+  activeFingerprint: Buffer;
+  receipts: PublicKey[];
 };
 
 type BindingEvidence = {
@@ -100,6 +124,76 @@ function verifyKey(
   `Successor ${role} key fingerprint does not match the reviewed enrollment.`);
 }
 
+function recoveryChain(
+  continuation: SlhRecoveryContinuation,
+  program: PublicKey,
+  config: PublicKey,
+  policy: PublicKey,
+): RecoveryChain {
+  const originalEpoch = writeU64(continuation.fromEpoch);
+  const activeEpoch = writeU64(continuation.toEpoch);
+  const from = originalEpoch.readBigUInt64LE();
+  const hops = activeEpoch.readBigUInt64LE() - from;
+  demand(hops > 0n && hops <= maxRecoveryReceipts,
+    "The recovery epoch range must fit in one finalized snapshot.");
+  const activeFingerprint = Buffer.from(continuation.activeOwnerFingerprint);
+  demand(activeFingerprint.length === 32 && activeFingerprint.some((byte) => byte !== 0),
+    "Invalid active successor owner fingerprint.");
+  const receipts = Array.from({ length: Number(hops) }, (_, index) => {
+    const epoch = writeU64((from + BigInt(index + 1)).toString());
+    const [address] = PublicKey.findProgramAddressSync(
+      [recoverySeed, config.toBuffer(), policy.toBuffer(), epoch], program,
+    );
+    return address;
+  });
+  return {
+    originalEpoch, activeEpoch, receipts, activeFingerprint,
+    activeOwner: canonical(continuation.activeOwnerKeyRecord),
+  };
+}
+
+function reconstructReviewedPolicy(
+  chain: RecoveryChain,
+  receipts: (AccountInfo<Buffer> | null)[],
+  program: PublicKey,
+  config: PublicKey,
+  policy: PublicKey,
+  originalOwner: PublicKey,
+  current: Buffer,
+): Buffer {
+  const original = Buffer.from(current);
+  const configBytes = config.toBuffer();
+  const policyBytes = policy.toBuffer();
+  let owner = originalOwner.toBuffer();
+  let wallet: Buffer | undefined;
+  let epoch = chain.originalEpoch.readBigUInt64LE();
+  owner.copy(original, 40);
+  chain.originalEpoch.copy(original, 104);
+
+  for (const account of receipts) {
+    const data = accountData(account, program, "recovery receipt", 248);
+    const previousWallet = data.subarray(136, 168);
+    demand(data.subarray(0, 8).equals(recoveryDiscriminator) &&
+      data.subarray(8, 40).equals(configBytes) &&
+      data.subarray(40, 72).equals(policyBytes) &&
+      data.subarray(72, 104).equals(owner) &&
+      (!wallet || previousWallet.equals(wallet)) &&
+      data.readBigUInt64LE(200) === epoch &&
+      data.readBigUInt64LE(208) === epoch + 1n,
+    "Successor recovery receipts do not form a continuous history.");
+    if (!wallet) previousWallet.copy(original, 72);
+    owner = data.subarray(104, 136);
+    wallet = data.subarray(168, 200);
+    epoch++;
+  }
+
+  demand(owner.equals(chain.activeOwner.toBuffer()) &&
+    wallet?.equals(current.subarray(72, 104)) &&
+    current.subarray(104, 112).equals(chain.activeEpoch),
+  "Successor recovery history does not match the active policy.");
+  return original;
+}
+
 async function observeReviewedSuccessor(
   connection: BindingRpc,
   deployment: SuccessorReceiptRehearsal,
@@ -109,6 +203,7 @@ async function observeReviewedSuccessor(
   minContextSlot: number,
   suite: RehearsalSuite,
   receiptAddress?: PublicKey,
+  continuation?: SlhRecoveryContinuation,
 ): Promise<{ evidence: BindingEvidence; receipt: AccountInfo<Buffer> | null }> {
   demand(deployment.mode === "rehearsal", "Successor binding requires rehearsal mode.");
   const { genesisHash } = deployment;
@@ -117,13 +212,15 @@ async function observeReviewedSuccessor(
     "Invalid minimum finalized slot.");
 
   const target = structuredClone(input);
-  const slhTokenVault = suite === 2 && target.protocolVersion === 3;
+  const slhRecoveryVault = suite === 2 && target.protocolVersion === 4;
+  const slhTokenVault = suite === 2 && (target.protocolVersion === 3 || slhRecoveryVault);
   demand((target.protocolVersion === 2 || slhTokenVault) && target.suiteId === suite,
     "Unsupported compatible successor protocol or suite.");
   const native = asset === SOL_ASSET;
   demand(suite !== 2 || native || slhTokenVault,
     "Classic SPL requires the token-enabled SLH successor.");
-  const layout = slhTokenVault ? slhTokenLayout : layouts[suite];
+  demand(!continuation || slhRecoveryVault, "Successor does not support recovery receipts.");
+  const layout = slhRecoveryVault ? slhRecoveryLayout : slhTokenVault ? slhTokenLayout : layouts[suite];
   const program = canonical(target.program);
   const config = canonical(target.config);
   const policy = canonical(target.policy);
@@ -142,6 +239,10 @@ async function observeReviewedSuccessor(
     operatorFingerprint.some((byte) => byte !== 0), "Invalid reviewed successor domain or operator fingerprint.");
   demand(!ownerKey.equals(operatorKey) && !ownerFingerprint.equals(operatorFingerprint),
     "Successor owner and operator must use distinct keys.");
+  const chain = continuation && recoveryChain(continuation, program, config, policy);
+  demand(!chain || (!chain.activeOwner.equals(operatorKey) &&
+    !chain.activeFingerprint.equals(operatorFingerprint)),
+  "Successor active owner and operator must use distinct keys.");
   const [programData] = PublicKey.findProgramAddressSync([program.toBuffer()], UPGRADEABLE_LOADER);
   const [solPool, solBump] = PublicKey.findProgramAddressSync(
     [Buffer.from("sol"), config.toBuffer()], program,
@@ -151,6 +252,7 @@ async function observeReviewedSuccessor(
   demand((await connection.getGenesisHash()) === genesisHash, "Successor binding RPC is on the wrong network.");
 
   const keys = [program, programData, config, policy, ownerKey, operatorKey, vault];
+  if (chain) keys.push(chain.activeOwner, ...chain.receipts);
   if (receiptAddress) keys.push(receiptAddress);
   const { context, value } = await connection.getMultipleAccountsInfoAndContext(
     keys, { commitment: "finalized", minContextSlot },
@@ -158,7 +260,8 @@ async function observeReviewedSuccessor(
   demand(Number.isSafeInteger(context.slot) && context.slot >= minContextSlot,
     "Successor binding RPC returned a stale finalized snapshot.");
   demand(value.length === keys.length, "Successor binding RPC returned incomplete accounts.");
-  const [deployed, rawCode, rawConfig, rawPolicy, rawOwner, rawOperator, rawVault, receipt] = value;
+  const [deployed, rawCode, rawConfig, rawPolicy, rawOwner, rawOperator, rawVault] = value;
+  const receipt = receiptAddress ? value.at(-1) : null;
   demand(!receiptAddress || receipt !== undefined, "Missing migration receipt observation.");
   demand(deployed && deployed.executable && deployed.owner.equals(UPGRADEABLE_LOADER) &&
     deployed.data.length === 36 && deployed.data.readUInt32LE(0) === 2 &&
@@ -178,6 +281,7 @@ async function observeReviewedSuccessor(
   demand(configuration.subarray(0, 8).equals(layout.config) &&
     configPda.equals(config) && configuration[104] === configBump &&
     (!slhTokenVault || configuration[105] === 1) &&
+    (!slhRecoveryVault || configuration[106] === 1) &&
     configuration.subarray(40, 72).equals(operatorKey.toBuffer()) &&
     configuration.subarray(72, 104).equals(domain), "Successor configuration does not match the reviewed domain and operator.");
   const [policyPda, policyBump] = PublicKey.findProgramAddressSync(
@@ -186,8 +290,19 @@ async function observeReviewedSuccessor(
   demand(policyData.subarray(0, 8).equals(layout.policy) &&
     policyPda.equals(policy) && policyData[144] === policyBump &&
     policyData.subarray(8, 40).equals(config.toBuffer()) &&
-    policyData.subarray(40, 72).equals(ownerKey.toBuffer()), "Successor policy does not match the reviewed owner and configuration.");
-  demand(migrationStateHash(configuration, policyData).equals(target.stateHash),
+    policyData.subarray(40, 72).equals((chain?.activeOwner ?? ownerKey).toBuffer()),
+  "Successor policy does not match the reviewed owner and configuration.");
+
+  let reviewedPolicy = policyData;
+  if (chain) {
+    const rawActiveOwner = value[7];
+    const recoveryReceipts = value.slice(8, 8 + chain.receipts.length);
+    verifyKey(rawActiveOwner, program, chain.activeFingerprint, "owner", chain.activeOwner, suite);
+    reviewedPolicy = reconstructReviewedPolicy(
+      chain, recoveryReceipts, program, config, policy, ownerKey, policyData,
+    );
+  }
+  demand(migrationStateHash(configuration, reviewedPolicy).equals(target.stateHash),
     "Successor state differs from the reviewed commitment.");
   verifyKey(rawOwner, program, ownerFingerprint, "owner", ownerKey, suite);
   verifyKey(rawOperator, program, operatorFingerprint, "operator", operatorKey, suite);
@@ -245,6 +360,22 @@ export async function verifyReviewedSlhMigrationSuccessor(
   return evidence;
 }
 
+/** Verify the original approval and the current owner in one finalized snapshot. */
+export async function verifyReviewedSlhMigrationAfterRecovery(
+  connection: BindingRpc,
+  deployment: SuccessorReceiptRehearsal,
+  target: MigrationTarget,
+  review: CompatibleSuccessorReview,
+  asset: string,
+  continuation: SlhRecoveryContinuation,
+  minContextSlot = 0,
+): Promise<BindingEvidence> {
+  const { evidence } = await observeReviewedSuccessor(
+    connection, deployment, target, review, asset, minContextSlot, 2, undefined, continuation,
+  );
+  return evidence;
+}
+
 async function creditReviewedSuccessor(
   suite: RehearsalSuite,
   sourceDb: Database,
@@ -255,6 +386,7 @@ async function creditReviewedSuccessor(
   target: MigrationTarget,
   review: CompatibleSuccessorReview,
   minContextSlot: number,
+  continuation?: SlhRecoveryContinuation,
 ) {
   demand(Number.isSafeInteger(minContextSlot) && minContextSlot >= 0,
     "Invalid minimum finalized slot.");
@@ -262,6 +394,7 @@ async function creditReviewedSuccessor(
   const pinnedCommand = structuredClone(command);
   const pinnedTarget = structuredClone(target);
   const pinnedReview = structuredClone(review);
+  const pinnedContinuation = continuation && structuredClone(continuation);
   const debit = await readSettledSourceMigration(
     sourceDb, pinnedDeployment, pinnedCommand, pinnedTarget,
   );
@@ -274,7 +407,7 @@ async function creditReviewedSuccessor(
         "The source debit belongs to a different migration receipt.");
       const { evidence, receipt } = await observeReviewedSuccessor(
         connection, pinnedDeployment, pinnedTarget, pinnedReview,
-        pinnedCommand.asset, floor, suite, receiptAddress,
+        pinnedCommand.asset, floor, suite, receiptAddress, pinnedContinuation,
       );
       return { context: { slot: evidence.finalizedSlot }, value: receipt };
     },
@@ -309,4 +442,20 @@ export function creditReviewedSlhMigrationSuccessor(
 ) {
   return creditReviewedSuccessor(2, sourceDb, successorDb, deployment, connection,
     command, target, review, minContextSlot);
+}
+
+/** Credit the original policy after its independently reviewed recovery. */
+export function creditReviewedSlhMigrationAfterRecovery(
+  sourceDb: Database,
+  successorDb: Database,
+  deployment: SuccessorReceiptRehearsal,
+  connection: BindingRpc,
+  command: QuantumCommand,
+  target: MigrationTarget,
+  review: CompatibleSuccessorReview,
+  continuation: SlhRecoveryContinuation,
+  minContextSlot = 0,
+) {
+  return creditReviewedSuccessor(2, sourceDb, successorDb, deployment, connection,
+    command, target, review, minContextSlot, continuation);
 }
