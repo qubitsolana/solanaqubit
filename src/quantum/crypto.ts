@@ -32,7 +32,7 @@ export class RecoveryKey {
   #seed: Uint8Array;
   #secret: Uint8Array;
   #publicKey: Uint8Array;
-  private destroyed = false;
+  #destroyed = false;
 
   private constructor(seed: Uint8Array) {
     this.#seed = Uint8Array.from(seed);
@@ -43,6 +43,10 @@ export class RecoveryKey {
 
   get publicKey(): Uint8Array {
     return Uint8Array.from(this.#publicKey);
+  }
+
+  get locked(): boolean {
+    return this.#destroyed;
   }
 
   static generate(): RecoveryKey {
@@ -90,11 +94,11 @@ export class RecoveryKey {
   destroy(): void {
     this.#seed.fill(0);
     this.#secret.fill(0);
-    this.destroyed = true;
+    this.#destroyed = true;
   }
 
   private assertOpen(): void {
-    if (this.destroyed) throw new Error("The zer0 key has been locked.");
+    if (this.#destroyed) throw new Error("The zer0 key has been locked.");
   }
 }
 
