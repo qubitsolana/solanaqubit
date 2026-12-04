@@ -151,7 +151,19 @@ try {
 }
 const worker = new QuantumWorker(service, operator);
 const server = createQuantumApplication(service, origin);
-server.listen(port, "127.0.0.1", () => console.log("Isolated quantum candidate listening"));
+try {
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+} catch {
+  await db.close();
+  throw new Error("Quantum HTTP listener failed to start.");
+}
+console.log("Isolated quantum candidate listening");
 const reconciliation = startQuantumReconciliation(worker, (lane) => {
   console.error(`Quantum ${lane} reconciliation requires retry.`);
 });

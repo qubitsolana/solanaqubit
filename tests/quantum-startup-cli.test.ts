@@ -248,6 +248,11 @@ test("startup migrates a fresh database and serves health until a clean shutdown
 
   const payer = Keypair.generate();
   await writeFile(env.ZER0_QUANTUM_PAYER_FILE, JSON.stringify(Array.from(payer.secretKey)), { mode: 0o600 });
+  const blocked = await run(["serve"], env);
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stderr, /Quantum HTTP listener failed to start/);
+  assert.ok(!f.rpcCalls.includes("getProgramAccounts"));
+  assert.deepEqual(f.signerCalls, ["GET /v1/public-key"]);
   await f.releasePort();
   const child = spawn(process.execPath, [cli], { env, stdio: ["ignore", "pipe", "pipe"] });
   const closed = once(child, "close");
@@ -267,7 +272,7 @@ test("startup migrates a fresh database and serves health until a clean shutdown
     const health = await fetch(`http://127.0.0.1:${env.ZER0_QUANTUM_PORT}/health`, { signal: AbortSignal.timeout(5_000) });
     assert.equal(health.status, 200);
     assert.equal((await health.json()).ok, true);
-    assert.deepEqual(f.signerCalls, ["GET /v1/public-key"]);
+    assert.deepEqual(f.signerCalls, ["GET /v1/public-key", "GET /v1/public-key"]);
     assert.equal(child.kill("SIGTERM"), true);
     assert.deepEqual(await Promise.race([closed, delay(5_000, null, { ref: false })]), [0, null], stderr);
   } finally {
