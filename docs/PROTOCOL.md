@@ -91,6 +91,12 @@ For a debit, both providers verify the exact transaction, custody amounts, consu
 
 An unavailable or disagreeing provider leaves the hold available for retry with the same receipt address. Recorded terminal outcomes remain readable from the ledger. Earlier schema versions retain their existing evidence requirements.
 
+### Corroborate successor credit
+
+Successor rehearsal schema `[1, 2, 5, 13]` requires a committed source debit with two finalized observations before it creates a credit. Both receiving providers must verify the reviewed program, policy, vault, and active keys, including any recovery or rotation records. Each provider must see the same migration receipt in its account read at or after the later source observation slot.
+
+The successor ledger records the source evidence floor, both receiving slots, and a fingerprint of the validated receiving configuration and key history. An unavailable provider, missing receipt, or differing evidence leaves the receiving balance unchanged. Retry with the same receipt and reviewed deployment. An existing credit can be reconciled from the ledger without another provider read, including credits recorded before schema 13.
+
 ## Rehearse a withdrawal from a compatible successor
 
 The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. The source records version 9 transaction evidence even when a later transfer changes the successor pool. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.

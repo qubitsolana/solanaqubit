@@ -47,7 +47,10 @@ import {
   SOURCE_MIGRATION_CORROBORATION_VERSIONS,
   type SourceMigrationHold,
 } from "../src/quantum/source-migration-rehearsal.js";
-import { pinSuccessorReceiptRehearsal, type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
+import {
+  creditSuccessorReceipt, pinSuccessorReceiptRehearsal,
+  SUCCESSOR_CORROBORATION_VERSIONS, type SuccessorReceiptRehearsal,
+} from "../src/quantum/successor-receipt-credit.js";
 import { QuantumVault } from "../src/quantum/vault.js";
 import { encode58 } from "../src/vault.js";
 import { quantumFixture } from "./quantum-fixture.js";
@@ -148,7 +151,7 @@ async function serveMigrationEvidence(
 
 for (const handoff of [false, true]) test(
   handoff
-    ? "a fresh operator process corroborates a compiled migration before credit and payout"
+    ? "independent finalized views corroborate source settlement and exactly one compiled successor credit"
     : "compiled vaults and two ledgers reconcile a real migration and a payout requiring the successor keys",
   {
     timeout: 180_000,
@@ -282,8 +285,9 @@ for (const handoff of [false, true]) test(
     );
     const suffix = randomBytes(6).toString("hex");
     const sourceVersions = handoff ? SOURCE_MIGRATION_CORROBORATION_VERSIONS : [1, 2, 6, 7, 8, 9];
+    const successorVersions = handoff ? [1, 2, 5, 13] : [1, 2, 5];
     const sourceDb = new Database(DATABASE, `qubit_source_rehearsal_${suffix}`, sourceVersions);
-    const successorDb = new Database(DATABASE, `qubit_successor_rehearsal_${suffix}`, [1, 2, 5]);
+    const successorDb = new Database(DATABASE, `qubit_successor_rehearsal_${suffix}`, successorVersions);
     t.after(async () => {
       try {
         await sourceDb.pool.query(`DROP SCHEMA IF EXISTS ${sourceDb.schema}, ${successorDb.schema} CASCADE`);
@@ -462,25 +466,50 @@ for (const handoff of [false, true]) test(
       /Finalized custody deltas differ/,
     );
     let creditReads = 0;
+    let witnessCreditReads = 0;
+    const creditAccounts = [
+      successor.program, programDataAddress, successor.config, new PublicKey(policy),
+      new PublicKey(keyRecord), new PublicKey(operatorRecord), successor.solPool(),
+      new PublicKey(hold.receiptAddress),
+    ];
+    let primaryCreditObservation: Awaited<ReturnType<typeof f.bank.getMultipleAccountsInfoAndContext>> | undefined;
+    const assertCreditRequest = (keys: PublicKey[], options?: GetMultipleAccountsConfig | string) => {
+      assert.deepEqual(keys, creditAccounts);
+      assert.ok(options && typeof options === "object");
+      assert.equal(options.commitment, "finalized");
+      assert.equal(options.minContextSlot, receiptSlot);
+    };
     const creditRpc = {
-      getGenesisHash: f.bank.getGenesisHash,
+      async getGenesisHash() {
+        creditReads++;
+        return f.bank.getGenesisHash();
+      },
       async getMultipleAccountsInfoAndContext(
         keys: PublicKey[],
         options?: GetMultipleAccountsConfig | string,
       ) {
         creditReads++;
-        assert.equal(keys.length, 8);
-        assert.equal(keys.at(-1)?.toBase58(), hold.receiptAddress);
-        assert.ok(options && typeof options === "object");
-        assert.equal(options.commitment, "finalized");
-        assert.equal(options.minContextSlot, receiptSlot);
+        assertCreditRequest(keys, options);
+        return primaryCreditObservation ?? f.bank.getMultipleAccountsInfoAndContext(keys);
+      },
+    };
+    const successorWitnessRpc = {
+      async getGenesisHash() {
+        witnessCreditReads++;
+        return f.bank.getGenesisHash();
+      },
+      async getMultipleAccountsInfoAndContext(keys: PublicKey[], options?: GetMultipleAccountsConfig | string) {
+        witnessCreditReads++;
+        assertCreditRequest(keys, options);
         return f.bank.getMultipleAccountsInfoAndContext(keys);
       },
     };
+    const successorWitness = handoff ? successorWitnessRpc : undefined;
     await assert.rejects(creditReviewedMigrationSuccessor(
-      sourceDb, successorDb, deployment, creditRpc, command, target, review,
+      sourceDb, successorDb, deployment, creditRpc, command, target, review, 0, successorWitness,
     ), /source migration debit must be committed/);
     assert.equal(creditReads, 0);
+    assert.equal(witnessCreditReads, 0);
     assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
       privateAtoms: "0", reservedAtoms: "0",
     });
@@ -614,22 +643,79 @@ for (const handoff of [false, true]) test(
       settleSourceMigration(resumedSource, deployment, f.bank, command, target, receiptSlot, unrelatedSignature),
       /retry signature differs/,
     );
+    const creditSuccessor = () => creditReviewedMigrationSuccessor(
+      resumedSource, resumedSuccessor, deployment, creditRpc, command, target, review, 0, successorWitness,
+    );
+    if (handoff) {
+      await assert.rejects(creditSuccessorReceipt(resumedSuccessor, deployment, {
+        getGenesisHash: creditRpc.getGenesisHash,
+        async getAccountInfoAndContext(key: PublicKey) {
+          creditReads++;
+          return f.bank.getAccountInfoAndContext(key);
+        },
+      }, command, target), /corroborat|reviewed successor|version 13/i);
+      await assert.rejects(creditReviewedMigrationSuccessor(
+        resumedSource, resumedSuccessor, deployment, creditRpc, command, target, review,
+      ), /witness|independent RPC/i);
+      assert.equal(creditReads, 0);
+      assert.equal(witnessCreditReads, 0);
+      assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
+        privateAtoms: "0", reservedAtoms: "0",
+      });
+
+      primaryCreditObservation = await f.bank.getMultipleAccountsInfoAndContext(creditAccounts);
+      assert.equal(primaryCreditObservation.context.slot, receiptSlot);
+      f.bank.svm.warpToSlot(BigInt(receiptSlot + 1));
+      for (const receiptPresent of [false, true]) {
+        await assert.rejects(creditReviewedMigrationSuccessor(
+          resumedSource, resumedSuccessor, deployment, creditRpc, command, target, review, 0, {
+            ...successorWitnessRpc,
+            async getMultipleAccountsInfoAndContext(keys, options) {
+              const observed = await successorWitnessRpc.getMultipleAccountsInfoAndContext(keys, options);
+              const receipt = observed.value.at(-1);
+              assert.ok(receipt);
+              const data = Buffer.from(receipt.data);
+              data[data.length - 1] = data[data.length - 1]! ^ 1;
+              return {
+                context: observed.context,
+                value: [...observed.value.slice(0, -1), receiptPresent ? { ...receipt, data } : null],
+              };
+            },
+          },
+        ), /receipt/i);
+        assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
+          privateAtoms: "0", reservedAtoms: "0",
+        });
+      }
+    }
     await assert.rejects(creditReviewedMigrationSuccessor(
       resumedSource, resumedSuccessor, deployment, creditRpc, command, target,
-      { ...review, operatorFingerprint: keyFingerprint(f.operator.publicKey) },
+      { ...review, operatorFingerprint: keyFingerprint(f.operator.publicKey) }, 0, successorWitness,
     ), /operator key fingerprint/);
     assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
       privateAtoms: "0", reservedAtoms: "0",
     });
-    const credit = await creditReviewedMigrationSuccessor(
-      resumedSource, resumedSuccessor, deployment, creditRpc, command, target, review,
-    );
+    const beforeCreditReads = creditReads;
+    const beforeWitnessReads = witnessCreditReads;
+    const [credit, retriedCredit] = await Promise.all([creditSuccessor(), creditSuccessor()]);
     assert.equal(debit?.receiptAddress, hold.receiptAddress);
     assert.equal(credit?.receiptAddress, hold.receiptAddress);
     assert.equal(credit?.successorPolicy, policy);
-    assert.deepEqual(await creditReviewedMigrationSuccessor(
-      resumedSource, resumedSuccessor, deployment, creditRpc, command, target, review,
-    ), credit);
+    assert.deepEqual(retriedCredit, credit);
+    assert.deepEqual(await creditSuccessor(), credit);
+    if (handoff) {
+      assert.ok(creditReads > beforeCreditReads);
+      assert.ok(witnessCreditReads > beforeWitnessReads);
+      const { rows } = await resumedSuccessor.pool.query(
+        `SELECT finalized_slot, corroborated_slot, source_debit_slot
+         FROM successor_receipt_credits WHERE receipt_address=$1`, [hold.receiptAddress],
+      );
+      assert.deepEqual(rows, [{
+        finalized_slot: String(receiptSlot),
+        corroborated_slot: String(receiptSlot + 1),
+        source_debit_slot: String(receiptSlot),
+      }]);
+    }
     assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
       privateAtoms: amount, reservedAtoms: "0",
     });
@@ -698,6 +784,21 @@ for (const handoff of [false, true]) test(
     if (upgraded) {
       await upgraded.migrate();
       assert.deepEqual(await readSettledSourceMigration(upgraded, deployment, command, target), debit);
+
+      const upgradedSuccessor = new Database(DATABASE, successorDb.schema, SUCCESSOR_CORROBORATION_VERSIONS);
+      t.after(() => upgradedSuccessor.close());
+      await upgradedSuccessor.migrate();
+      const offline = {
+        async getGenesisHash() { assert.fail("Replayed credit must be read from the ledger"); },
+        async getMultipleAccountsInfoAndContext() { assert.fail("Replayed credit must be read from the ledger"); },
+      };
+      assert.deepEqual(await creditReviewedMigrationSuccessor(
+        upgraded, upgradedSuccessor, deployment, offline, command, target, review,
+      ), credit);
+      const upgradedLedger = new Ledger(upgradedSuccessor, deployment.successorConfigId, validate);
+      assert.deepEqual(await upgradedLedger.audit(), [{
+        mint: SOL_ASSET, backing: "0", liabilities: "0", balanced: true,
+      }]);
     }
     t.diagnostic(`Compatible ML-DSA-44 successor ELF SHA-256 ${hash(elf).toString("hex")}; migration ${migrationCu} CU; payout ${payoutCu} CU.`);
   },

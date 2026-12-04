@@ -1,11 +1,18 @@
+import { isDeepStrictEqual } from "node:util";
 import { PublicKey, type Connection } from "@solana/web3.js";
 import { type Database, type Tx } from "../database.js";
 import { digest } from "../domain.js";
 import { Ledger } from "../ledger.js";
 import { assertSolanaGenesis } from "../network.js";
-import { findFinalizedMigrationReceipt } from "./migration-receipt.js";
-import { type MigrationTarget } from "./migration.js";
+import { requireIndependentMigrationWitness } from "./migration-corroboration.js";
+import { findFinalizedMigrationReceipt, type VerifiedMigrationReceipt } from "./migration-receipt.js";
+import {
+  observeReviewedSuccessor, type BindingRpc, type CompatibleSuccessorReview, type RehearsalSuite,
+  type SlhOperatorRotationContinuation, type SlhRecoveryContinuation,
+} from "./migration-successor-observation.js";
+import { migrationTargetHash, type MigrationTarget } from "./migration.js";
 import { type QuantumCommand } from "./messages.js";
+import { readSettledSourceMigrationEvidence } from "./source-migration-rehearsal.js";
 
 export type SuccessorReceiptRehearsal = {
   mode: "rehearsal";
@@ -26,6 +33,7 @@ export type SuccessorReceiptCredit = {
 };
 
 const REHEARSAL_SCHEMA = /^qubit_successor_rehearsal_[a-z0-9_]{1,31}$/;
+export const SUCCESSOR_CORROBORATION_VERSIONS = [1, 2, 5, 13] as const;
 
 function canonicalAddress(value: unknown): string {
   if (typeof value !== "string" || new PublicKey(value).toBase58() !== value)
@@ -38,7 +46,7 @@ function rehearsalBinding(
   config: SuccessorReceiptRehearsal,
 ): [string, string, string, string, string] {
   if (config.mode !== "rehearsal" || !REHEARSAL_SCHEMA.test(db.schema) ||
-      db.migrationVersions.join(",") !== "1,2,5") {
+      !["1,2,5", SUCCESSOR_CORROBORATION_VERSIONS.join(",")].includes(db.migrationVersions.join(","))) {
     throw new Error("Successor receipt credit requires a dedicated rehearsal ledger.");
   }
   assertSolanaGenesis("localnet", config.genesisHash);
@@ -53,10 +61,16 @@ function rehearsalBinding(
   ];
 }
 
-async function assertIsolated(tx: Tx) {
-  const state = await tx.query("SELECT mode FROM deployment_state WHERE singleton FOR UPDATE");
-  if (state.rows[0]?.mode !== "isolated")
+async function assertIsolated(tx: Tx, db: Database) {
+  const state = await tx.query(
+    `SELECT mode, current_schemas(false) = ARRAY[$1]::name[] AS exact_scope,
+            (SELECT string_agg(version::text, ',' ORDER BY version) FROM schema_migrations) AS versions
+     FROM deployment_state WHERE singleton FOR UPDATE`, [db.schema],
+  );
+  if (state.rows[0]?.mode !== "isolated" || !state.rows[0].exact_scope)
     throw new Error("Successor receipt credit requires an isolated ledger.");
+  if (state.rows[0].versions !== db.migrationVersions.join(","))
+    throw new Error("Successor rehearsal schema versions do not match the database.");
 }
 
 async function assertPinned(tx: Tx, expected: ReturnType<typeof rehearsalBinding>) {
@@ -79,8 +93,8 @@ async function assertPinned(tx: Tx, expected: ReturnType<typeof rehearsalBinding
 }
 
 /**
- * Bind a dedicated local schema once. Callers explicitly apply migrations
- * [1, 2, 5] and register isolated ledger assets before testing an import.
+ * Bind a dedicated local schema once. Callers explicitly apply the rehearsal
+ * migrations and register isolated ledger assets before testing an import.
  */
 export async function pinSuccessorReceiptRehearsal(
   db: Database,
@@ -88,7 +102,7 @@ export async function pinSuccessorReceiptRehearsal(
 ): Promise<void> {
   const binding = rehearsalBinding(db, config);
   await db.atomic(async (tx) => {
-    await assertIsolated(tx);
+    await assertIsolated(tx, db);
     await tx.query(
       `INSERT INTO successor_rehearsal_binding
          (genesis_hash,source_program_id,source_config_id,successor_program_id,successor_config_id)
@@ -100,9 +114,7 @@ export async function pinSuccessorReceiptRehearsal(
 }
 
 /**
- * Rehearse crediting a separately reviewed successor plan. Only an observed
- * finalized receipt can start a credit. This module has no source-debit,
- * authorization, chain submission, HTTP, worker, or runtime integration.
+ * Legacy receipt-only accounting fixture. Version 13 requires reviewed credit.
  */
 export async function creditSuccessorReceipt(
   db: Database,
@@ -113,6 +125,8 @@ export async function creditSuccessorReceipt(
   minContextSlot?: number,
 ): Promise<SuccessorReceiptCredit | null> {
   const binding = rehearsalBinding(db, config);
+  if (db.migrationVersions.includes(13))
+    throw new Error("Use reviewed corroborated credit for successor rehearsal schema version 13.");
   const [genesisHash, sourceProgramId, sourceConfigId, successorProgramId, successorConfigId] = binding;
   const pinnedTarget = structuredClone(target);
   if (pinnedTarget.program !== successorProgramId || pinnedTarget.config !== successorConfigId)
@@ -126,7 +140,10 @@ export async function creditSuccessorReceipt(
     minContextSlot,
   );
   if (!receipt) return null;
+  return persistCredit(db, binding, prepareCredit(receipt, pinnedTarget.policy), receipt.finalizedSlot);
+}
 
+function prepareCredit(receipt: Omit<VerifiedMigrationReceipt, "finalizedSlot">, successorPolicy: string) {
   const receiptIdentity = [receipt.genesisHash, receipt.sourceProgramId, receipt.address];
   const operationId = `migration:${digest(receiptIdentity)}`;
   const evidenceHash = digest([
@@ -137,20 +154,52 @@ export async function creditSuccessorReceipt(
     receipt.amount,
     receipt.targetHash,
   ]);
-  const ledger = new Ledger(db, successorConfigId, canonicalAddress);
-  const successorPolicy = canonicalAddress(pinnedTarget.policy);
+  return { receipt, receiptIdentity, operationId, evidenceHash, successorPolicy: canonicalAddress(successorPolicy) };
+}
+
+type CreditPlan = ReturnType<typeof prepareCredit>;
+
+async function readCredit(tx: Tx, credit: CreditPlan): Promise<SuccessorReceiptCredit | null> {
+  const { receipt, receiptIdentity, operationId, evidenceHash, successorPolicy } = credit;
+  const { rows: [row] } = await tx.query(
+    `SELECT evidence_hash, finalized_slot, operation_id FROM successor_receipt_credits
+     WHERE genesis_hash=$1 AND source_program_id=$2 AND receipt_address=$3`,
+    receiptIdentity,
+  );
+  if (!row) return null;
+  if (row.evidence_hash !== evidenceHash || row.operation_id !== operationId)
+    throw new Error("The migration receipt was already used with different evidence.");
+  const finalizedSlot = Number(row.finalized_slot);
+  if (!Number.isSafeInteger(finalizedSlot) || finalizedSlot < 0)
+    throw new Error("The successor credit has an invalid finalized slot.");
+  return { operationId, receiptAddress: receipt.address, successorPolicy, asset: receipt.asset, amount: receipt.amount, finalizedSlot };
+}
+
+async function persistCredit(
+  db: Database,
+  binding: ReturnType<typeof rehearsalBinding>,
+  credit: CreditPlan,
+  slot: number,
+  corroboration?: { sourceDebitSlot: number; corroboratedSlot: number; bindingEvidenceHash: string },
+): Promise<SuccessorReceiptCredit> {
+  const { receipt, receiptIdentity, operationId, evidenceHash, successorPolicy } = credit;
+  const ledger = new Ledger(db, binding[4], canonicalAddress);
   return db.atomic(async (tx) => {
-    await assertIsolated(tx);
+    await assertIsolated(tx, db);
     await assertPinned(tx, binding);
     // Claim first so concurrent observations compete on the stable receipt
     // identity. The deferred FK and DB transaction tie the claim to credit.
     const claim = await tx.query(
       `INSERT INTO successor_receipt_credits
-         (genesis_hash,source_program_id,receipt_address,evidence_hash,target_hash,finalized_slot,operation_id)
-       VALUES($1,$2,$3,$4,$5,$6,$7)
+         (genesis_hash,source_program_id,receipt_address,evidence_hash,target_hash,finalized_slot,operation_id
+          ${corroboration ? ",source_debit_slot,corroborated_slot,binding_evidence_hash" : ""})
+       VALUES($1,$2,$3,$4,$5,$6,$7${corroboration ? ",$8,$9,$10" : ""})
        ON CONFLICT (genesis_hash,source_program_id,receipt_address) DO NOTHING
        RETURNING finalized_slot`,
-      [...receiptIdentity, evidenceHash, receipt.targetHash, receipt.finalizedSlot, operationId],
+      [
+        ...receiptIdentity, evidenceHash, receipt.targetHash, slot, operationId,
+        ...(corroboration ? [corroboration.sourceDebitSlot, corroboration.corroboratedSlot, corroboration.bindingEvidenceHash] : []),
+      ],
     );
     if (claim.rowCount) {
       const existing = await tx.query("SELECT id FROM operations WHERE id=$1", [operationId]);
@@ -164,21 +213,88 @@ export async function creditSuccessorReceipt(
         amount: receipt.amount,
       }, operationId, tx);
     }
-    const existing = await tx.query(
-      `SELECT evidence_hash, finalized_slot, operation_id FROM successor_receipt_credits
-       WHERE genesis_hash=$1 AND source_program_id=$2 AND receipt_address=$3`,
-      receiptIdentity,
+    const existing = await readCredit(tx, credit);
+    if (!existing) throw new Error("The successor receipt claim is missing.");
+    return existing;
+  });
+}
+
+/** Require a committed source debit and verified successor state before ledger credit. */
+export async function creditReviewedSuccessor(
+  suite: RehearsalSuite,
+  sourceDb: Database,
+  successorDb: Database,
+  deployment: SuccessorReceiptRehearsal,
+  connection: BindingRpc,
+  command: QuantumCommand,
+  target: MigrationTarget,
+  review: CompatibleSuccessorReview,
+  minContextSlot: number,
+  continuation?: SlhRecoveryContinuation,
+  rotation?: Omit<SlhOperatorRotationContinuation, "recovery">,
+  witness?: BindingRpc,
+): Promise<SuccessorReceiptCredit | null> {
+  if (!Number.isSafeInteger(minContextSlot) || minContextSlot < 0)
+    throw new Error("Invalid minimum finalized slot.");
+  const pinned = structuredClone({ deployment, command, target, review, continuation, rotation });
+  const source = await readSettledSourceMigrationEvidence(sourceDb, pinned.deployment, pinned.command, pinned.target);
+  if (!source) throw new Error("The source migration debit must be committed before successor credit.");
+  const { debit, corroboratedSlot } = source;
+  const binding = rehearsalBinding(successorDb, pinned.deployment);
+  const [genesisHash, sourceProgramId, sourceConfigId] = binding;
+  const strict = successorDb.migrationVersions.includes(13);
+  const receiptAddress = new PublicKey(debit.receiptAddress);
+  const credit = prepareCredit({
+    address: debit.receiptAddress, genesisHash, sourceProgramId, sourceConfigId,
+    policy: debit.policy, asset: debit.asset, amount: debit.amount,
+    targetHash: migrationTargetHash(pinned.target).toString("hex"),
+  }, pinned.target.policy);
+
+  if (strict) {
+    const recorded = await successorDb.atomic(async (tx) => {
+      await assertIsolated(tx, successorDb);
+      await assertPinned(tx, binding);
+      return readCredit(tx, credit);
+    });
+    if (recorded) return recorded;
+    if (corroboratedSlot === null) throw new Error("Successor credit requires a corroborated source debit.");
+  } else if (witness || corroboratedSlot !== null) {
+    throw new Error("Corroborated successor credit requires rehearsal schema version 13.");
+  }
+
+  const floor = Math.max(minContextSlot, debit.finalizedSlot, corroboratedSlot ?? 0);
+  const observe = async (rpc: BindingRpc) => {
+    const observation = await observeReviewedSuccessor(
+      rpc, pinned.deployment, pinned.target, pinned.review, pinned.command.asset, floor, suite, receiptAddress,
+      pinned.continuation, pinned.rotation,
     );
-    const row = existing.rows[0];
-    if (!row || row.evidence_hash !== evidenceHash || row.operation_id !== operationId)
-      throw new Error("The migration receipt was already used with different evidence.");
-    return {
-      operationId,
-      receiptAddress: receipt.address,
-      successorPolicy,
-      asset: receipt.asset,
-      amount: receipt.amount,
-      finalizedSlot: Number(row.finalized_slot),
-    };
+    const receipt = await findFinalizedMigrationReceipt({
+      async getGenesisHash() { return genesisHash; },
+      async getAccountInfoAndContext(derived) {
+        if (!derived.equals(receiptAddress)) throw new Error("The source debit belongs to a different migration receipt.");
+        return { context: { slot: observation.evidence.finalizedSlot }, value: observation.receipt };
+      },
+    }, { genesisHash, programId: sourceProgramId, configId: sourceConfigId }, pinned.command, pinned.target, floor);
+    if (!receipt) return null;
+    const { finalizedSlot, ...receiptEvidence } = receipt;
+    return { finalizedSlot, receiptEvidence, bindingEvidenceHash: observation.bindingEvidenceHash };
+  };
+
+  if (!strict) {
+    const evidence = await observe(connection);
+    return evidence ? persistCredit(successorDb, binding, credit, evidence.finalizedSlot) : null;
+  }
+  const secondConnection = requireIndependentMigrationWitness(connection, witness);
+  const [primary, secondary] = await Promise.all([observe(connection), observe(secondConnection)]);
+  if (!primary && !secondary) return null;
+  if (!primary || !secondary) throw new Error("The RPCs did not corroborate the successor receipt.");
+  if (primary.bindingEvidenceHash !== secondary.bindingEvidenceHash ||
+      !isDeepStrictEqual(primary.receiptEvidence, secondary.receiptEvidence))
+    throw new Error("The RPCs disagree on finalized successor evidence.");
+  const slot = Math.min(primary.finalizedSlot, secondary.finalizedSlot);
+  return persistCredit(successorDb, binding, credit, slot, {
+    sourceDebitSlot: corroboratedSlot!,
+    corroboratedSlot: Math.max(primary.finalizedSlot, secondary.finalizedSlot),
+    bindingEvidenceHash: primary.bindingEvidenceHash,
   });
 }
