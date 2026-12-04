@@ -5,17 +5,18 @@ import { createSignerConnection } from "./signer-rpc.js";
 import {
   resumeSourceMigration, SOURCE_MIGRATION_CORROBORATION_VERSIONS, SOURCE_MIGRATION_FENCED_WRITER_VERSIONS,
   SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS, SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS,
-  SOURCE_MIGRATION_RESUME_VERSIONS, SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS,
+  SOURCE_MIGRATION_RESUME_VERSIONS, SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS, SOURCE_MIGRATION_CREDIT_EVIDENCE_VERSIONS,
 } from "./source-migration-rehearsal.js";
 
-const usage = `Usage: npm run --silent quantum:resume-migration -- --schema SCHEMA --receipt ADDRESS [--min-context-slot SLOT] [--pinned-receiver | --fenced-receiver [--confirmed-rollback [--signing-admission]]]
+const usage = `Usage: npm run --silent quantum:resume-migration -- --schema SCHEMA --receipt ADDRESS [--min-context-slot SLOT] [--pinned-receiver | --fenced-receiver [--confirmed-rollback [--signing-admission [--credit-evidence]]]]
 Resume a stored hold in an existing isolated migration rehearsal.
 Set DATABASE_URL to the rehearsal database and MIGRATION_RPC_URL to its Solana RPC.
-Set MIGRATION_WITNESS_RPC_URL to a separately operated RPC origin for version 12, 14, 19, 22, or 24.
+Set MIGRATION_WITNESS_RPC_URL to a separately operated RPC origin for version 12, 14, 19, 22, 24, or 25.
 Use --pinned-receiver to resume a version 14 source ledger.
 Use --fenced-receiver with DATABASE_URL pointing to the authoritative version 19 source ledger over TCP.
 Add --confirmed-rollback when the fenced source ledger uses version 22.
 Add --signing-admission when that source ledger uses version 24.
+Add --credit-evidence when that source ledger uses version 25.
 Output is one JSON result with state reserved, debited, expired, or not_found.`;
 
 class InputError extends Error {}
@@ -32,6 +33,7 @@ function options() {
         "fenced-receiver": { type: "boolean" },
         "confirmed-rollback": { type: "boolean" },
         "signing-admission": { type: "boolean" },
+        "credit-evidence": { type: "boolean" },
       },
     });
   } catch {
@@ -43,6 +45,7 @@ function options() {
     help, schema, receipt, "min-context-slot": slot,
     "pinned-receiver": pinnedReceiver, "fenced-receiver": fencedReceiver,
     "confirmed-rollback": confirmedRollback, "signing-admission": signingAdmission,
+    "credit-evidence": creditEvidence,
   } = parsed.values;
   if (help) return null;
   if (pinnedReceiver && fencedReceiver)
@@ -51,6 +54,8 @@ function options() {
     throw new InputError("Use --confirmed-rollback with --fenced-receiver.");
   if (signingAdmission && !confirmedRollback)
     throw new InputError("Use --signing-admission with --confirmed-rollback and --fenced-receiver.");
+  if (creditEvidence && !signingAdmission)
+    throw new InputError("Use --credit-evidence with --signing-admission, --confirmed-rollback and --fenced-receiver.");
   if (!schema || !/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(schema))
     throw new InputError("Supply the name of a dedicated source rehearsal schema.");
   if (!receipt) throw new InputError("Supply a canonical migration receipt address.");
@@ -62,7 +67,7 @@ function options() {
   const minContextSlot = Number(slot);
   if (!/^(0|[1-9][0-9]*)$/.test(slot ?? "") || !Number.isSafeInteger(minContextSlot))
     throw new InputError("Supply a nonnegative, safe integer for the minimum finalized slot.");
-  return { schema, receipt, minContextSlot, pinnedReceiver, fencedReceiver, confirmedRollback, signingAdmission };
+  return { schema, receipt, minContextSlot, pinnedReceiver, fencedReceiver, confirmedRollback, signingAdmission, creditEvidence };
 }
 
 function databaseUrl(requireTcp: boolean): string {
@@ -104,7 +109,8 @@ async function main(): Promise<void> {
   if (args.fencedReceiver && !witness)
     throw new InputError("Set MIGRATION_WITNESS_RPC_URL for a fenced receiving ledger.");
   if (witness?.origin === primary.origin) throw new InputError("Use distinct primary and witness RPC origins.");
-  const versions = args.signingAdmission ? SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS
+  const versions = args.creditEvidence ? SOURCE_MIGRATION_CREDIT_EVIDENCE_VERSIONS
+    : args.signingAdmission ? SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS
     : args.confirmedRollback ? SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS
     : args.fencedReceiver ? SOURCE_MIGRATION_FENCED_WRITER_VERSIONS
     : args.pinnedReceiver ? SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS

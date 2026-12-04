@@ -169,45 +169,61 @@ async function lockCreditAttempt(tx: Tx, permitId: string): Promise<void> {
   ]);
 }
 
-async function latestCreditAttempt(tx: Tx, permitId: string) {
-  const { rows: [attempt] } = await tx.query<{ id: string; number: string; rolled_back: boolean }>(
-    `SELECT a.attempt_id AS id,a.attempt_number AS number,(r.attempt_id IS NOT NULL) AS rolled_back
-       FROM source_migration_successor_credit_attempts a
-       LEFT JOIN source_migration_successor_credit_rollbacks r USING (attempt_id)
-      WHERE a.permit_id=$1 ORDER BY a.attempt_number DESC LIMIT 1`,
+export async function readSuccessorCreditAttempt(tx: Tx, permitId: string, withOutcomes: boolean) {
+  const { rows: [attempt] } = await tx.query<{
+    id: string; number: string; rolled_back: boolean;
+    receiver_plan_hash: string | null; receiver_evidence_hash: string | null;
+  }>(
+    withOutcomes
+      ? `SELECT a.attempt_id AS id,a.attempt_number AS number,COALESCE(o.outcome='rolled_back',false) AS rolled_back,
+                a.receiver_plan_hash,o.receiver_evidence_hash
+           FROM source_migration_successor_credit_attempts a
+           LEFT JOIN source_migration_successor_credit_outcomes o USING (permit_id,attempt_number)
+          WHERE a.permit_id=$1 ORDER BY a.attempt_number DESC LIMIT 1`
+      : `SELECT a.attempt_id AS id,a.attempt_number AS number,(r.attempt_id IS NOT NULL) AS rolled_back,
+                NULL::text AS receiver_plan_hash,NULL::text AS receiver_evidence_hash
+           FROM source_migration_successor_credit_attempts a
+           LEFT JOIN source_migration_successor_credit_rollbacks r USING (attempt_id)
+          WHERE a.permit_id=$1 ORDER BY a.attempt_number DESC LIMIT 1`,
     [permitId],
   );
   return attempt;
-}
-
-export async function canRetrySuccessorCredit(tx: Tx, permitId: string): Promise<boolean> {
-  return (await latestCreditAttempt(tx, permitId))?.rolled_back === true;
 }
 
 /** Give only one caller permission to use a new attempt under the same receipt permit. */
 export async function beginSuccessorCreditAttempt(
   tx: Tx,
   permit: { id: string; created: boolean },
+  withOutcomes = false,
+  receiverPlanHash?: string,
 ): Promise<string | undefined> {
+  if (withOutcomes && !exactFingerprint(receiverPlanHash))
+    throw new Error("Provide the corroborated receiving credit plan hash.");
   await lockCreditAttempt(tx, permit.id);
-  const last = await latestCreditAttempt(tx, permit.id);
+  const last = await readSuccessorCreditAttempt(tx, permit.id, withOutcomes);
   if (last ? !last.rolled_back : !permit.created) return undefined;
   const { rows: [next] } = await tx.query<{ attempt_id: string }>(
-    `INSERT INTO source_migration_successor_credit_attempts (permit_id,attempt_number)
-     VALUES($1,$2) ON CONFLICT (permit_id,attempt_number) DO NOTHING RETURNING attempt_id`,
-    [permit.id, (BigInt(last?.number ?? "0") + 1n).toString()],
+    `INSERT INTO source_migration_successor_credit_attempts (permit_id,attempt_number${withOutcomes ? ",receiver_plan_hash" : ""})
+     VALUES($1,$2${withOutcomes ? ",$3" : ""}) ON CONFLICT (permit_id,attempt_number) DO NOTHING RETURNING attempt_id`,
+    [permit.id, (BigInt(last?.number ?? "0") + 1n).toString(), ...(withOutcomes ? [receiverPlanHash] : [])],
   );
   return next?.attempt_id;
+}
+
+export function successorCreditObservationHash(permitId: string, attemptId: string, receiverPlanHash: string): string {
+  return digest(["qubit-successor-credit-observation-v1", permitId, attemptId, receiverPlanHash]);
 }
 
 export async function recordSuccessorCreditRollback(
   tx: Tx,
   permitId: string,
   attemptId: string,
+  withOutcomes = false,
 ): Promise<void> {
+  if (withOutcomes) return recordSuccessorCreditOutcome(tx, permitId, attemptId, null);
   await requireDurableSuccessorCommit(tx);
   await lockCreditAttempt(tx, permitId);
-  const active = await latestCreditAttempt(tx, permitId);
+  const active = await readSuccessorCreditAttempt(tx, permitId, false);
   if (active?.id !== attemptId)
     throw new Error("The successor credit attempt has been superseded or is unknown.");
   await tx.query(
@@ -215,4 +231,30 @@ export async function recordSuccessorCreditRollback(
      VALUES($1) ON CONFLICT (attempt_id) DO NOTHING`,
     [attemptId],
   );
+}
+
+/** Match the exact current attempt and record one durable positive or negative outcome. */
+export async function recordSuccessorCreditOutcome(
+  tx: Tx, permitId: string, attemptId: string, receiverEvidenceHash: string | null,
+): Promise<void> {
+  if (receiverEvidenceHash !== null && !exactFingerprint(receiverEvidenceHash))
+    throw new Error("Provide the exact receiving credit evidence hash.");
+  await requireDurableSuccessorCommit(tx);
+  await lockCreditAttempt(tx, permitId);
+  const active = await readSuccessorCreditAttempt(tx, permitId, true);
+  if (active?.id !== attemptId)
+    throw new Error("The successor credit attempt has been superseded or is unknown.");
+  if (receiverEvidenceHash !== null && (!active.receiver_plan_hash ||
+      receiverEvidenceHash !== successorCreditObservationHash(permitId, attemptId, active.receiver_plan_hash)))
+    throw new Error("The receiving credit evidence conflicts with the approved attempt.");
+  const outcome = receiverEvidenceHash === null ? "rolled_back" : "credited";
+  await tx.query(
+    `INSERT INTO source_migration_successor_credit_outcomes (permit_id,attempt_number,outcome,receiver_evidence_hash)
+     VALUES($1,$2,$3,$4) ON CONFLICT (permit_id,attempt_number) DO NOTHING`,
+    [permitId, active.number, outcome, receiverEvidenceHash],
+  );
+  const recorded = await readSuccessorCreditAttempt(tx, permitId, true);
+  if (recorded?.id !== attemptId || recorded.rolled_back !== (receiverEvidenceHash === null) ||
+      recorded.receiver_evidence_hash !== receiverEvidenceHash)
+    throw new Error("The receiving credit evidence conflicts with the recorded attempt outcome.");
 }

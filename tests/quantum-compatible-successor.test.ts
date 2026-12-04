@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -54,15 +54,17 @@ import {
   SOURCE_MIGRATION_FENCED_WRITER_VERSIONS,
   SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS,
   SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS,
+  SOURCE_MIGRATION_CREDIT_EVIDENCE_VERSIONS,
   type SourceMigrationHold,
 } from "../src/quantum/source-migration-rehearsal.js";
 import {
   creditSuccessorReceipt, pinSuccessorReceiptRehearsal, readSuccessorMigrationLedgerId,
   readSuccessorMigrationWriter, resumeReviewedSuccessorByReceipt, SUCCESSOR_CORROBORATION_VERSIONS,
-  SUCCESSOR_FENCED_WRITER_VERSIONS, SUCCESSOR_PINNED_LEDGER_VERSIONS,
+  SUCCESSOR_FENCED_WRITER_VERSIONS, SUCCESSOR_PINNED_LEDGER_VERSIONS, SUCCESSOR_CREDIT_EVIDENCE_VERSIONS,
   type SuccessorReceiptRehearsal,
   type SuccessorReceiptCredit,
 } from "../src/quantum/successor-receipt-credit.js";
+import { recordSuccessorCreditRollback } from "../src/quantum/successor-writer-authority.js";
 import { QuantumVault } from "../src/quantum/vault.js";
 import { encode58, tokenAddress } from "../src/vault.js";
 import { fencedSplFixture } from "./quantum-fenced-spl-fixture.js";
@@ -98,6 +100,7 @@ async function expectMigrationCommitFault(
   db: Database,
   fault: "aborted" | "lost",
   operation: () => Promise<unknown>,
+  writeQuery?: string,
 ) {
   const atomic = db.atomic.bind(db);
   const lost = new Error("fixture lost the migration commit response");
@@ -106,19 +109,21 @@ async function expectMigrationCommitFault(
     if (!options?.requireCommitAcknowledgement) return atomic(work, options);
     let restore: (() => void) | undefined;
     return atomic(async (tx) => {
-      const result = await work(tx);
-      if (fault === "aborted") await assert.rejects(tx.query("SELECT 1 / 0"), { code: "22012" });
+      let interrupted = writeQuery === undefined;
       const query = tx.query;
       restore = () => { tx.query = query; };
       tx.query = function (this: Tx, ...args: unknown[]) {
+        if (writeQuery && typeof args[0] === "string" && args[0].includes(writeQuery)) interrupted = true;
         const reply = Reflect.apply(query, this, args);
-        if (args[0] !== "COMMIT") return reply;
+        if (!interrupted || args[0] !== "COMMIT") return reply;
         return Promise.resolve(reply).then((value: { command: string }) => {
           observedCommand = value.command;
           if (fault === "lost") throw lost;
           return value;
         });
       } as typeof tx.query;
+      const result = await work(tx);
+      if (interrupted && fault === "aborted") await assert.rejects(tx.query("SELECT 1 / 0"), { code: "22012" });
       return result;
     }, options).finally(() => restore?.());
   };
@@ -353,8 +358,13 @@ const rehearsals = [
     title: "a compiled admitted migration finalizes before staging and resumes without another relay",
     handoff: true, pinnedReceiver: true, fencedWriter: true, signingAdmission: true, unstaged: true,
   },
+  {
+    title: "a compiled migration retains exact successor credit evidence on the independent source",
+    handoff: true, pinnedReceiver: true, fencedWriter: true, signingAdmission: true, creditEvidence: true,
+  },
 ];
-for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmission = false, unstaged = false } of rehearsals) test(
+for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmission = false, unstaged = false,
+  creditEvidence = false } of rehearsals) test(
   title,
   {
     timeout: 180_000,
@@ -366,6 +376,7 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
     const receivingDatabase = fencedWriter ? checkedSuccessorDatabase() : DATABASE;
     const receiverFlags = fencedWriter ? ["--fenced-receiver"] : pinnedReceiver ? ["--pinned-receiver"] : [];
     if (signingAdmission) receiverFlags.push("--confirmed-rollback", "--signing-admission");
+    if (creditEvidence) receiverFlags.push("--credit-evidence");
     const f = await quantumFixture();
     const {
       successor, policy, keyRecord, operatorRecord, user, operator, sign, programDataAddress, target, review, deployment, elf,
@@ -390,11 +401,13 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
       nextKeyHash: migrationTargetHash(target), expiresAt: f.expiry(),
     };
     const suffix = randomBytes(6).toString("hex");
-    const sourceVersions = signingAdmission ? SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS
+    const sourceVersions = creditEvidence ? SOURCE_MIGRATION_CREDIT_EVIDENCE_VERSIONS
+      : signingAdmission ? SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS
       : fencedWriter ? SOURCE_MIGRATION_FENCED_WRITER_VERSIONS
       : pinnedReceiver ? SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS
       : handoff ? SOURCE_MIGRATION_CORROBORATION_VERSIONS : [1, 2, 6, 7, 8, 9];
-    const successorVersions = fencedWriter ? SUCCESSOR_FENCED_WRITER_VERSIONS
+    const successorVersions = creditEvidence ? SUCCESSOR_CREDIT_EVIDENCE_VERSIONS
+      : fencedWriter ? SUCCESSOR_FENCED_WRITER_VERSIONS
       : pinnedReceiver ? SUCCESSOR_PINNED_LEDGER_VERSIONS
       : handoff ? SUCCESSOR_CORROBORATION_VERSIONS : [1, 2, 5];
     const sourceDb = new Database(DATABASE, `qubit_source_rehearsal_${suffix}`, sourceVersions);
@@ -453,6 +466,12 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
       mint: SOL_ASSET, amount: deposit.amount,
     }, depositAddress);
     const receivingWriterDb = fencedWriter ? successorDb : undefined;
+    if (creditEvidence) {
+      const unpaired = new Database(receivingDatabase, successorDb.schema, SUCCESSOR_FENCED_WRITER_VERSIONS);
+      t.after(() => unpaired.close());
+      await assert.rejects(checkSourceMigrationReceivingReadiness(sourceDb, unpaired, deployment, command, target),
+        /schemas must both use credit evidence/i);
+    }
     const signingReview = {
       sourceDomain: f.domain,
       ownerProof: f.vault.proofAddress(f.keyRecord, command.nonce).toBase58(),
@@ -1047,6 +1066,95 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
     });
     const beforeCreditReads = creditReads;
     const beforeWitnessReads = witnessCreditReads;
+    const durableOutcomes = async () => (await sourceDb.pool.query<{
+      permit_id: string; attempt_id: string; attempt_number: string; outcome: string;
+      receiver_plan_hash: string; receiver_evidence_hash: string | null;
+    }>(
+      `SELECT p.permit_id,a.attempt_id,a.attempt_number,a.receiver_plan_hash,o.outcome,o.receiver_evidence_hash
+         FROM source_migration_successor_credit_permits p
+         JOIN source_migration_successor_credit_attempts a USING (permit_id)
+         LEFT JOIN source_migration_successor_credit_outcomes o USING (permit_id,attempt_number)
+        WHERE p.receipt_address=$1 ORDER BY a.attempt_number`, [hold.receiptAddress],
+    )).rows;
+    if (creditEvidence) {
+      await successorDb.pool.query(`
+        CREATE FUNCTION reject_receiving_credit_fixture() RETURNS trigger LANGUAGE plpgsql
+        AS $$ BEGIN RAISE EXCEPTION 'fixture refused to post the receiver journal'; END $$;
+        CREATE TRIGGER reject_receiving_credit_fixture BEFORE INSERT ON journal
+        FOR EACH ROW EXECUTE FUNCTION reject_receiving_credit_fixture();
+      `);
+      try {
+        await assert.rejects(creditSuccessor(), /fixture refused to post the receiver journal/);
+      } finally {
+        await successorDb.pool.query("DROP TRIGGER reject_receiving_credit_fixture ON journal");
+      }
+      const [rolledBack] = await durableOutcomes();
+      assert.equal(rolledBack?.attempt_number, "1");
+      assert.equal(rolledBack?.outcome, "rolled_back");
+      assert.equal(rolledBack?.receiver_evidence_hash, null);
+      assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), { privateAtoms: "0", reservedAtoms: "0" });
+
+      await expectMigrationCommitFault(resumedSuccessor, "lost", creditSuccessor, "INSERT INTO successor_receipt_credits");
+      const [prior, committed] = await durableOutcomes();
+      assert.deepEqual(prior, rolledBack);
+      assert.equal(committed?.attempt_number, "2");
+      assert.equal(committed?.permit_id, rolledBack?.permit_id);
+      assert.equal(committed?.outcome, null);
+      assert.notEqual(committed?.attempt_id, rolledBack?.attempt_id);
+      assert.match(committed?.receiver_plan_hash ?? "", /^[a-f0-9]{64}$/);
+      assert.deepEqual((await successorDb.pool.query(
+        "SELECT source_writer_attempt_id FROM successor_receipt_credits WHERE receipt_address=$1", [hold.receiptAddress],
+      )).rows, [{ source_writer_attempt_id: committed?.attempt_id }]);
+      assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), { privateAtoms: amount, reservedAtoms: "0" });
+
+      const { rows: [original] } = await successorDb.pool.query(
+        "SELECT binding_evidence_hash FROM successor_receipt_credits WHERE receipt_address=$1", [hold.receiptAddress],
+      );
+      await successorDb.pool.query("ALTER TABLE successor_receipt_credits DISABLE TRIGGER immutable_successor_receipt_credits");
+      try {
+        await successorDb.pool.query("UPDATE successor_receipt_credits SET binding_evidence_hash=$2 WHERE receipt_address=$1",
+          [hold.receiptAddress, "0".repeat(64)]);
+        await assert.rejects(creditSuccessor(), /differs from the approved receiving plan/);
+        assert.deepEqual(await durableOutcomes(), [prior, committed]);
+      } finally {
+        await successorDb.pool.query("UPDATE successor_receipt_credits SET binding_evidence_hash=$2 WHERE receipt_address=$1",
+          [hold.receiptAddress, original.binding_evidence_hash]);
+        await successorDb.pool.query("ALTER TABLE successor_receipt_credits ENABLE TRIGGER immutable_successor_receipt_credits");
+      }
+
+      const sourceOutcomeInsert = "INSERT INTO source_migration_successor_credit_outcomes";
+      await expectMigrationCommitFault(resumedSource, "aborted", creditSuccessor, sourceOutcomeInsert);
+      assert.deepEqual(await durableOutcomes(), [prior, committed]);
+
+      // The rollback writer sees a pre-confirmation snapshot. Its attempt must
+      // still conflict with the positive outcome committed by the other writer.
+      assert.ok(committed);
+      let permitRead!: () => void;
+      const staleSnapshot = new Promise<void>((ready) => { permitRead = ready; });
+      let outcomeCommitted!: () => void;
+      const positiveCommit = new Promise<void>((ready) => { outcomeCommitted = ready; });
+      const rollback = assert.rejects(sourceDb.atomic(async (tx) => {
+        await tx.query("SELECT 1 FROM source_migration_successor_credit_outcomes WHERE permit_id=$1", [committed.permit_id]);
+        permitRead();
+        await positiveCommit;
+        await recordSuccessorCreditRollback(tx, committed.permit_id, committed.attempt_id, true);
+      }, { requireCommitAcknowledgement: true }), /conflicts with the recorded attempt outcome/);
+      await staleSnapshot;
+      try {
+        await expectMigrationCommitFault(resumedSource, "lost", creditSuccessor, sourceOutcomeInsert);
+      } finally {
+        outcomeCommitted();
+        await rollback;
+      }
+      const [old, confirmed] = await durableOutcomes();
+      assert.ok(confirmed);
+      assert.deepEqual(old, rolledBack);
+      assert.equal(confirmed.attempt_id, committed?.attempt_id);
+      assert.equal(confirmed.outcome, "credited");
+      assert.match(confirmed.receiver_evidence_hash!, /^[a-f0-9]{64}$/);
+      await expectMigrationCommitFault(resumedSource, "aborted", creditSuccessor);
+      assert.deepEqual(await durableOutcomes(), [old, confirmed]);
+    }
     let credit: SuccessorReceiptCredit | null;
     let retriedCredit: SuccessorReceiptCredit | null;
     if (handoff) {
@@ -1097,7 +1205,10 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
       credit = first!;
       retriedCredit = retry!;
       const observed = [firstProvider.requests.slice(), secondProvider.requests.slice()];
-      for (const requests of observed) assert.ok(requests.includes("getMultipleAccounts"));
+      for (const requests of observed) {
+        if (creditEvidence) assert.deepEqual(requests, []);
+        else assert.ok(requests.includes("getMultipleAccounts"));
+      }
       assert.deepEqual(await creditFromOperator(), { state: "credited", credit });
       assert.deepEqual([firstProvider.requests, secondProvider.requests], observed);
     } else {
@@ -1162,6 +1273,37 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
         [credit.operationId],
       );
       assert.deepEqual(journal, [{ state: "credited", amount, source_receipt: credit.operationId, event_type: "credit" }]);
+      if (signingAdmission && !creditEvidence && !unstaged) {
+        const upgradedSource = new Database(DATABASE, sourceDb.schema, SOURCE_MIGRATION_CREDIT_EVIDENCE_VERSIONS);
+        const upgradedReceiver = new Database(receivingDatabase, successorDb.schema, SUCCESSOR_CREDIT_EVIDENCE_VERSIONS);
+        t.after(() => Promise.all([upgradedSource.close(), upgradedReceiver.close()]));
+        await assert.rejects(upgradedSource.migrate(), /no existing credit permits/);
+        await assert.rejects(upgradedReceiver.migrate(), /no existing receipt credits/);
+      }
+    }
+    if (creditEvidence) {
+      const sourceBefore = await durableOutcomes();
+      const { rows: [original] } = await successorDb.pool.query(
+        "SELECT source_writer_attempt_id FROM successor_receipt_credits WHERE receipt_address=$1",
+        [hold.receiptAddress],
+      );
+      await successorDb.pool.query("ALTER TABLE successor_receipt_credits DISABLE TRIGGER immutable_successor_receipt_credits");
+      try {
+        await successorDb.pool.query(
+          "UPDATE successor_receipt_credits SET source_writer_attempt_id=$2 WHERE receipt_address=$1",
+          [hold.receiptAddress, randomUUID()],
+        );
+        await assert.rejects(creditSuccessor(), /authorized source attempt/);
+      } finally {
+        await successorDb.pool.query(
+          "UPDATE successor_receipt_credits SET source_writer_attempt_id=$2 WHERE receipt_address=$1",
+          [hold.receiptAddress, original.source_writer_attempt_id],
+        );
+        await successorDb.pool.query("ALTER TABLE successor_receipt_credits ENABLE TRIGGER immutable_successor_receipt_credits");
+      }
+      const concurrent = await Promise.all([creditSuccessor(), creditSuccessor()]);
+      assert.deepEqual(concurrent, [credit, credit]);
+      assert.deepEqual(await durableOutcomes(), sourceBefore);
     }
     await assert.rejects(migrate());
 
@@ -1250,6 +1392,31 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
       await assert.rejects(newSource.migrate(), /no migration holds/);
       await assert.rejects(newSuccessor.migrate(), /no receipt credits/);
       assert.deepEqual(await creditSuccessor(), credit);
+    }
+    if (creditEvidence) {
+      assert.ok(credit);
+      const sourceBefore = await durableOutcomes();
+      const writerBefore = await readSuccessorMigrationWriter(successorDb, deployment);
+      // Reproduce the missing rows of a pre-credit receiver snapshot at the same writer identity.
+      await successorDb.atomic(async (tx) => {
+        await tx.query("ALTER TABLE successor_receipt_credits DISABLE TRIGGER immutable_successor_receipt_credits");
+        await tx.query("ALTER TABLE journal DISABLE TRIGGER immutable_journal");
+        await tx.query("DELETE FROM successor_receipt_credits WHERE receipt_address=$1", [hold.receiptAddress]);
+        await tx.query("DELETE FROM journal WHERE operation_id=$1", [credit.operationId]);
+        await tx.query("DELETE FROM operations WHERE id=$1", [credit.operationId]);
+        await tx.query("ALTER TABLE successor_receipt_credits ENABLE TRIGGER immutable_successor_receipt_credits");
+        await tx.query("ALTER TABLE journal ENABLE TRIGGER immutable_journal");
+      });
+      assert.deepEqual(await readSuccessorMigrationWriter(successorDb, deployment), writerBefore);
+      const offline = {
+        async getGenesisHash() { assert.fail("Known source evidence must not authorize another credit"); },
+        async getMultipleAccountsInfoAndContext() { assert.fail("Known source evidence must not authorize another credit"); },
+      };
+      await assert.rejects(resumeReviewedSuccessorByReceipt(
+        resumedSource, resumedSuccessor, offline, { ...offline }, hold.receiptAddress, { suite: 1, review },
+      ), /missing a credit confirmed by the source/);
+      assert.deepEqual(await durableOutcomes(), sourceBefore);
+      assert.equal((await successorDb.pool.query("SELECT 1 FROM successor_receipt_credits")).rowCount, 0);
     }
     t.diagnostic(`Compatible ML-DSA-44 successor ELF SHA-256 ${hash(elf).toString("hex")}; migration ${migrationCu} CU; payout ${payoutCu} CU.`);
   },

@@ -9,13 +9,14 @@ import { createSignerConnection } from "./signer-rpc.js";
 import {
   SOURCE_MIGRATION_CORROBORATION_VERSIONS, SOURCE_MIGRATION_FENCED_WRITER_VERSIONS,
   SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS, SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS, SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS,
+  SOURCE_MIGRATION_CREDIT_EVIDENCE_VERSIONS,
 } from "./source-migration-rehearsal.js";
 import {
   resumeReviewedSuccessorByReceipt, SUCCESSOR_CORROBORATION_VERSIONS, SUCCESSOR_PINNED_LEDGER_VERSIONS,
-  SUCCESSOR_FENCED_WRITER_VERSIONS, type SuccessorCreditReview,
+  SUCCESSOR_FENCED_WRITER_VERSIONS, SUCCESSOR_CREDIT_EVIDENCE_VERSIONS, type SuccessorCreditReview,
 } from "./successor-receipt-credit.js";
 
-const usage = `Usage: npm run --silent quantum:resume-successor -- --source-schema SCHEMA --successor-schema SCHEMA --receipt ADDRESS --review-file FILE [--min-context-slot SLOT] [--pinned-receiver | --fenced-receiver [--confirmed-rollback [--signing-admission]]]
+const usage = `Usage: npm run --silent quantum:resume-successor -- --source-schema SCHEMA --successor-schema SCHEMA --receipt ADDRESS --review-file FILE [--min-context-slot SLOT] [--pinned-receiver | --fenced-receiver [--confirmed-rollback [--signing-admission [--credit-evidence]]]]
 Resume credit for a stored migration receipt in an isolated successor rehearsal.
 Use the reviewed successor's version 1 JSON file with public key records and fingerprints.
 Set DATABASE_URL and set MIGRATION_RPC_URL and MIGRATION_WITNESS_RPC_URL to independently operated RPC origins.
@@ -23,6 +24,7 @@ Use --pinned-receiver for source version 14 and receiving ledger version 15.
 Use --fenced-receiver for source version 19 and receiver version 20 with separate PostgreSQL TCP clusters.
 Add --confirmed-rollback for source version 22 with the same version 20 receiver.
 Add --signing-admission for source version 24 with the same version 20 receiver.
+Add --credit-evidence for source version 25 and receiver version 26.
 Set DATABASE_URL to the authoritative source and SUCCESSOR_DATABASE_URL to the reviewed receiving writer.
 Output is one JSON result with state not_found, awaiting_source, source_expired, awaiting_successor, or credited.`;
 
@@ -52,6 +54,7 @@ function options() {
         "fenced-receiver": { type: "boolean" },
         "confirmed-rollback": { type: "boolean" },
         "signing-admission": { type: "boolean" },
+        "credit-evidence": { type: "boolean" },
       },
     });
   } catch {
@@ -64,6 +67,7 @@ function options() {
     receipt, "review-file": reviewFile, "min-context-slot": slot,
     "pinned-receiver": pinnedReceiver, "fenced-receiver": fencedReceiver,
     "confirmed-rollback": confirmedRollback, "signing-admission": signingAdmission,
+    "credit-evidence": creditEvidence,
   } = parsed.values;
   if (help) return null;
   if (pinnedReceiver && fencedReceiver)
@@ -72,6 +76,8 @@ function options() {
     throw new InputError("Use --confirmed-rollback with --fenced-receiver.");
   if (signingAdmission && !confirmedRollback)
     throw new InputError("Use --signing-admission with --confirmed-rollback and --fenced-receiver.");
+  if (creditEvidence && !signingAdmission)
+    throw new InputError("Use --credit-evidence with --signing-admission, --confirmed-rollback and --fenced-receiver.");
   if (!sourceSchema || !/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(sourceSchema))
     throw new InputError("Supply the name of a dedicated source rehearsal schema.");
   if (!successorSchema || !/^qubit_successor_rehearsal_[a-z0-9_]{1,31}$/.test(successorSchema))
@@ -86,7 +92,7 @@ function options() {
   const minContextSlot = Number(slot);
   if (!/^(0|[1-9][0-9]*)$/.test(slot ?? "") || !Number.isSafeInteger(minContextSlot))
     throw new InputError("Supply a nonnegative, safe integer for the minimum finalized slot.");
-  return { sourceSchema, successorSchema, receiptAddress, reviewFile, minContextSlot, pinnedReceiver, fencedReceiver, confirmedRollback, signingAdmission };
+  return { sourceSchema, successorSchema, receiptAddress, reviewFile, minContextSlot, pinnedReceiver, fencedReceiver, confirmedRollback, signingAdmission, creditEvidence };
 }
 
 function exactObject(value: unknown, required: string[], optional: string[] = []): Record<string, unknown> {
@@ -216,10 +222,11 @@ async function main(): Promise<void> {
   } catch {
     throw new InputError("Use distinct primary and witness RPC origins.");
   }
-  const fencedSource = args.signingAdmission ? SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS
+  const fencedSource = args.creditEvidence ? SOURCE_MIGRATION_CREDIT_EVIDENCE_VERSIONS
+    : args.signingAdmission ? SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS
     : args.confirmedRollback ? SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS : SOURCE_MIGRATION_FENCED_WRITER_VERSIONS;
   const [sourceVersions, successorVersions] = args.fencedReceiver
-    ? [fencedSource, SUCCESSOR_FENCED_WRITER_VERSIONS]
+    ? [fencedSource, args.creditEvidence ? SUCCESSOR_CREDIT_EVIDENCE_VERSIONS : SUCCESSOR_FENCED_WRITER_VERSIONS]
     : args.pinnedReceiver
       ? [SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS, SUCCESSOR_PINNED_LEDGER_VERSIONS]
       : [SOURCE_MIGRATION_CORROBORATION_VERSIONS, SUCCESSOR_CORROBORATION_VERSIONS];
@@ -259,7 +266,12 @@ const successorMessages = new Set([
   "The source migration is pinned to a different receiving writer.",
   "The source migration requires a pinned receiving writer.",
   "Source and successor rehearsal schemas must both use receiving-writer fencing.",
+  "Source and successor rehearsal schemas must both use credit evidence.",
   "The earlier credit authorization is unresolved. Reconcile the original receiving ledger.",
+  "The original receiving ledger is missing a credit confirmed by the source.",
+  "The receiving credit evidence conflicts with the recorded attempt outcome.",
+  "The recorded successor credit does not match the authorized source attempt.",
+  "The recorded successor credit differs from the approved receiving plan.",
   "The recorded successor credit has a different source authorization.",
   "The recorded successor credit has no source authorization.",
   "The recorded successor operation does not match the migration credit.",

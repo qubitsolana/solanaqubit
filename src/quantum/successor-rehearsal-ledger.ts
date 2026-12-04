@@ -19,6 +19,7 @@ const REHEARSAL_SCHEMA = /^qubit_successor_rehearsal_[a-z0-9_]{1,31}$/;
 export const SUCCESSOR_CORROBORATION_VERSIONS = [1, 2, 5, 13] as const;
 export const SUCCESSOR_PINNED_LEDGER_VERSIONS = [...SUCCESSOR_CORROBORATION_VERSIONS, 15] as const;
 export const SUCCESSOR_FENCED_WRITER_VERSIONS = [...SUCCESSOR_PINNED_LEDGER_VERSIONS, 20] as const;
+export const SUCCESSOR_CREDIT_EVIDENCE_VERSIONS = [...SUCCESSOR_FENCED_WRITER_VERSIONS, 26] as const;
 
 const creditPrivileges = [
   {
@@ -43,15 +44,21 @@ const creditPrivileges = [
   { relation: "journal", privilege: "INSERT", columns: ["event_id", "operation_id", "event_type", "entries"] },
   { relation: "journal", privilege: "SELECT", columns: ["event_id", "operation_id", "event_type", "entries"] },
 ];
+const attemptCreditPrivileges = [
+  { relation: "successor_receipt_credits", privilege: "INSERT", columns: ["source_writer_attempt_id"] },
+  { relation: "successor_receipt_credits", privilege: "SELECT",
+    columns: ["source_writer_attempt_id", "source_debit_slot", "corroborated_slot", "binding_evidence_hash"] },
+];
 const RESUMABLE_SCHEMAS = [
   SUCCESSOR_CORROBORATION_VERSIONS.join(","),
   SUCCESSOR_PINNED_LEDGER_VERSIONS.join(","),
   SUCCESSOR_FENCED_WRITER_VERSIONS.join(","),
+  SUCCESSOR_CREDIT_EVIDENCE_VERSIONS.join(","),
 ];
 
 export function requireResumableSuccessorLedger(db: Database): void {
   if (!REHEARSAL_SCHEMA.test(db.schema) || !RESUMABLE_SCHEMAS.includes(db.migrationVersions.join(",")))
-    throw new Error("Resuming successor credit requires successor rehearsal schema version 13, 15, or 20.");
+    throw new Error("Resuming successor credit requires successor rehearsal schema version 13, 15, 20, or 26.");
 }
 
 export function canonicalAddress(value: unknown): string {
@@ -187,6 +194,7 @@ export async function readSuccessorMigrationReadiness(
   const atoms = amount(input.amount).toString();
   if (!Number.isInteger(input.decimals) || input.decimals < 0 || input.decimals > 18)
     throw new Error("The source asset has invalid decimals.");
+  const privileges = db.migrationVersions.includes(26) ? [...creditPrivileges, ...attemptCreditPrivileges] : creditPrivileges;
   return db.atomic(async (tx) => {
     await assertIsolated(tx, db);
     await assertPinned(tx, binding);
@@ -211,7 +219,7 @@ export async function readSuccessorMigrationReadiness(
        FROM assets
        LEFT JOIN balances ON balances.mint = assets.mint AND balances.owner = $2
        WHERE assets.mint = $1`,
-      [asset, recipient, atoms, MAX_AMOUNT.toString(), JSON.stringify(creditPrivileges)],
+      [asset, recipient, atoms, MAX_AMOUNT.toString(), JSON.stringify(privileges)],
     );
     if (!capacity) throw new Error("The asset is not enabled on the receiving ledger.");
     if (capacity.decimals !== input.decimals)

@@ -20,8 +20,8 @@ import { decodeMigrationTarget, encodeMigrationTarget, migrationTargetHash, type
 import { decodeCommand, encodeCommand, MIGRATE, SOL_ASSET, type QuantumCommand } from "./messages.js";
 import { readSuccessorMigrationReadiness, type SuccessorReceiptRehearsal } from "./successor-rehearsal-ledger.js";
 import {
-  assertSuccessorWriter, beginSuccessorCreditAttempt, canRetrySuccessorCredit, claimSuccessorCreditPermit,
-  pinSuccessorWriter, readSuccessorCreditPermit, recordSuccessorCreditRollback,
+  assertSuccessorWriter, beginSuccessorCreditAttempt, claimSuccessorCreditPermit,
+  pinSuccessorWriter, readSuccessorCreditAttempt, readSuccessorCreditPermit, recordSuccessorCreditOutcome, recordSuccessorCreditRollback,
   requireDurableSuccessorCommit, type SuccessorWriter,
 } from "./successor-writer-authority.js";
 import { isFinalizedClockAccount, outboundReceiptAddress } from "./vault.js";
@@ -36,6 +36,7 @@ export const SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS = [...SOURCE_MIGRATION_C
 export const SOURCE_MIGRATION_FENCED_WRITER_VERSIONS = [...SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS, 19] as const;
 export const SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS = [...SOURCE_MIGRATION_FENCED_WRITER_VERSIONS, 22] as const;
 export const SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS = [...SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS, 24] as const;
+export const SOURCE_MIGRATION_CREDIT_EVIDENCE_VERSIONS = [...SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS, 25] as const;
 
 export type SourceMigrationHold = {
   receiptAddress: string;
@@ -90,7 +91,8 @@ function requireRehearsalSchema(db: Database): void {
       !["1,2,6", "1,2,6,7", "1,2,6,7,8", "1,2,6,7,8,9", "1,2,6,7,8,9,10",
         SOURCE_MIGRATION_RESUME_VERSIONS.join(","), SOURCE_MIGRATION_CORROBORATION_VERSIONS.join(","),
         SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS.join(","), SOURCE_MIGRATION_FENCED_WRITER_VERSIONS.join(","),
-        SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS.join(","), SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS.join(",")].includes(versions)) {
+        SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS.join(","), SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS.join(","),
+        SOURCE_MIGRATION_CREDIT_EVIDENCE_VERSIONS.join(",")].includes(versions)) {
     throw new Error("Source migration requires a dedicated rehearsal ledger.");
   }
 }
@@ -380,6 +382,16 @@ export async function pinSourceMigrationRehearsal(
   });
 }
 
+export type SourceSuccessorCreditPermit = {
+  id: string;
+  created: boolean;
+  retryable?: boolean;
+  attemptId?: string;
+  receiverPlanHash?: string;
+  receiverEvidenceHash?: string;
+  recordConfirmedRollback?: () => Promise<void>;
+};
+
 /** Use the immutable source ledger as the credit authority outside receiver backups. */
 export async function sourceSuccessorCreditPermit(
   db: Database,
@@ -388,37 +400,68 @@ export async function sourceSuccessorCreditPermit(
   receiptAddress: string,
   evidenceHash: string,
   claim: boolean,
-): Promise<{ id: string; created: boolean; retryable?: boolean; recordConfirmedRollback?: () => Promise<void> } | undefined> {
+  receiverPlanHash?: string,
+): Promise<SourceSuccessorCreditPermit | undefined> {
   const binding = bindingFor(db, config);
   if (!db.migrationVersions.includes(19))
     throw new Error("A receiving writer permit requires source rehearsal schema version 19.");
   const approvedWriter = { ...writer };
   address(receiptAddress);
   const guarded = db.migrationVersions.includes(22);
+  const withOutcomes = db.migrationVersions.includes(25);
+  const previous = async (tx: Tx, id: string): Promise<SourceSuccessorCreditPermit> => {
+    const attempt = guarded ? await readSuccessorCreditAttempt(tx, id, withOutcomes) : undefined;
+    if (withOutcomes && !attempt)
+      throw new Error("The source credit permit has no recorded attempt.");
+    return {
+      id, created: false,
+      ...(attempt?.rolled_back ? { retryable: true } : {}),
+      ...(withOutcomes && attempt ? { attemptId: attempt.id } : {}),
+      ...(attempt?.receiver_plan_hash ? { receiverPlanHash: attempt.receiver_plan_hash } : {}),
+      ...(attempt?.receiver_evidence_hash ? { receiverEvidenceHash: attempt.receiver_evidence_hash } : {}),
+    };
+  };
   return db.atomic(async (tx) => {
     if ((await assertPinned(tx, db, binding)) !== approvedWriter.ledgerId)
       throw new Error("The source migration is pinned to a different receiving ledger.");
     if (claim) {
       const permit = await claimSuccessorCreditPermit(tx, approvedWriter, receiptAddress, evidenceHash);
       if (!guarded) return permit;
-      const attemptId = await beginSuccessorCreditAttempt(tx, permit);
-      if (!attemptId) return { id: permit.id, created: false };
+      const attemptId = await beginSuccessorCreditAttempt(tx, permit, withOutcomes, receiverPlanHash);
+      if (!attemptId) return withOutcomes ? previous(tx, permit.id) : { id: permit.id, created: false };
       return {
         id: permit.id, created: true,
-        recordConfirmedRollback: () => recordSourceSuccessorCreditRollback(
+        ...(withOutcomes ? { attemptId, receiverPlanHash } : {}),
+        recordConfirmedRollback: () => recordSourceSuccessorCreditOutcome(
           db, binding, approvedWriter, receiptAddress, evidenceHash, permit.id, attemptId,
         ),
       };
     }
     const id = await readSuccessorCreditPermit(tx, approvedWriter, receiptAddress, evidenceHash);
     if (id === undefined) return undefined;
-    const retryable = guarded && await canRetrySuccessorCredit(tx, id);
-    return retryable ? { id, created: false, retryable } : { id, created: false };
-  }, claim ? { requireCommitAcknowledgement: true } : undefined);
+    return previous(tx, id);
+  }, claim || withOutcomes ? { requireCommitAcknowledgement: true } : undefined);
 }
 
-/** Record an acknowledged rollback for the exact current attempt on the authoritative source. */
-async function recordSourceSuccessorCreditRollback(
+/** Retain a positive observation from the original receiver independently of its backups. */
+export async function confirmSourceSuccessorCredit(
+  db: Database,
+  config: SuccessorReceiptRehearsal,
+  writer: SuccessorWriter,
+  receiptAddress: string,
+  evidenceHash: string,
+  permitId: string,
+  attemptId: string,
+  receiverEvidenceHash: string,
+): Promise<void> {
+  const binding = bindingFor(db, config);
+  if (!db.migrationVersions.includes(25))
+    throw new Error("Recording a receiving credit requires source rehearsal schema version 25.");
+  return recordSourceSuccessorCreditOutcome(db, binding, { ...writer }, receiptAddress, evidenceHash,
+    permitId, attemptId, receiverEvidenceHash);
+}
+
+async function recordSourceSuccessorCreditOutcome(
   db: Database,
   binding: Binding,
   writer: SuccessorWriter,
@@ -426,14 +469,19 @@ async function recordSourceSuccessorCreditRollback(
   evidenceHash: string,
   permitId: string,
   attemptId: string,
+  receiverEvidenceHash?: string,
 ): Promise<void> {
   return db.atomic(async (tx) => {
     if ((await assertPinned(tx, db, binding)) !== writer.ledgerId)
       throw new Error("The source migration is pinned to a different receiving ledger.");
     const id = await readSuccessorCreditPermit(tx, writer, receiptAddress, evidenceHash);
     if (id !== permitId)
-      throw new Error("The receiving rollback does not match the recorded credit permit.");
-    await recordSuccessorCreditRollback(tx, permitId, attemptId);
+      throw new Error(receiverEvidenceHash === undefined
+        ? "The receiving rollback does not match the recorded credit permit."
+        : "The receiving credit does not match the recorded credit permit.");
+    if (receiverEvidenceHash !== undefined)
+      await recordSuccessorCreditOutcome(tx, permitId, attemptId, receiverEvidenceHash);
+    else await recordSuccessorCreditRollback(tx, permitId, attemptId, db.migrationVersions.includes(25));
   }, { requireCommitAcknowledgement: true });
 }
 
@@ -446,6 +494,8 @@ async function observeReviewedReceiver(
 ): Promise<SuccessorWriter> {
   if (!successorDb)
     throw new Error("Connect the reviewed receiving writer before starting or staging a source migration.");
+  if (db.migrationVersions.includes(25) !== successorDb.migrationVersions.includes(26))
+    throw new Error("Source and successor rehearsal schemas must both use credit evidence.");
   const { asset, amount } = plan.command;
   const registeredDecimals = await db.atomic(async (tx) => {
     await assertPinned(tx, db, binding);
