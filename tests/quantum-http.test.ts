@@ -7,6 +7,7 @@ import { SOL_ASSET, destinationRecoveryMessage, parseCommand } from "../src/quan
 import { createQuantumApplication } from "../src/quantum/server.js";
 import { loadCommand } from "../src/quantum/service.js";
 import { QuantumVault } from "../src/quantum/vault.js";
+import { QuantumWorker } from "../src/quantum/worker.js";
 import { serviceFixture } from "./quantum-service-support.js";
 import { signed } from "./support.js";
 
@@ -34,7 +35,7 @@ async function quantumHttpFixture(t: TestContext) {
     });
     return { status: response.status, body: (await response.json()) as any };
   };
-  return { f, request };
+  return { f, request, server };
 }
 
 test("quantum HTTP accepts only separate-key authorization and isolates account data", async (t) => {
@@ -153,6 +154,100 @@ test("protected send validates recipients before preparing approval and preserve
   const payout = await prepare("withdraw", publicWallet);
   assert.equal(payout.status, 200);
   assert.equal(payout.body.command.destination, publicWallet);
+});
+
+test("exact protected payment replays survive a lost response and intent expiry", async (t) => {
+  for (const action of ["send", "withdraw"] as const) {
+    await t.test(action, async (subtest) => {
+      const { f, request, server } = await quantumHttpFixture(subtest);
+      const sender = await f.enroll();
+      const recipient = await f.enroll();
+      subtest.after(() => {
+        sender.key.destroy();
+        recipient.key.destroy();
+      });
+      await f.credit(sender.policy, "1000");
+
+      const payout = action === "withdraw";
+      const prepare = async () => {
+        const reply = await request("/v3/intents", {
+          action, recipient: payout ? recipient.wallet : recipient.policy,
+          asset: SOL_ASSET, amountAtoms: "100",
+        }, sender.token);
+        assert.equal(reply.status, 200);
+        const { id, message } = reply.body;
+        const signature = Buffer.from(sender.key.sign(Buffer.from(message, "base64"))).toString("base64");
+        return { id, signature };
+      };
+      const execute = (approval: Awaited<ReturnType<typeof prepare>>) =>
+        request("/v3/intents/execute", approval, sender.token);
+      const expire = (id: string) => f.db.pool.query(
+        "UPDATE quantum_intents SET expires_at=now()-interval '1 second' WHERE id=$1", [id],
+      );
+      const ledgerEffects = async (id: string) => (await f.db.pool.query(
+        `SELECT
+          (SELECT count(*)::int FROM operations WHERE id=$1) AS operations,
+          (SELECT count(*)::int FROM journal WHERE operation_id=$1) AS events,
+          (SELECT count(*)::int FROM payout_jobs WHERE id=$1) AS jobs,
+          (SELECT count(*)::int FROM quantum_payouts WHERE id=$1) AS proofs`, [id],
+      )).rows[0];
+
+      const approval = await prepare();
+      let lostStatus: number | undefined;
+      server.prependOnceListener("request", (req, res) => {
+        assert.equal(req.url, "/v3/intents/execute");
+        res.end = () => {
+          // The handler commits before attempting to write the response.
+          lostStatus = res.statusCode;
+          req.socket.destroy();
+          return res;
+        };
+      });
+      await assert.rejects(execute(approval), /fetch failed/);
+      assert.equal(lostStatus, 200);
+      await expire(approval.id);
+      const replies = await Promise.all([execute(approval), execute(approval)]);
+      for (const reply of replies) {
+        assert.equal(reply.status, 200);
+        assert.equal(reply.body.operation.id, approval.id);
+        assert.equal(reply.body.operation.status, payout ? "pending" : "confirmed");
+      }
+      assert.deepEqual(replies[0], replies[1]);
+      assert.deepEqual(await ledgerEffects(approval.id), {
+        operations: 1, events: 1, jobs: Number(payout), proofs: Number(payout),
+      });
+
+      const expired = await prepare();
+      await expire(expired.id);
+      const rejected = await execute(expired);
+      assert.equal(rejected.status, 400);
+      assert.equal(rejected.body.code, "expired_intent");
+      assert.deepEqual(await ledgerEffects(expired.id), { operations: 0, events: 0, jobs: 0, proofs: 0 });
+      assert.deepEqual(await f.service.ledger.balance(sender.policy, SOL_ASSET), {
+        privateAtoms: "900", reservedAtoms: payout ? "100" : "0",
+      });
+      assert.deepEqual(await f.service.ledger.balance(recipient.policy, SOL_ASSET), {
+        privateAtoms: payout ? "0" : "100", reservedAtoms: "0",
+      });
+
+      if (payout) {
+        const worker = new QuantumWorker(f.service, {
+          publicKey: f.operator.publicKey,
+          async sign(message) { return f.operator.sign(message); },
+        });
+        assert.equal(await worker.tick(), true);
+        assert.equal(await worker.tick(), false);
+        const settled = await execute(approval);
+        assert.equal(settled.status, 200);
+        assert.equal(settled.body.operation.id, approval.id);
+        assert.equal(settled.body.operation.status, "released");
+        assert.deepEqual(await ledgerEffects(approval.id), { operations: 1, events: 2, jobs: 1, proofs: 1 });
+        assert.deepEqual(await f.service.ledger.balance(sender.policy, SOL_ASSET), {
+          privateAtoms: "900", reservedAtoms: "0",
+        });
+      }
+    });
+  }
 });
 
 test("quantum HTTP verifies a different linked wallet only when requested", async (t) => {
