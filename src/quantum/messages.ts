@@ -1,3 +1,4 @@
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { PublicKey } from "@solana/web3.js";
 import { Buffer } from "buffer";
@@ -168,4 +169,24 @@ export function destinationRecoveryMessage(
     `Recovery request: ${planId}`,
     `Authorization SHA-256: ${authorizationHash}`,
   ].join("\n"));
+}
+
+export function destinationRecoveryWalletKey(destination: string): Uint8Array | undefined {
+  try {
+    const address = new PublicKey(destination);
+    if (address.toBase58() !== destination) return;
+    const key = address.toBytes();
+    const point = ed25519.Point.fromBytes(key);
+    if (!point.isSmallOrder() && point.isTorsionFree()) return key;
+  } catch {
+    // Invalid encodings cannot prove control of a Solana wallet.
+  }
+}
+
+export function verifyDestinationRecoverySignature(
+  signature: Uint8Array,
+  message: Uint8Array,
+  walletKey: Uint8Array,
+): boolean {
+  return ed25519.verify(signature, message, walletKey, { zip215: false });
 }

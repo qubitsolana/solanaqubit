@@ -13,10 +13,12 @@ import {
   WITHDRAW,
   SOL_ASSET,
   destinationRecoveryMessage,
+  destinationRecoveryWalletKey,
   parseCommand,
   quantumMessage,
   fromBase64,
   toBase64,
+  verifyDestinationRecoverySignature,
   writeU64,
   type QuantumCommand,
 } from "./messages.js";
@@ -445,32 +447,36 @@ export class QuantumClient {
         nextKey: plan.keyRecord,
         nextKeyHash: keyFingerprint(nextKey.publicKey),
       });
+      const { id } = plan;
       const message = fromBase64(plan.message);
-      let destinationSignature: Uint8Array | undefined;
+      let destinationSignature: string | undefined;
       if (destinationSigner) {
+        const walletKey = destinationRecoveryWalletKey(newWallet);
+        if (!walletKey)
+          throw new Error("Choose a Solana wallet that can sign a message.");
         if (destinationSigner.address() !== newWallet)
           throw new Error(
             "The replacement wallet changed. Review the destination again.",
           );
-        destinationSignature = await destinationSigner.signMessage(
-          destinationRecoveryMessage(plan.id, message, newWallet),
-        );
+        const proofMessage = destinationRecoveryMessage(id, message, newWallet);
+        const signature = await destinationSigner.signMessage(proofMessage.slice());
         if (destinationSigner.address() !== newWallet)
           throw new Error(
             "The replacement wallet changed. Review the destination again.",
           );
-        if (
-          !(destinationSignature instanceof Uint8Array) ||
-          destinationSignature.length !== 64
-        )
+        if (!(signature instanceof Uint8Array) || signature.length !== 64)
           throw new Error("The replacement wallet returned an invalid signature.");
+        const proof = Uint8Array.from(signature);
+        if (!verifyDestinationRecoverySignature(proof, proofMessage, walletKey))
+          throw new Error("The replacement wallet signature could not be verified. Reconnect the wallet and try again.");
+        destinationSignature = toBase64(proof);
         unexpiredSeconds(command.expiresAt);
       }
       requireOpenReplacementKey(nextKey);
       const result = await this.transport<Access>("/v3/recovery/complete", {
-        id: plan.id,
+        id,
         signature: this.signRecovery(key, message),
-        ...(destinationSignature ? { destinationSignature: toBase64(destinationSignature) } : {}),
+        ...(destinationSignature ? { destinationSignature } : {}),
       });
       if (
         result.policy !== policy ||
