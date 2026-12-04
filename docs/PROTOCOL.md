@@ -103,6 +103,33 @@ Successor rehearsal schema `[1, 2, 5, 13]` requires a committed source debit wit
 
 The successor ledger records the source evidence floor, both receiving slots, and a fingerprint of the validated receiving configuration and key history. An unavailable provider, missing receipt, or differing evidence leaves the receiving balance unchanged. Retry with the same receipt and reviewed deployment. An existing credit can be reconciled from the ledger without another provider read, including credits recorded before schema 13.
 
+### Resume successor credit by receipt
+
+After the source debit settles, use the receipt address to resume credit on the existing pinned receiving ledger. The command recovers the original migration command and target from the source ledger. Keep the independently reviewed public successor configuration in a separate review file. This includes the expected domain and operator key information.
+
+```sh
+npm run build
+npm run --silent quantum:resume-successor -- \
+  --source-schema "$SOURCE_REHEARSAL_SCHEMA" \
+  --successor-schema "$SUCCESSOR_REHEARSAL_SCHEMA" \
+  --receipt "$MIGRATION_RECEIPT" \
+  --review-file "$SUCCESSOR_REVIEW_FILE"
+```
+
+Set `DATABASE_URL` to the database containing both isolated schemas. Use source schema version 12 and successor schema version 13. Set `MIGRATION_RPC_URL` and `MIGRATION_WITNESS_RPC_URL` to two separately operated origins. Add `--min-context-slot` to raise the floor for new receiving observations.
+
+The review file uses version `1` and the suite `ml-dsa-44` or `slh-dsa-sha2-128s`. It has a `review` object with `domain` and `operatorFingerprint` as 64 lowercase hex characters, and `ownerKeyRecord` and `operatorKeyRecord` as base58 account addresses. An SLH-DSA review can include a `continuation` with `kind` set to `recovery` or `rotation`. For recovery, supply `recovery` with `fromEpoch`, `toEpoch`, `activeOwnerKeyRecord` and `activeOwnerFingerprint`. For rotation, supply `rotation` with `activeOperatorKeyRecord`, `activeOperatorFingerprint` and an optional nested `recovery` object of the same form. Encode epochs as decimal strings. The file contains public review values.
+
+| Result | Meaning |
+| --- | --- |
+| `not_found` | The source ledger has no hold for this receipt. |
+| `awaiting_source` | The source hold is open. Use the source recovery command to confirm its outcome. |
+| `source_expired` | The source ledger recorded expiry and released the held amount. |
+| `awaiting_successor` | Neither finalized receiving observation contains the receipt. Retry against the same receiving ledger. |
+| `credited` | The receiving ledger has a credit for this receipt. Retries return the same operation. |
+
+The command reads the source ledger and submits no transactions. A provider error or conflicting evidence exits with an error and leaves the receiving balance unchanged. An older source debit with no recorded witness cannot create a fresh credit under schema 13. Receipt uniqueness is scoped to the existing pinned successor ledger. Keep using that ledger for recovery.
+
 ## Rehearse a withdrawal from a compatible successor
 
 The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. The source records version 9 transaction evidence even when a later transfer changes the successor pool. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.

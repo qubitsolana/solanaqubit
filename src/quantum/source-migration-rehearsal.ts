@@ -38,6 +38,11 @@ export type SourceMigrationHold = {
 
 type SettledSourceMigration = SourceMigrationHold & { finalizedSlot: number };
 
+export type SettledSourceMigrationEvidence = {
+  debit: SettledSourceMigration;
+  corroboratedSlot: number | null;
+};
+
 export type SourceMigrationExpiry = {
   receiptAddress: string;
   finalizedSlot: number;
@@ -599,33 +604,37 @@ export async function readSettledSourceMigrationEvidence(
   config: SuccessorReceiptRehearsal,
   command: QuantumCommand,
   target: MigrationTarget,
-): Promise<{ debit: SettledSourceMigration; corroboratedSlot: number | null } | null> {
+): Promise<SettledSourceMigrationEvidence | null> {
   const binding = bindingFor(db, config);
   const plan = migrationPlan(binding, command, target);
   return db.atomic(async (tx) => {
     await assertPinned(tx, db, binding);
     const record = await storedHold(tx, db, plan);
-    if (!record) return null;
-    const hold = unexpiredHold(record);
-    if (hold.finalizedSlot === null) return null;
-    if (requiresCustody(db)) requireCustodyResult(record, plan);
-    if (!Number.isSafeInteger(hold.finalizedSlot) ||
-        hold.finalizedSlot <= hold.observedAbsentSlot)
-      throw new Error("The stored migration debit has an invalid finalized slot.");
-    let corroboratedSlot: number | null = null;
-    if (db.migrationVersions.includes(12)) {
-      const { rows: [outcome] } = await tx.query<{ corroborated_slot: string | null }>(
-        "SELECT corroborated_slot FROM source_migration_outcomes WHERE receipt_address=$1", [hold.receiptAddress],
-      );
-      if (!outcome) throw new Error("The stored migration debit is missing its outcome.");
-      if (outcome.corroborated_slot !== null) {
-        corroboratedSlot = Number(outcome.corroborated_slot);
-        if (!Number.isSafeInteger(corroboratedSlot) || corroboratedSlot < hold.finalizedSlot)
-          throw new Error("The stored migration debit has an invalid corroborated slot.");
-      }
-    }
-    return { debit: { ...hold, finalizedSlot: hold.finalizedSlot }, corroboratedSlot };
+    return record && debitEvidence(tx, db, plan, record);
   });
+}
+
+async function debitEvidence(
+  tx: Tx, db: Database, plan: Plan, record: StoredHold,
+): Promise<SettledSourceMigrationEvidence | null> {
+  const hold = unexpiredHold(record);
+  if (hold.finalizedSlot === null) return null;
+  if (requiresCustody(db)) requireCustodyResult(record, plan);
+  if (!Number.isSafeInteger(hold.finalizedSlot) || hold.finalizedSlot <= hold.observedAbsentSlot)
+    throw new Error("The stored migration debit has an invalid finalized slot.");
+  let corroboratedSlot: number | null = null;
+  if (db.migrationVersions.includes(12)) {
+    const { rows: [outcome] } = await tx.query<{ corroborated_slot: string | null }>(
+      "SELECT corroborated_slot FROM source_migration_outcomes WHERE receipt_address=$1", [hold.receiptAddress],
+    );
+    if (!outcome) throw new Error("The stored migration debit is missing its outcome.");
+    if (outcome.corroborated_slot !== null) {
+      corroboratedSlot = Number(outcome.corroborated_slot);
+      if (!Number.isSafeInteger(corroboratedSlot) || corroboratedSlot < hold.finalizedSlot)
+        throw new Error("The stored migration debit has an invalid corroborated slot.");
+    }
+  }
+  return { debit: { ...hold, finalizedSlot: hold.finalizedSlot }, corroboratedSlot };
 }
 
 async function observeMigrationExpiry(
@@ -745,6 +754,77 @@ async function recordedResolution(
   return { state: "debited", hold: { ...hold, finalizedSlot: hold.finalizedSlot } };
 }
 
+async function loadStoredPlan(
+  tx: Tx,
+  db: Database,
+  receiptAddress: string,
+): Promise<{ plan: Plan; binding: Binding; hold: StoredHold } | null> {
+  await assertIsolated(tx, db);
+  const { rows: [row] } = await tx.query<{
+    reviewed_command: Buffer | null;
+    reviewed_target: Buffer | null;
+    genesis_hash: string | null;
+    source_program_id: string;
+    source_config_id: string;
+    successor_program_id: string;
+    successor_config_id: string;
+  }>(
+    `SELECT h.reviewed_command, h.reviewed_target, b.genesis_hash, b.source_program_id,
+            b.source_config_id, b.successor_program_id, b.successor_config_id
+     FROM source_migration_holds h LEFT JOIN source_migration_binding b ON b.singleton
+     WHERE h.receipt_address=$1`,
+    [receiptAddress],
+  );
+  if (!row) return null;
+  if (!row.genesis_hash) throw new Error("The rehearsal ledger has no pinned migration deployment.");
+  if (!row.reviewed_command || !row.reviewed_target)
+    throw new Error("This legacy hold requires its original reviewed plan.");
+  const binding = bindingFor(db, {
+    mode: "rehearsal", genesisHash: row.genesis_hash,
+    sourceProgramId: row.source_program_id, sourceConfigId: row.source_config_id,
+    successorProgramId: row.successor_program_id, successorConfigId: row.successor_config_id,
+  });
+  const plan = migrationPlan(binding, decodeCommand(row.reviewed_command), decodeMigrationTarget(row.reviewed_target));
+  if (plan.receiptAddress !== receiptAddress)
+    throw new Error("The stored plan does not match this migration receipt address.");
+  return { plan, binding, hold: await requireHold(tx, db, binding, plan) };
+}
+
+type SourceMigrationHandoff =
+  | { state: "reserved" }
+  | { state: "expired" }
+  | {
+    state: "debited";
+    deployment: SuccessorReceiptRehearsal;
+    command: QuantumCommand;
+    target: MigrationTarget;
+    evidence: SettledSourceMigrationEvidence;
+  };
+
+/** Read the reviewed plan and source outcome without submitting or resolving a hold. */
+export async function readSourceMigrationHandoff(db: Database, receiptAddress: string): Promise<SourceMigrationHandoff | null> {
+  requireRehearsalSchema(db);
+  if (!db.migrationVersions.includes(12))
+    throw new Error("Resuming successor credit requires source rehearsal schema version 12.");
+  address(receiptAddress);
+  return db.atomic(async (tx) => {
+    const loaded = await loadStoredPlan(tx, db, receiptAddress);
+    if (!loaded) return null;
+    const { plan, hold } = loaded;
+    if (hold.expiry) {
+      await recordedResolution(tx, hold, plan);
+      return { state: "expired" };
+    }
+    if (hold.finalizedSlot === null) {
+      requireCustodyBaseline(hold, plan);
+      return { state: "reserved" };
+    }
+    const evidence = await debitEvidence(tx, db, plan, hold);
+    if (!evidence) throw new Error("The source migration has no committed debit.");
+    return { state: "debited", deployment: plan.deployment, command: plan.command, target: plan.target, evidence };
+  });
+}
+
 /** Reconcile an isolated source hold from the stored plan and recorded attempts. */
 export async function resumeSourceMigration(
   db: Database,
@@ -760,36 +840,9 @@ export async function resumeSourceMigration(
     throw new Error("Invalid minimum finalized slot.");
 
   const loaded = await db.atomic(async (tx) => {
-    await assertIsolated(tx, db);
-    const { rows: [row] } = await tx.query<{
-      reviewed_command: Buffer | null;
-      reviewed_target: Buffer | null;
-      genesis_hash: string | null;
-      source_program_id: string;
-      source_config_id: string;
-      successor_program_id: string;
-      successor_config_id: string;
-    }>(
-      `SELECT h.reviewed_command, h.reviewed_target, b.genesis_hash, b.source_program_id,
-              b.source_config_id, b.successor_program_id, b.successor_config_id
-       FROM source_migration_holds h LEFT JOIN source_migration_binding b ON b.singleton
-       WHERE h.receipt_address=$1`,
-      [receiptAddress],
-    );
+    const row = await loadStoredPlan(tx, db, receiptAddress);
     if (!row) return null;
-    if (!row.genesis_hash) throw new Error("The rehearsal ledger has no pinned migration deployment.");
-    if (!row.reviewed_command || !row.reviewed_target)
-      throw new Error("This legacy hold requires its original reviewed plan.");
-    const binding = bindingFor(db, {
-      mode: "rehearsal", genesisHash: row.genesis_hash,
-      sourceProgramId: row.source_program_id, sourceConfigId: row.source_config_id,
-      successorProgramId: row.successor_program_id, successorConfigId: row.successor_config_id,
-    });
-    const plan = migrationPlan(binding, decodeCommand(row.reviewed_command), decodeMigrationTarget(row.reviewed_target));
-    if (plan.receiptAddress !== receiptAddress)
-      throw new Error("The stored plan does not match this migration receipt address.");
-    const hold = await requireHold(tx, db, binding, plan);
-    return { plan, binding, initial: await recordedResolution(tx, hold, plan) };
+    return { ...row, initial: await recordedResolution(tx, row.hold, row.plan) };
   });
   if (!loaded || loaded.initial.state !== "reserved") return loaded?.initial ?? null;
 
