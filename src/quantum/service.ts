@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import { Database, type AdvisoryLockScope, type Tx } from "../database.js";
-import { Ledger } from "../ledger.js";
+import { assertRecordedDeposit, Ledger } from "../ledger.js";
 import { Fault, amount, wallet, type Command, type Operation } from "../domain.js";
+import { decode58 } from "../encoding.js";
 import { assertSolanaGenesis } from "../network.js";
 import { keyFingerprint, verifyQuantum } from "./crypto.js";
 import {
@@ -211,6 +212,7 @@ export class QuantumService {
       ...(this.db.migrationVersions.includes(21)
         ? { paymentStatusVersion: 1 as const, paymentHistoryVersion: 1 as const }
         : {}),
+      depositStatusVersion: 1 as const,
       signatureSuite: "ml-dsa-44" as const,
       algorithm: "ML-DSA-44",
       programId: this.vault.program.toBase58(),
@@ -984,55 +986,86 @@ export class QuantumService {
       amountAtoms: input.amountAtoms,
     };
   }
-  async submitDeposit(token: unknown, encoded: unknown) {
-    const state = await this.session(token);
+  private verifiedDeposit(policy: string, encoded: unknown) {
     if (typeof encoded !== "string" || encoded.length > 1800)
       throw new Fault("invalid_transaction", "Invalid deposit transaction.");
     let tx: Transaction;
     try {
       tx = Transaction.from(Buffer.from(encoded, "base64"));
-      if (
-        !tx.verifySignatures() ||
-        !tx.feePayer ||
-        tx.instructions.length !== 1
-      )
+      if (!tx.verifySignatures() || !tx.signature || !tx.feePayer || tx.instructions.length !== 1)
         throw new Error();
     } catch {
       throw new Fault("invalid_transaction", "A signed deposit is required.");
     }
-    const instruction = tx.instructions[0]!,
-      data = instruction.data;
+    const instruction = tx.instructions[0]!, data = instruction.data;
     if (!instruction.programId.equals(this.vault.program) || data.length !== 48)
       throw new Fault("invalid_transaction", "Invalid quantum deposit.");
-    const nonce = data.subarray(8, 40),
-      value = data.readBigUInt64LE(40).toString();
-    const candidates = this.assets.filter((asset) => {
-      const expected = new Transaction({
-        feePayer: tx.feePayer,
-        recentBlockhash: tx.recentBlockhash,
-      }).add(
-        this.vault.depositInstruction(
-          state.policy,
-          asset.mint,
-          value,
-          nonce,
-          tx.feePayer,
-        ),
+    const nonce = data.subarray(8, 40), amountAtoms = data.readBigUInt64LE(40).toString();
+    amount(amountAtoms);
+    const payer = tx.feePayer!;
+    const message = tx.serializeMessage();
+    const candidates = this.assets.filter(({ mint }) => {
+      const expected = new Transaction({ feePayer: payer, recentBlockhash: tx.recentBlockhash }).add(
+        this.vault.depositInstruction(policy, mint, amountAtoms, nonce, payer),
       );
-      return expected.serializeMessage().equals(tx.serializeMessage());
+      return expected.serializeMessage().equals(message);
     });
     if (candidates.length !== 1)
       throw new Fault(
         "invalid_transaction",
         "The deposit does not match the reviewed account and amount.",
       );
+    const receipt = this.vault.receiptAddress(nonce, "in", payer).toBase58();
+    return { tx, payer: payer.toBase58(), nonce, amountAtoms, asset: candidates[0]!.mint, receipt };
+  }
+  async submitDeposit(token: unknown, encoded: unknown) {
+    const state = await this.session(token);
+    const { tx, receipt } = this.verifiedDeposit(state.policy, encoded);
     const signature = await this.vault.connection.sendRawTransaction(
       tx.serialize(),
       { skipPreflight: false, preflightCommitment: "finalized" },
     );
-    return {
-      signature,
-      receipt: this.vault.receiptAddress(nonce, "in", tx.feePayer).toBase58(),
-    };
+    return { signature, receipt };
+  }
+  async depositStatus(token: unknown, encoded: unknown, signature: unknown) {
+    const state = await this.session(token);
+    const { tx, receipt, asset, payer, amountAtoms, nonce } = this.verifiedDeposit(state.policy, encoded);
+    try {
+      if (typeof signature !== "string" || !decode58(signature, 88).equals(tx.signature!)) throw new Error();
+    } catch {
+      throw new Fault("invalid_signature", "The signature does not match the signed deposit.");
+    }
+    const { context, value: [status] } = await this.vault.connection.getSignatureStatuses(
+      [signature], { searchTransactionHistory: true },
+    );
+    let minContextSlot: number | undefined;
+    let attemptState: "unresolved" | "finalized_success" | "finalized_failure" = "unresolved";
+    if (status?.confirmationStatus === "finalized" && status.err !== undefined) {
+      if (!Number.isSafeInteger(status.slot) || status.slot < 0 ||
+          !Number.isSafeInteger(context?.slot) || context.slot < status.slot)
+        throw new Error("Deposit status RPC returned invalid finalized context.");
+      minContextSlot = status.slot;
+      attemptState = status.err === null ? "finalized_success" : "finalized_failure";
+    }
+    const found = await this.vault.findReceipt(receipt, minContextSlot);
+    if (found && (found.direction !== 0 || found.policy !== state.policy || found.asset !== asset ||
+        found.wallet !== payer || found.amount !== amountAtoms || !nonce.equals(found.nonce)))
+      throw new Error("Finalized receipt does not match the reviewed deposit.");
+
+    return this.db.atomic(async (db) => {
+      await this.requireCurrentSession(db, token, state);
+      const id = `deposit:${receipt}`;
+      const operation = await db.query("SELECT 1 FROM operations WHERE id=$1 OR source_receipt=$2", [id, receipt]);
+      if (operation.rowCount) {
+        if (!found) throw new Error("The recorded deposit has no matching finalized receipt.");
+        await assertRecordedDeposit(db, {
+          id, owner: state.policy, recipient: state.policy, mint: asset, amount: amountAtoms,
+        }, receipt);
+      }
+      return {
+        policy: state.policy, receipt, signature, asset, payer, amountAtoms, attemptState,
+        receiptState: operation.rowCount ? "credited" : found ? "awaiting_credit" : "not_observed",
+      };
+    });
   }
 }

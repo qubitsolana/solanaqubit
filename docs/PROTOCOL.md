@@ -25,6 +25,7 @@ Legacy wire labels inside message, backup, and program formats are compatibility
 
 The operator manages the ledger and relays transactions. The availability and security of the underlying Solana network and supported token issuers remain part of the custody model.
 
+
 ## Check an interrupted protected payment
 
 When `/v3/config` reports `paymentStatusVersion: 1`, keep the reviewed intent ID before attempting execution. After an interrupted response or a reload, unlock the same protected account and send that ID to `POST /v3/intents/status`. The lookup uses the current session and does not request another signature or execute a payment.
@@ -39,6 +40,12 @@ The status response identifies the current protected account and epoch. A recove
 When configuration advertises `paymentHistoryVersion: 1`, authenticated `GET /v3/intents/recent` lists up to 20 of the account's latest prepared approvals, including approvals from earlier epochs. It returns the review details and intent ID without signing material. Use the exact status endpoint to check whether an approval executed.
 
 Migration 21 adds the expiry seal to the protected schema. Status checks and execution use the database clock and the same account lock. The seal commits before expiry is reported and prevents a delayed or older runtime from recording that intent later.
+
+## Check an interrupted protected deposit
+
+When `depositStatusVersion` is `1`, `POST /v3/deposits/status` accepts the original signed `transaction` and its base58 `signature` under the unlocked protected policy. Keep the signed bytes in the original client session. The service verifies the exact signed message, funding wallet, mint, amount and derived receipt. The check neither broadcasts a transaction nor posts a credit.
+
+`attemptState` reports `finalized_success`, `finalized_failure` or `unresolved` for that signature. `receiptState` reports `not_observed`, `awaiting_credit` or `credited` for the derived vault receipt. `credited` requires the matching operation and immutable journal entry. For finalized attempts, the receipt read uses that attempt's slot as a minimum. A different signed transaction can fund the same receipt. Preserve both fields so receipt credit never implies that the supplied signature succeeded. Receipt absence without a finalized failure leaves the deposit unresolved.
 
 ## Verify a vault migration receipt
 
