@@ -6,6 +6,32 @@ A mainnet deployment requires observing the deployed bytes, upgrade authority, c
 
 Publish source and verification artifacts associated with the tested commit. Run checks on every PR and create release notes from reviewed changes. Keep environment credentials, signing material, recovery backups, deployment hosts, and service configuration out of the repository and artifacts.
 
+## Verify the backend candidate from GitHub main
+
+The **Verify Qubit source** workflow archives the same Linux AMD64 container that passed its runtime checks. For successful runs on `main`, GitHub signs the bundle with the source commit and workflow identity. Download it from the run for the reviewed commit. Use that image for promotion so current base images or dependency registries cannot change the reviewed runtime.
+
+Set `RUN_ID` and `RUN_ATTEMPT` from the successful run and `REVISION` to its reviewed full Git commit. Use a fresh directory with GitHub CLI, Docker and `jq`.
+
+```bash
+set -euo pipefail
+repo=qubitsolana/solanaqubit
+gh run view "$RUN_ID" --repo "$repo" --attempt "$RUN_ATTEMPT" --json conclusion,headBranch,headSha \
+  | jq -e --arg revision "$REVISION" '.conclusion == "success" and .headBranch == "main" and .headSha == $revision'
+gh run download "$RUN_ID" --repo "$repo" --name "backend-$REVISION-$RUN_ATTEMPT"
+gh attestation verify qubit-backend.tar.gz --repo "$repo" \
+  --signer-workflow "$repo/.github/workflows/verify.yml" \
+  --source-ref refs/heads/main --source-digest "$REVISION" --deny-self-hosted-runners
+tar -xzf qubit-backend.tar.gz
+jq -e --arg revision "$REVISION" '.revision == $revision and .platform == "linux/amd64"' release.json
+docker image load --input image.tar
+image="qubit-backend:$REVISION"
+image_id=$(docker image inspect --format '{{.Id}}' "$image")
+test "$image_id" = "$(jq -r '.imageId' release.json)"
+test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image_id")" = "$REVISION"
+```
+
+Record the image ID and source revision when promoting the candidate. Keep the prior verified image available for rollback. The protected runtime also needs the independently verified mainnet vault release, signer and host-provided configuration. Complete the protected rollout checks below before starting it.
+
 ## Verify the mainnet vault
 
 The [v1 mainnet manifest](releases/mainnet-v1.json) pins the binary digest, vault configuration, and the operator's public verification key. The release ELF previously used in the staging test matched two independent finalized Solana RPC observations on December 3, 2026. The program had no upgrade authority.
