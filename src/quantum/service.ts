@@ -236,12 +236,21 @@ export class QuantumService {
     policy: unknown;
     newWallet: unknown;
     publicKey: unknown;
+    requireNewWallet?: unknown;
   }) {
+    const { requireNewWallet } = input;
+    if (requireNewWallet !== undefined && typeof requireNewWallet !== "boolean")
+      throw new Fault("invalid_recovery_mode", "Choose a valid recovery mode.");
     const policy = policyIdentity(input.policy),
       linked = wallet(input.newWallet),
       publicKey = bytes(input.publicKey, 1312, "public key");
-    const state = await this.sync(policy),
-      allocation = Keypair.generate();
+    const state = await this.sync(policy);
+    if (requireNewWallet && linked === state.wallet)
+      throw new Fault(
+        "same_recovery_wallet",
+        "Choose a different Solana wallet from the one currently linked.",
+      );
+    const allocation = Keypair.generate();
     const command: QuantumCommand = {
       kind: RECOVER,
       policy,
@@ -254,7 +263,8 @@ export class QuantumService {
       nextKeyHash: keyFingerprint(publicKey),
       expiresAt: String(Math.floor(Date.now() / 1000) + 600),
     };
-    return this.insertPlan("recover", policy, publicKey, allocation, command);
+    const plan = await this.insertPlan("recover", policy, publicKey, allocation, command);
+    return requireNewWallet ? { ...plan, newWalletVerified: true as const } : plan;
   }
   private async insertPlan(
     kind: string,
