@@ -71,3 +71,9 @@ npm run build
 QUANTUM_REHEARSAL_SUCCESSOR_ELF=target/rehearsal-successor/zer0_quantum_vault.so \
   node --test build/tests/quantum-compatible-successor.test.js
 ```
+
+## Review a hash-based successor
+
+The rehearsal also supports distinct SLH-DSA-SHA2-128s successors. Descriptor version 2, suite 2 supports native SOL. Version 3, suite 2 supports native SOL and classic SPL tokens through the token-enabled configuration layout. Use `verifyReviewedSlhMigrationSuccessor` before signing. It checks the independently reviewed code hash, state, domain, canonical vault, and both key records in one finalized observation. A record must match its public-key-derived address and the reviewed SHA-256 fingerprint.
+
+After settling the committed source debit, use `creditReviewedSlhMigrationSuccessor`. It observes the exact receipt and successor accounts together at or after the debit's finalized slot. The ledger credits the receipt once. Use the ML-DSA entry points for suite 1. Each entry point enforces its own account layouts and suite identifier.
