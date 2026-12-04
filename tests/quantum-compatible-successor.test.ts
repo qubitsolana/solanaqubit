@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { readFile } from "node:fs/promises";
-import { test } from "node:test";
+import { createServer } from "node:http";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { address } from "@solana/kit";
 import {
   ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction,
@@ -55,10 +60,94 @@ const SUCCESSOR_ELF = process.env.QUANTUM_REHEARSAL_SUCCESSOR_ELF;
 const LOADER = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest();
 const DATABASE = "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate";
+const runChild = promisify(execFile);
+const recoveryCli = fileURLToPath(new URL("../src/quantum/resume-migration-cli.js", import.meta.url));
+
+type RecordedTransaction = TransactionResponse & { version: "legacy" };
+
+async function serveMigrationEvidence(
+  t: TestContext,
+  bank: Pick<Awaited<ReturnType<typeof quantumFixture>>["bank"], "getGenesisHash" | "getMultipleAccountsInfoAndContext">,
+  records: ReadonlyMap<string, RecordedTransaction>,
+  expectedAccounts: string[],
+  minimumSlot: number,
+) {
+  const requests: string[] = [];
+  const errors: unknown[] = [];
+  const server = createServer(async (request, response) => {
+    let id: string | number | null = null;
+    let result: unknown;
+    try {
+      assert.equal(request.method, "POST");
+      request.setEncoding("utf8");
+      let body = "";
+      for await (const part of request) body += part;
+      const rpc = JSON.parse(body) as { id: string | number; method: string; params: unknown[] };
+      id = rpc.id;
+      requests.push(rpc.method);
+
+      switch (rpc.method) {
+        case "getGenesisHash":
+          result = await bank.getGenesisHash();
+          break;
+        case "getTransaction": {
+          const [signature, options] = rpc.params;
+          assert.equal(typeof signature, "string");
+          assert.deepEqual(options, { commitment: "finalized", maxSupportedTransactionVersion: 0 });
+          const record = records.get(signature as string);
+          if (!record) {
+            result = null;
+            break;
+          }
+          const { message, signatures } = record.transaction;
+          result = {
+            ...record,
+            transaction: { signatures, message: {
+              header: message.header, recentBlockhash: message.recentBlockhash,
+              accountKeys: message.accountKeys.map((key) => key.toBase58()),
+              instructions: message.instructions,
+            } },
+          };
+          break;
+        }
+        case "getMultipleAccounts": {
+          const [accounts, options] = rpc.params;
+          assert.deepEqual(accounts, expectedAccounts);
+          assert.deepEqual(options, { commitment: "finalized", encoding: "base64", minContextSlot: minimumSlot });
+          const observation = await bank.getMultipleAccountsInfoAndContext(expectedAccounts.map((key) => new PublicKey(key)));
+          result = {
+            context: observation.context,
+            value: observation.value.map((account) => account && {
+              ...account, owner: account.owner.toBase58(), data: [account.data.toString("base64"), "base64"],
+            }),
+          };
+          break;
+        }
+        default:
+          assert.fail(`Unexpected migration recovery request ${rpc.method}`);
+      }
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    } catch (error) {
+      errors.push(error);
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message: "Fixture RPC error" } }));
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    assert.deepEqual(errors, []);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return { url: `http://127.0.0.1:${address.port}`, requests };
+}
 
 for (const handoff of [false, true]) test(
   handoff
-    ? "compiled vaults resume a migration by receipt address across database connections before credit and payout"
+    ? "a fresh operator process resumes a compiled migration by receipt address before credit and payout"
     : "compiled vaults and two ledgers reconcile a real migration and a payout requiring the successor keys",
   {
     timeout: 180_000,
@@ -234,7 +323,7 @@ for (const handoff of [false, true]) test(
     ];
     const migrate = () => f.submit(migrationInstructions);
     // Capture the balances around the actual signed transaction in the local bank.
-    const records = new Map<string, TransactionResponse & { version: "legacy" }>();
+    const records = new Map<string, RecordedTransaction>();
     const transactionReads: string[] = [];
     const sourceRpc = {
       ...f.bank,
@@ -432,16 +521,32 @@ for (const handoff of [false, true]) test(
     });
     let debit: SourceMigrationHold | null;
     if (handoff) {
-      const resumed = await resumeSourceMigration(resumedSource, sourceRpc, hold.receiptAddress, receiptSlot);
-      assert.ok(resumed?.state === "debited");
-      debit = resumed.hold;
-      assert.deepEqual(debit, { ...hold, finalizedSlot: receiptSlot });
-      const offline = {
-        async getGenesisHash(): Promise<never> { throw new Error("Unexpected chain request"); },
-        async getAccountInfoAndContext(): Promise<never> { throw new Error("Unexpected receipt request"); },
-        async getMultipleAccountsInfoAndContext(): Promise<never> { throw new Error("Unexpected finalized observation"); },
-      };
-      assert.deepEqual(await resumeSourceMigration(resumedSource, offline, hold.receiptAddress), resumed);
+      const rpc = await serveMigrationEvidence(t, f.bank, records, [
+        hold.receiptAddress, ownerProof.toBase58(), operatorProof.toBase58(),
+      ], receiptSlot);
+      const resume = (receipt = hold.receiptAddress, databaseUrl = DATABASE) => runChild(process.execPath, [
+        recoveryCli, "--schema", sourceDb.schema, "--receipt", receipt,
+        "--min-context-slot", String(receiptSlot),
+      ], { env: { DATABASE_URL: databaseUrl, MIGRATION_RPC_URL: rpc.url }, timeout: 20_000 });
+      const unknown = await resume(programDataAddress.toBase58());
+      assert.deepEqual(JSON.parse(unknown.stdout), { state: "not_found" });
+      assert.equal(unknown.stderr, "");
+      const mixedSchemas = new URL(DATABASE);
+      mixedSchemas.searchParams.set("options", `-c search_path=${sourceDb.schema},public`);
+      await assert.rejects(resume(hold.receiptAddress, mixedSchemas.toString()), { code: 1 });
+      assert.equal(rpc.requests.length, 0, "Invalid or unknown ledger queries should not reach RPC");
+      debit = { ...hold, finalizedSlot: receiptSlot };
+      const expected = { state: "debited", hold: debit };
+      const initial = await resume();
+      assert.deepEqual(JSON.parse(initial.stdout), expected);
+      assert.equal(initial.stderr, "");
+      assert.ok(rpc.requests.includes("getTransaction"));
+      assert.equal(rpc.requests.filter((method) => method === "getMultipleAccounts").length, 1);
+      const settlementRequests = rpc.requests.slice();
+      const replay = await resume();
+      assert.deepEqual(JSON.parse(replay.stdout), expected);
+      assert.equal(replay.stderr, "");
+      assert.deepEqual(rpc.requests, settlementRequests, "A terminal replay should not need RPC");
     } else {
       debit = await settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, receiptSlot, migrationSignature);
     }

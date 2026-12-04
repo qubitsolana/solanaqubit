@@ -23,6 +23,7 @@ type ExpiryConnection = Pick<Connection, "getGenesisHash" | "getMultipleAccounts
 type MigrationConnection = ReceiptConnection & Partial<MigrationTransactionRpc>;
 type Binding = [string, string, string, string, string];
 const SYSVAR_OWNER = new PublicKey("Sysvar1111111111111111111111111111111111111");
+export const SOURCE_MIGRATION_RESUME_VERSIONS = [1, 2, 6, 7, 8, 9, 10, 11] as const;
 
 export type SourceMigrationHold = {
   receiptAddress: string;
@@ -68,7 +69,7 @@ function address(value: string): PublicKey {
 function requireRehearsalSchema(db: Database): void {
   const versions = db.migrationVersions.join(",");
   if (!/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(db.schema) ||
-      !["1,2,6", "1,2,6,7", "1,2,6,7,8", "1,2,6,7,8,9", "1,2,6,7,8,9,10", "1,2,6,7,8,9,10,11"].includes(versions)) {
+      !["1,2,6", "1,2,6,7", "1,2,6,7,8", "1,2,6,7,8,9", "1,2,6,7,8,9,10", SOURCE_MIGRATION_RESUME_VERSIONS.join(",")].includes(versions)) {
     throw new Error("Source migration requires a dedicated rehearsal ledger.");
   }
 }
@@ -163,10 +164,12 @@ function transactionRpc(connection: MigrationConnection): MigrationTransactionRp
 
 async function assertIsolated(tx: Tx, db: Database): Promise<void> {
   const state = await tx.query(
-    `SELECT mode, (SELECT string_agg(version::text, ',' ORDER BY version) FROM schema_migrations) AS versions
+    `SELECT mode, current_schemas(false) = ARRAY[$1]::name[] AS exact_scope,
+            (SELECT string_agg(version::text, ',' ORDER BY version) FROM schema_migrations) AS versions
      FROM deployment_state WHERE singleton FOR SHARE`,
+    [db.schema],
   );
-  if (state.rows[0]?.mode !== "isolated")
+  if (state.rows[0]?.mode !== "isolated" || !state.rows[0].exact_scope)
     throw new Error("Source migration requires an isolated ledger.");
   if (state.rows[0].versions !== db.migrationVersions.join(","))
     throw new Error("Source migration rehearsal schema versions do not match the database.");
