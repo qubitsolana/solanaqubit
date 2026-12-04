@@ -120,13 +120,13 @@ function validateDeployment(deployment: MigrationDeployment): void {
     throw new Fault("invalid_migration_deployment", "Provide a reviewed deployment and its complete asset list.");
 }
 
-function validateReceiver(receiver: MigrationReceiver): void {
+export function validateReceiver(receiver: MigrationReceiver): void {
   validateDeployment(receiver);
   if (typeof receiver.ledgerId !== "string" || !uuid.test(receiver.ledgerId))
     throw new Fault("invalid_migration_receiver", "Provide a receiving ledger identity.");
 }
 
-function validateSource(source: MigrationSource): void {
+export function validateSource(source: MigrationSource): void {
   if (
     !source ||
     typeof source.ledgerId !== "string" ||

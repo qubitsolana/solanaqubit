@@ -80,7 +80,24 @@ node build/src/check-legacy-deposit-cutover.js --withdrawals --review payment-re
 
 The verifier requires each burn to have one matching payout or one private refund. A payout matches the burn's public destination and amount against the finalized escrow instruction. A refund restores the burned principal to the initiator's private token account. The separate withdrawal fee is retained. The verifier uses archived release coverage and the closed gates to check that a refund has no matching payout in the checked interval. It rejects unresolved burns, extra outcomes, reopened gates and unsupported scoped evidence.
 
-Keep the combined approval message with the exact frozen snapshot. Complete independent reconciliation of balances, supply changes that lack instruction recording, custody, pending operations, and the source and receiving writer state before moving custody or activating the receiver.
+Keep the combined approval message with the exact frozen snapshot. Use the inventory check below to reconcile the balance rows. Review custody, pending operations, and the source and receiving writer state before moving custody or activating the receiver.
+
+### Reconcile the frozen source balances
+
+Drain the private writer and fence every path that can commit to the source database, including administrative storage writes. From the same frozen account table and committed block tip, each of two independent operators checks the deployed source release, the database deployment ID and writer epoch, and the complete token account inventory. Include all rows owned by the source token programs and each reviewed mint's withdrawal configuration account. Preserve the account address, program owner, lamports, executable flag and raw account data. Treat these files as sensitive ledger data and keep them outside the source repository.
+
+Record the fence, both observer names and signing keys, the assigned source ledger and checkpoint UUIDs, the exact receiving deployment and ledger, and each private mint's authority and treasury profile in a `LegacySourceBalanceReview`. Each observer independently computes and signs `legacySourceInventoryMessage(inventory, observerName)` after confirming the complete capture. Store the normalized `LegacySourceInventory` and both detached signatures as `LegacySourceBalanceEvidence`. The deployment ID is the 16 database bytes in lowercase hex. Record the writer epoch and lamports as decimal strings and raw account data as canonical base64.
+
+```sh
+node build/src/check-legacy-deposit-cutover.js --withdrawals \
+  --review payment-review.json --evidence payment-evidence.json \
+  --inventory-review inventory-review.json --inventory-evidence inventory-evidence.json \
+  --snapshot frozen-snapshot.json
+```
+
+The check verifies the two signed observations against the exact private archive tip and reconciles all reviewed mint supply to the frozen token holdings. The prepared v2 snapshot must preserve every wallet's exact base-unit balance under the corresponding public mint. Any treasury balance follows its reviewed treasury wallet and is counted separately in the output. The supported profiles are plain SPL Token mints and associated accounts, or Token-2022 mints with only PermanentDelegate and associated accounts with only ImmutableOwner. Resolve unsupported, frozen, delegated, or non-associated positive holdings before using this path.
+
+The output binds the payment cutoff, frozen inventory, and exact snapshot in one approval message. Observer signatures attest what the operators captured. Confirm the database fence and completeness at capture time and verify finalized escrow backing separately. The ordinary import accepts its own signed v2 snapshot. This offline verifier does not apply balances, move custody, or authorize activation.
 
 ## Local verification
 

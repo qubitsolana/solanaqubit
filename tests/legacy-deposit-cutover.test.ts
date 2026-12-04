@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,11 @@ import {
   verifyLegacyDepositCutover,
 } from "../src/legacy-deposit-cutover.js";
 import { legacyDepositEventId } from "../src/legacy-deposit-credit.js";
+import {
+  type LegacySourceBalanceReview,
+  type LegacySourceInventory,
+  legacySourceInventoryMessage,
+} from "../src/legacy-source-balance.js";
 import { encode58, tokenAddress } from "../src/vault.js";
 import {
   type LegacyWithdrawalCutoverEvidence,
@@ -405,6 +411,79 @@ test("combined cutoff proves a payout and a refund without comparing slots acros
     "--review", files[0], "--evidence", files[1],
   ], { encoding: "utf8" });
   assert.deepEqual(JSON.parse(output), result);
+});
+
+test("cutoff CLI binds reconciled source balances to the payment evidence and receiving snapshot", async (t) => {
+  const { review, evidence } = paymentFixture();
+  const dir = await mkdtemp(join(tmpdir(), "qubit-balance-cutover-cli-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const source = { ledgerId: "10000000-0000-4000-8000-000000000001", checkpoint: "10000000-0000-4000-8000-000000000002" };
+  const receiver = {
+    ledgerId: "10000000-0000-4000-8000-000000000003", genesisHash: review.deposit.archive.genesisHash,
+    programId: key(70).toBase58(), configId: key(71).toBase58(), releaseSha256: "c".repeat(64),
+    assets: [{ mint: mint.toBase58(), decimals: 6 }],
+  };
+  const authorities = [generateKeyPairSync("ed25519"), generateKeyPairSync("ed25519")] as const;
+  const observer = (index: 0 | 1) => ({
+    name: `observer-${index}`,
+    signer: new PublicKey(authorities[index].publicKey.export({ type: "spki", format: "der" }).subarray(-32))
+      .toBase58(),
+  });
+  const owner = new PublicKey(observer(0).signer);
+  const fence = { deploymentId: "d".repeat(32), writerEpoch: "7", sourceReleaseSha256: "e".repeat(64) };
+  const inventoryReview: LegacySourceBalanceReview = {
+    ...fence, source, receiver, observers: [observer(0), observer(1)],
+    mintProfiles: [{ channelMint: channelMint.toBase58(), freezeAuthority: null,
+      permanentDelegate: null, treasuryOwner: other.toBase58() }],
+  };
+  const [config, bump] = PublicKey.findProgramAddressSync(
+    [Buffer.from("withdraw_config"), channelMint.toBuffer()], withdrawProgram,
+  );
+  const mintData = Buffer.alloc(82);
+  mintData.writeUInt32LE(1, 0);
+  mintData.set(mintAuthority.toBytes(), 4);
+  mintData.writeBigUInt64LE(58n, 36);
+  mintData.set([6, 1], 44);
+  const tokenData = Buffer.alloc(165);
+  tokenData.set(channelMint.toBytes());
+  tokenData.set(owner.toBytes(), 32);
+  tokenData.writeBigUInt64LE(58n, 64);
+  tokenData[108] = 1;
+  const configData = Buffer.alloc(90);
+  configData[0] = bump;
+  configData.set(other.toBytes(), 17);
+  configData.set(tokenAddress(other, channelMint, token).toBytes(), 49);
+  const row = (address: PublicKey, owner: PublicKey, data: Buffer) =>
+    ({ address: address.toBase58(), owner: owner.toBase58(), lamports: "1",
+      executable: false, data: data.toString("base64") });
+  const inventory: LegacySourceInventory = {
+    ...fence, genesisHash: review.channelArchive.genesisHash, tip: review.channelArchive.upper,
+    accounts: [row(channelMint, token, mintData), row(tokenAddress(owner, channelMint, token), token, tokenData),
+      row(config, withdrawProgram, configData)],
+  };
+  const attestations = inventoryReview.observers.map(({ name }, index) => ({
+    observer: name, signature: sign(null, Buffer.from(legacySourceInventoryMessage(inventory, name)),
+      authorities[index]!.privateKey).toString("base64"),
+  }));
+  const snapshot: Snapshot = {
+    format: "qubit-balance-snapshot-v2", source, receiver, createdAt: "2026-01-01T00:00:00.000Z",
+    balances: [{ mint: mint.toBase58(), owner: owner.toBase58(), available: "58" }],
+  };
+  const files = await Promise.all(Object.entries({
+    review, evidence, "inventory-review": inventoryReview,
+    "inventory-evidence": { inventory, attestations }, snapshot,
+  }).map(async ([flag, data]) => {
+    const file = join(dir, flag + ".json");
+    await writeFile(file, JSON.stringify(data), { mode: 0o600 });
+    return ["--" + flag, file];
+  }));
+  const args = ["build/src/check-legacy-deposit-cutover.js", "--withdrawals", ...files.flat()];
+  const result = JSON.parse(execFileSync(process.execPath, args, { encoding: "utf8" }));
+  assert.equal(result.paidWithdrawals, 1);
+  assert.deepEqual(result.balances.mints, [{ mint: mint.toBase58(), supply: "58", treasury: "0", owners: 1 }]);
+  assert.match(result.approvalMessage, /^Solana Qubit reconciled legacy balance cutover v1\n/);
+  assert.throws(() => execFileSync(process.execPath, args.slice(0, -2), { stdio: "pipe" }),
+    /requires both inventory files, --withdrawals and a v2 --snapshot/);
 });
 
 test("combined cutoff rejects missing, conflicting, and redirected withdrawal outcomes", () => {
