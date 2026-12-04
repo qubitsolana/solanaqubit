@@ -3,7 +3,7 @@ import { type Database, type Tx } from "../database.js";
 import { amount, digest, Fault } from "../domain.js";
 import { assertSolanaGenesis } from "../network.js";
 import { tokenAddress } from "../vault.js";
-import { corroborateMigrationTransaction } from "./migration-corroboration.js";
+import { corroborateMigrationTransaction, requireIndependentMigrationWitness } from "./migration-corroboration.js";
 import {
   captureMigrationCustodyBefore, migrationCustodyPlan, verifyMigrationCustodyTransfer,
   type MigrationCustodySnapshot,
@@ -145,14 +145,12 @@ function supportsStoredPlans(db: Database): boolean {
   return db.migrationVersions.includes(11);
 }
 
-function independentWitness<T>(db: Database, connection: T, witness?: T): T | undefined {
+function independentWitness<T extends object>(db: Database, connection: T, witness?: T): T | undefined {
   if (!db.migrationVersions.includes(12)) {
     if (witness) throw new Error("Migration corroboration requires rehearsal schema version 12.");
     return undefined;
   }
-  if (!witness || witness === connection)
-    throw new Error("An independent finalized RPC witness is required for this rehearsal.");
-  return witness;
+  return requireIndependentMigrationWitness(connection, witness);
 }
 
 function custodyRpc(connection: MigrationConnection): ExpiryConnection {
@@ -592,6 +590,16 @@ export async function readSettledSourceMigration(
   command: QuantumCommand,
   target: MigrationTarget,
 ): Promise<SettledSourceMigration | null> {
+  return (await readSettledSourceMigrationEvidence(db, config, command, target))?.debit ?? null;
+}
+
+/** Read the committed debit and its optional second observation in one ledger snapshot. */
+export async function readSettledSourceMigrationEvidence(
+  db: Database,
+  config: SuccessorReceiptRehearsal,
+  command: QuantumCommand,
+  target: MigrationTarget,
+): Promise<{ debit: SettledSourceMigration; corroboratedSlot: number | null } | null> {
   const binding = bindingFor(db, config);
   const plan = migrationPlan(binding, command, target);
   return db.atomic(async (tx) => {
@@ -604,7 +612,19 @@ export async function readSettledSourceMigration(
     if (!Number.isSafeInteger(hold.finalizedSlot) ||
         hold.finalizedSlot <= hold.observedAbsentSlot)
       throw new Error("The stored migration debit has an invalid finalized slot.");
-    return { ...hold, finalizedSlot: hold.finalizedSlot };
+    let corroboratedSlot: number | null = null;
+    if (db.migrationVersions.includes(12)) {
+      const { rows: [outcome] } = await tx.query<{ corroborated_slot: string | null }>(
+        "SELECT corroborated_slot FROM source_migration_outcomes WHERE receipt_address=$1", [hold.receiptAddress],
+      );
+      if (!outcome) throw new Error("The stored migration debit is missing its outcome.");
+      if (outcome.corroborated_slot !== null) {
+        corroboratedSlot = Number(outcome.corroborated_slot);
+        if (!Number.isSafeInteger(corroboratedSlot) || corroboratedSlot < hold.finalizedSlot)
+          throw new Error("The stored migration debit has an invalid corroborated slot.");
+      }
+    }
+    return { debit: { ...hold, finalizedSlot: hold.finalizedSlot }, corroboratedSlot };
   });
 }
 
