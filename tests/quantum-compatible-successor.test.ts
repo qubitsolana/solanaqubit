@@ -14,7 +14,7 @@ import {
   ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction,
   type GetMultipleAccountsConfig, type GetVersionedTransactionConfig, type TransactionResponse,
 } from "@solana/web3.js";
-import { Database } from "../src/database.js";
+import { Database, type Tx } from "../src/database.js";
 import { Ledger } from "../src/ledger.js";
 import { RecoveryKey, keyFingerprint, verifyQuantum } from "../src/quantum/crypto.js";
 import {
@@ -93,6 +93,43 @@ const recoveryCli = fileURLToPath(new URL("../src/quantum/resume-migration-cli.j
 const successorCli = fileURLToPath(new URL("../src/quantum/resume-successor-cli.js", import.meta.url));
 
 type RecordedTransaction = TransactionResponse & { version: "legacy" };
+
+async function expectMigrationCommitFault(
+  db: Database,
+  fault: "aborted" | "lost",
+  operation: () => Promise<unknown>,
+) {
+  const atomic = db.atomic.bind(db);
+  const lost = new Error("fixture lost the migration commit response");
+  let observedCommand: string | undefined;
+  db.atomic = (work, options) => {
+    if (!options?.requireCommitAcknowledgement) return atomic(work, options);
+    let restore: (() => void) | undefined;
+    return atomic(async (tx) => {
+      const result = await work(tx);
+      if (fault === "aborted") await assert.rejects(tx.query("SELECT 1 / 0"), { code: "22012" });
+      const query = tx.query;
+      restore = () => { tx.query = query; };
+      tx.query = function (this: Tx, ...args: unknown[]) {
+        const reply = Reflect.apply(query, this, args);
+        if (args[0] !== "COMMIT") return reply;
+        return Promise.resolve(reply).then((value: { command: string }) => {
+          observedCommand = value.command;
+          if (fault === "lost") throw lost;
+          return value;
+        });
+      } as typeof tx.query;
+      return result;
+    }, options).finally(() => restore?.());
+  };
+  try {
+    await assert.rejects(operation, fault === "aborted"
+      ? /database did not acknowledge the transaction commit/i : lost);
+    assert.equal(observedCommand, fault === "aborted" ? "ROLLBACK" : "COMMIT");
+  } finally {
+    db.atomic = atomic;
+  }
+}
 
 async function serveMigrationEvidence(
   t: TestContext,
@@ -556,11 +593,15 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
           const abandoned = signAttempt(1);
           const broadcast = signAttempt(2);
           assert.notEqual(abandoned.signature, broadcast.signature);
+          const stage = (bytes: Uint8Array) =>
+            recordSourceMigrationSubmission(sourceDb, deployment, f.bank, command, target, bytes, receivingWriterDb);
+          const broadcastStaged = async () => (await sourceDb.pool.query(
+            "SELECT 1 FROM source_migration_submission_attempts WHERE receipt_address=$1 AND signature=$2",
+            [hold.receiptAddress, broadcast.signature],
+          )).rowCount === 1;
           if (signingAdmission && receivingWriterDb && otherSuccessorDb) {
             const journal = (bytes: Uint8Array, receiver = receivingWriterDb, review = signingReview) =>
               recordSourceMigrationSigningAdmission(sourceDb, receiver, deployment, f.bank, command, target, review, bytes);
-            const stage = (bytes: Uint8Array) =>
-              recordSourceMigrationSubmission(sourceDb, deployment, f.bank, command, target, bytes, receivingWriterDb);
             assert.equal(await f.connection.getAccountInfo(operatorProof, "finalized"), null);
             await assert.rejects(stage(broadcast.raw), /exact durable signing admission/i);
             await assert.rejects(journal(broadcast.raw, otherSuccessorDb), /different receiving/i);
@@ -570,6 +611,12 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
             changed.data[0]! ^= 1;
             await assert.rejects(journal(signAttempt(2, changed).raw), /signed migration instruction differs/i);
             assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_signing_admissions")).rowCount, 0);
+
+            await expectMigrationCommitFault(sourceDb, "aborted", () => journal(broadcast.raw));
+            assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_signing_admissions")).rowCount, 0);
+            await expectMigrationCommitFault(sourceDb, "lost", () => journal(broadcast.raw));
+            assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_signing_admissions")).rowCount, 1);
+            assert.equal(await f.connection.getAccountInfo(operatorProof, "finalized"), null);
 
             const recorded = await journal(broadcast.raw);
             assert.equal(recorded.signature, broadcast.signature);
@@ -594,6 +641,8 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
             );
             assert.ok((await publishOperatorProof(publishingVault, recorded.message)).equals(operatorProof));
             await assert.rejects(stage(signAttempt(3).raw), /exact durable signing admission/i);
+            await expectMigrationCommitFault(sourceDb, "aborted", () => stage(broadcast.raw));
+            assert.equal(await broadcastStaged(), false);
           }
           const stagedDuringRead = await resumeSourceMigration(sourceDb, {
             ...sourceRpc,
@@ -610,6 +659,12 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
           }, hold.receiptAddress, 0, witnessRpc);
           assert.ok(stagedDuringRead?.state === "reserved");
           assert.equal(stagedDuringRead.reason, "awaiting_finality");
+          if (signingAdmission) {
+            await expectMigrationCommitFault(sourceDb, "lost", () => stage(broadcast.raw));
+            assert.equal(await broadcastStaged(), true);
+            await expectMigrationCommitFault(sourceDb, "aborted", () => stage(broadcast.raw));
+            assert.equal(await broadcastStaged(), true);
+          }
           for (const attempt of [abandoned, broadcast, abandoned]) {
             assert.equal(
               await recordSourceMigrationSubmission(

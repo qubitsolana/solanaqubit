@@ -579,7 +579,7 @@ export async function recordSourceMigrationSigningAdmission(
       receiptAddress: plan.receiptAddress, signature, wireHash, reference: record.reference, finalizedSlot,
       message: admission.message, operatorProof: admission.operatorProof,
     };
-  });
+  }, { requireCommitAcknowledgement: true });
 }
 
 async function assertAdmittedSubmission(tx: Tx, plan: Plan, signature: string, wireHash: string): Promise<void> {
@@ -696,9 +696,11 @@ export async function recordSourceMigrationSubmission(
     throw new Error("Recorded migration submissions require rehearsal schema version 10.");
   const plan = migrationPlan(binding, command, target);
   const fenced = db.migrationVersions.includes(19);
+  const admissionRequired = db.migrationVersions.includes(24);
+  const commitOptions = admissionRequired ? { requireCommitAcknowledgement: true } : undefined;
   const bytes = Uint8Array.from(signedTransaction);
   const signature = migrationSubmissionSignature(bytes);
-  const wireHash = db.migrationVersions.includes(24) ? migrationSubmissionHash(bytes) : undefined;
+  const wireHash = admissionRequired ? migrationSubmissionHash(bytes) : undefined;
   const existing = await db.atomic(async (tx) => {
     await lockAsset(tx, plan.command.asset);
     const baseline = requirePendingHold(await requireHold(tx, db, binding, plan), plan);
@@ -715,7 +717,8 @@ export async function recordSourceMigrationSubmission(
     if (fenced) await db.atomic(async (tx) => {
       await lockAsset(tx, plan.command.asset);
       requirePendingHold(await requireHold(tx, db, binding, plan), plan);
-    });
+      if (wireHash) await assertAdmittedSubmission(tx, plan, signature, wireHash);
+    }, commitOptions);
     return signature;
   }
 
@@ -729,6 +732,7 @@ export async function recordSourceMigrationSubmission(
   return db.atomic(async (tx) => {
     await lockAsset(tx, plan.command.asset);
     requirePendingHold(await requireHold(tx, db, binding, plan), plan);
+    if (wireHash) await assertAdmittedSubmission(tx, plan, signature, wireHash);
     if (writer) {
       await assertSuccessorWriter(tx, writer);
       await requireDurableSuccessorCommit(tx);
@@ -739,7 +743,7 @@ export async function recordSourceMigrationSubmission(
       [plan.receiptAddress, signature],
     );
     return signature;
-  });
+  }, commitOptions);
 }
 
 /** Debit a held amount only after independently reading the matching finalized receipt. */
