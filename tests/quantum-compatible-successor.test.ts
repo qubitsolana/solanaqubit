@@ -3,7 +3,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { address } from "@solana/kit";
-import { ComputeBudgetProgram, Keypair, PublicKey, type GetMultipleAccountsConfig } from "@solana/web3.js";
+import {
+  ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction,
+  type GetMultipleAccountsConfig, type GetVersionedTransactionConfig, type TransactionResponse,
+} from "@solana/web3.js";
 import { Database } from "../src/database.js";
 import { Ledger } from "../src/ledger.js";
 import { RecoveryKey, keyFingerprint } from "../src/quantum/crypto.js";
@@ -36,6 +39,7 @@ import {
 } from "../src/quantum/source-migration-rehearsal.js";
 import { pinSuccessorReceiptRehearsal, type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
 import { QuantumVault } from "../src/quantum/vault.js";
+import { encode58 } from "../src/vault.js";
 import { quantumFixture } from "./quantum-fixture.js";
 
 // This executable is the existing ML-DSA-44 vault compiled at a separate,
@@ -181,7 +185,7 @@ test(
       f.operatorRecord, command, f.sign(f.operator, command),
     );
     const suffix = randomBytes(6).toString("hex");
-    const sourceDb = new Database(DATABASE, `qubit_source_rehearsal_${suffix}`, [1, 2, 6, 7, 8]);
+    const sourceDb = new Database(DATABASE, `qubit_source_rehearsal_${suffix}`, [1, 2, 6, 7, 8, 9]);
     const successorDb = new Database(DATABASE, `qubit_successor_rehearsal_${suffix}`, [1, 2, 5]);
     t.after(async () => {
       try {
@@ -221,14 +225,56 @@ test(
       ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
       migrationInstruction(f.vault, command, ownerProof, operatorProof, target),
     ]);
-    await migrate();
-    const migrationCu = f.bank.computeUnits.at(-1);
-    const custody = await verifyMigrationCustodyTransfer(f.bank, deployment, command, target, before);
-    assert.ok(custody);
-    assert.equal(BigInt(before.source.atoms) - BigInt(custody.after.source.atoms), BigInt(amount));
-    assert.equal(BigInt(custody.after.successor.atoms) - BigInt(before.successor.atoms), BigInt(amount));
-    assert.equal(custody.receipt.amount, amount);
-    assert.equal(custody.receipt.targetHash, migrationTargetHash(target).toString("hex"));
+    // Capture the balances around the actual signed transaction in the local bank.
+    const records = new Map<string, TransactionResponse & { version: "legacy" }>();
+    const send = f.bank.sendRawTransaction.bind(f.bank);
+    const capture = t.mock.method(f.bank, "sendRawTransaction", async (raw: Buffer) => {
+      const tx = Transaction.from(raw);
+      const message = tx.compileMessage();
+      const balances = async () => (await f.bank.getMultipleAccountsInfo(message.accountKeys))
+        .map((account) => account?.lamports ?? 0);
+      const slot = Number(f.bank.svm.getClock().slot);
+      const preBalances = await balances();
+      const signature = await send(raw);
+      const postBalances = await balances();
+      const total = (values: number[]) => values.reduce((sum, value) => sum + value, 0);
+      records.set(signature, {
+        slot, version: "legacy",
+        transaction: { message, signatures: tx.signatures.map(({ signature }) => encode58(signature!)) },
+        meta: { err: null, fee: total(preBalances) - total(postBalances), preBalances, postBalances },
+      });
+      return signature;
+    });
+    const unrelatedLamports = 1_000;
+    const [migrationSignature, migrationCu, unrelatedSignature] = await (async () => {
+      try {
+        const signature = await migrate();
+        const computeUnits = f.bank.computeUnits.at(-1);
+        f.bank.svm.warpToSlot(f.bank.svm.getClock().slot + 1n);
+        const separate = await f.submit([SystemProgram.transfer({
+          fromPubkey: f.payer.publicKey,
+          toPubkey: successor.solPool(),
+          lamports: unrelatedLamports,
+        })]);
+        return [signature, computeUnits, separate] as const;
+      } finally {
+        capture.mock.restore();
+      }
+    })();
+    const migration = records.get(migrationSignature);
+    assert.ok(migration);
+    const receiptSlot = Number(f.bank.svm.getClock().slot);
+    await assert.rejects(
+      verifyMigrationCustodyTransfer(f.bank, deployment, command, target, before),
+      /Finalized custody deltas differ/,
+    );
+    const sourceRpc = {
+      ...f.bank,
+      async getTransaction(signature: string, options?: GetVersionedTransactionConfig) {
+        assert.equal(options?.commitment, "finalized");
+        return records.get(signature) ?? null;
+      },
+    };
     let creditReads = 0;
     const creditRpc = {
       getGenesisHash: f.bank.getGenesisHash,
@@ -238,10 +284,10 @@ test(
       ) {
         creditReads++;
         assert.equal(keys.length, 8);
-        assert.equal(keys.at(-1)?.toBase58(), custody.receipt.address);
+        assert.equal(keys.at(-1)?.toBase58(), hold.receiptAddress);
         assert.ok(options && typeof options === "object");
         assert.equal(options.commitment, "finalized");
-        assert.equal(options.minContextSlot, custody.after.finalizedSlot);
+        assert.equal(options.minContextSlot, receiptSlot);
         return f.bank.getMultipleAccountsInfoAndContext(keys);
       },
     };
@@ -252,21 +298,54 @@ test(
     assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
       privateAtoms: "0", reservedAtoms: "0",
     });
+    await assert.rejects(
+      settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, receiptSlot),
+      /migration transaction signature is required/,
+    );
+    assert.equal(
+      await settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, receiptSlot, encode58(randomBytes(64))),
+      null,
+    );
+    await assert.rejects(
+      settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, receiptSlot, unrelatedSignature),
+    );
+    assert.deepEqual(await sourceLedger.balance(f.policy, SOL_ASSET), {
+      privateAtoms: "3000000", reservedAtoms: amount,
+    });
     const debit = await settleSourceMigration(
-      sourceDb, deployment, f.bank, command, target, custody.after.finalizedSlot,
+      sourceDb, deployment, sourceRpc, command, target, receiptSlot, migrationSignature,
     );
     const { rows: [recorded] } = await sourceDb.pool.query(
-      `SELECT h.custody_baseline, o.custody_result FROM source_migration_holds h
+      `SELECT h.custody_baseline, o.custody_result, o.transaction_custody FROM source_migration_holds h
        JOIN source_migration_outcomes o USING (receipt_address) WHERE h.receipt_address=$1`,
       [hold.receiptAddress],
     );
-    assert.deepEqual(recorded, {
-      custody_baseline: before,
-      custody_result: custody.after,
+    assert.deepEqual(recorded.custody_baseline, before);
+    assert.equal(recorded.custody_result, null);
+    assert.equal(recorded.transaction_custody.signature, migrationSignature);
+    assert.equal(recorded.transaction_custody.transactionSlot, migration.slot);
+    assert.equal(recorded.transaction_custody.receiptSlot, receiptSlot);
+    assert.equal(recorded.transaction_custody.receiptAddress, hold.receiptAddress);
+    assert.deepEqual(recorded.transaction_custody.source, {
+      address: before.source.address,
+      beforeAtoms: before.source.atoms,
+      afterAtoms: (BigInt(before.source.atoms) - BigInt(amount)).toString(),
+    });
+    assert.deepEqual(recorded.transaction_custody.successor, {
+      address: before.successor.address,
+      beforeAtoms: before.successor.atoms,
+      afterAtoms: (BigInt(before.successor.atoms) + BigInt(amount)).toString(),
     });
     const resumedSource = new Database(DATABASE, sourceDb.schema, sourceDb.migrationVersions);
     const resumedSuccessor = new Database(DATABASE, successorDb.schema, successorDb.migrationVersions);
     t.after(() => Promise.all([resumedSource.close(), resumedSuccessor.close()]));
+    assert.deepEqual(await settleSourceMigration(
+      resumedSource, deployment, f.bank, command, target, receiptSlot, migrationSignature,
+    ), debit);
+    await assert.rejects(
+      settleSourceMigration(resumedSource, deployment, f.bank, command, target, receiptSlot, unrelatedSignature),
+      /retry signature differs/,
+    );
     await assert.rejects(creditReviewedMigrationSuccessor(
       resumedSource, resumedSuccessor, deployment, creditRpc, command, target,
       { ...review, operatorFingerprint: keyFingerprint(f.operator.publicKey) },
@@ -277,8 +356,8 @@ test(
     const credit = await creditReviewedMigrationSuccessor(
       resumedSource, resumedSuccessor, deployment, creditRpc, command, target, review,
     );
-    assert.equal(debit?.receiptAddress, custody.receipt.address);
-    assert.equal(credit?.receiptAddress, custody.receipt.address);
+    assert.equal(debit?.receiptAddress, hold.receiptAddress);
+    assert.equal(credit?.receiptAddress, hold.receiptAddress);
     assert.equal(credit?.successorPolicy, policy);
     assert.deepEqual(await creditReviewedMigrationSuccessor(
       resumedSource, resumedSuccessor, deployment, creditRpc, command, target, review,
@@ -329,7 +408,10 @@ test(
     const payoutCu = f.bank.computeUnits.at(-1);
     assert.equal((await f.connection.getAccountInfo(recipient))!.lamports, recipientBefore + Number(amount));
     assert.equal((await f.connection.getAccountInfo(successor.solPool()))!.lamports, poolBeforePayout - Number(amount));
-    assert.equal((await f.connection.getAccountInfo(successor.solPool()))!.lamports.toString(), before.successor.atoms);
+    assert.equal(
+      (await f.connection.getAccountInfo(successor.solPool()))!.lamports,
+      Number(before.successor.atoms) + unrelatedLamports,
+    );
     const receipt = await successor.receipt(successor.receiptAddress(payout.nonce, "out").toBase58());
     assert.equal(receipt.policy, policy);
     assert.equal(receipt.asset, SOL_ASSET);

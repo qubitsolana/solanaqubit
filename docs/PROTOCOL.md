@@ -50,7 +50,7 @@ Use a controlled fixture with no independent activity between snapshots. The acc
 
 The [cross-ledger rehearsal](../tests/quantum-migration-ledger-replay.test.ts) uses synthetic account observations and independent PostgreSQL schemas. It verifies that source settlement can survive a successor journal failure and a restart, and that both ledgers reconcile with the observed test vaults after replay. Production use requires a trustworthy custody observation and integrated controls for any unrelated vault activity.
 
-The [source program rehearsal](../tests/quantum-agility-migration.test.ts) runs the compiled vault in LiteSVM. It verifies custody changes and receipts emitted by the source program for SOL and classic SPL migrations. The successor program metadata in this fixture is synthetic. This checks source execution and custody reconciliation in simulation.
+The [source program rehearsal](../tests/quantum-agility-migration.test.ts) runs the compiled vault in LiteSVM. It verifies custody changes, receipts, and transaction evidence emitted by the source program for SOL and classic SPL migrations, including the recorded token transfer. The successor program metadata in this fixture is synthetic.
 
 ### Keep custody evidence through a restart
 
@@ -58,9 +58,15 @@ Apply `[1, 2, 6, 7, 8]` to a dedicated source rehearsal schema. `reserveSourceMi
 
 Version 8 preserves legacy rows for inspection. Rows without custody evidence cannot authorize settlement or a successor credit. An expired legacy hold can still be released when the finalized Clock and receipt absence support release. The two snapshots measure net changes in a controlled rehearsal. Offsetting movements or unrelated pool activity require separate transaction or custody records to reconcile.
 
+### Verify custody from a finalized transaction
+
+Apply `[1, 2, 6, 7, 8, 9]` to require transaction evidence for new debits in a source rehearsal. Reserve first and submit the reviewed migration by itself, with any compute budget instructions. Pass its signature as the final argument to `settleSourceMigration` after `minContextSlot`. The verifier uses the transaction's pre and post balances. A separate transfer that lands before or after the migration does not change that evidence.
+
+The verifier matches the signed legacy or v0 message to the reviewed instruction and checks the exact receipt and both consumed proofs in one finalized observation. For classic SPL it requires the recorded checked token transfer and exact decimal-string amounts. SOL custody amounts must be exact integers in the RPC response. Version 9 saves the signature, transaction and receipt slots, and per-pool amounts with the debit. A retry uses the original result and rechecks the finalized receipt. Use a trusted archival RPC for transaction metadata, including the addresses resolved from any v0 lookup tables. [Solana transaction metadata reference](https://solana.com/developers/docs/rpc/json-structures)
+
 ## Rehearse a withdrawal from a compatible successor
 
-The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. The source records version 8 custody evidence. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.
+The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. The source records version 9 transaction evidence even when a later transfer changes the successor pool. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.
 
 Before signing, `verifyReviewedMigrationSuccessor` checks the reviewed executable, domain, canonical vault, and both sealed key records in one finalized account read. Pin the owner fingerprint from the intended recovery key and the operator fingerprint from the separate operator review. A classic SPL vault must have no delegate or custom close authority.
 

@@ -1,8 +1,8 @@
 import { LiteSVM, FailedTransactionMetadata } from "litesvm";
 import { address, lamports, getTransactionDecoder } from "@solana/kit";
-import { PublicKey, Transaction } from "@solana/web3.js";
+import { PublicKey, Transaction, type VersionedTransactionResponse } from "@solana/web3.js";
 import { fileURLToPath } from "node:url";
-import { encode58 } from "../src/vault.js";
+import { encode58, TOKEN_PROGRAM } from "../src/vault.js";
 
 export function svmConnection(program: PublicKey, artifact = "zer0_vault.so") {
   const svm = new LiteSVM();
@@ -15,6 +15,8 @@ export function svmConnection(program: PublicKey, artifact = "zer0_vault.so") {
   const signatures = new Set<string>();
   const knownAccounts = new Set<string>([program.toBase58()]);
   let airdropCount = 0;
+  let captureNext = false;
+  let captured: VersionedTransactionResponse | null = null;
   const computeUnits: bigint[] = [];
   function account(key: PublicKey) {
     const value = svm.getAccount(address(key.toBase58()));
@@ -27,9 +29,34 @@ export function svmConnection(program: PublicKey, artifact = "zer0_vault.so") {
       rentEpoch: 0,
     };
   }
+  function balances(keys: PublicKey[]) {
+    const accounts = keys.map(account);
+    const lamports = accounts.map((value) => value?.lamports ?? 0);
+    const tokens = accounts.flatMap((value, accountIndex) => {
+      if (!value?.owner.equals(TOKEN_PROGRAM) || value.data.length !== 165 || value.data[108] !== 1)
+        return [];
+      const mint = new PublicKey(value.data.subarray(0, 32));
+      const mintAccount = account(mint);
+      if (!mintAccount?.owner.equals(TOKEN_PROGRAM) || mintAccount.data.length !== 82) return [];
+      return [{
+        accountIndex, mint: mint.toBase58(),
+        owner: new PublicKey(value.data.subarray(32, 64)).toBase58(),
+        programId: TOKEN_PROGRAM.toBase58(),
+        uiTokenAmount: {
+          amount: value.data.readBigUInt64LE(64).toString(), decimals: mintAccount.data[44]!,
+          uiAmount: null,
+        },
+      }];
+    });
+    return { lamports, tokens };
+  }
   return {
     svm,
     computeUnits,
+    captureNextTransaction() { captureNext = true; },
+    async getTransaction(signature: string) {
+      return captured?.transaction.signatures[0] === signature ? captured : null;
+    },
     expireBlockhash() {
       svm.expireBlockhash();
     },
@@ -123,8 +150,13 @@ export function svmConnection(program: PublicKey, artifact = "zer0_vault.so") {
       return 1;
     },
     async sendRawTransaction(raw: Buffer) {
-      for (const key of Transaction.from(raw).compileMessage().accountKeys)
+      const legacy = Transaction.from(raw);
+      const message = legacy.compileMessage();
+      for (const key of message.accountKeys)
         knownAccounts.add(key.toBase58());
+      const before = captureNext ? balances(message.accountKeys) : null;
+      const slot = Number(svm.getClock().slot);
+      captureNext = false;
       const transaction = getTransactionDecoder().decode(raw);
       const result = svm.sendTransaction(transaction);
       if (result instanceof FailedTransactionMetadata)
@@ -132,8 +164,32 @@ export function svmConnection(program: PublicKey, artifact = "zer0_vault.so") {
           `${String(result.err())}\n${result.meta().logs().join("\n")}`,
         );
       computeUnits.push(result.computeUnitsConsumed());
-      const signature = encode58(Transaction.from(raw).signature!);
+      const signature = encode58(legacy.signature!);
       signatures.add(signature);
+      if (before) {
+        const after = balances(message.accountKeys);
+        const innerInstructions = result.innerInstructions().map((entries, index) => ({
+          index,
+          instructions: entries.map((entry) => {
+            const instruction = entry.instruction();
+            return {
+              programIdIndex: instruction.programIdIndex(),
+              accounts: Array.from(instruction.accounts()), data: encode58(instruction.data()),
+            };
+          }),
+        }));
+        captured = {
+          slot, version: "legacy", transaction: {
+            message, signatures: legacy.signatures.map(({ signature }) => encode58(signature!)),
+          },
+          meta: {
+            err: null, fee: before.lamports.reduce((total, value) => total + value, 0) -
+              after.lamports.reduce((total, value) => total + value, 0),
+            preBalances: before.lamports, postBalances: after.lamports,
+            preTokenBalances: before.tokens, postTokenBalances: after.tokens, innerInstructions,
+          },
+        };
+      }
       return signature;
     },
     async getTokenAccountBalance(key: PublicKey) {

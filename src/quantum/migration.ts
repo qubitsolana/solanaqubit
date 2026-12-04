@@ -5,7 +5,7 @@ import {
   TransactionInstruction,
 } from "@solana/web3.js";
 import { MIGRATE, SOL_ASSET, type QuantumCommand } from "./messages.js";
-import { QuantumVault } from "./vault.js";
+import { type QuantumVault } from "./vault.js";
 import { discriminator, TOKEN_PROGRAM, tokenAddress } from "../vault.js";
 
 export type MigrationTarget = {
@@ -71,7 +71,7 @@ export function migrationTargetHash(target: MigrationTarget): Buffer {
   return hash(encodeMigrationTarget(target));
 }
 export function migrationInstruction(
-  vault: QuantumVault,
+  vault: Pick<QuantumVault, "payer" | "program" | "config" | "solPool" | "receiptAddress">,
   command: QuantumCommand,
   ownerProof: PublicKey,
   operatorProof: PublicKey,
