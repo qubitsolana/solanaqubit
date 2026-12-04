@@ -25,7 +25,7 @@ const schema = "test_pq_demo_" + randomBytes(5).toString("hex");
 const db = new Database(
   "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate",
   schema,
-  [1, 2, 3],
+  [1, 2, 3, 21],
 );
 await db.migrate();
 const service = new QuantumService(

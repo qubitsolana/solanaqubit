@@ -5,7 +5,7 @@ import { Keypair, Transaction } from "@solana/web3.js";
 import { Database } from "../database.js";
 import { RemoteQuantumSigner } from "./signer.js";
 import { QuantumVault, type SubmitQuantum } from "./vault.js";
-import { QuantumService } from "./service.js";
+import { QUANTUM_SCHEMA_VERSIONS, QuantumService } from "./service.js";
 import { createQuantumApplication } from "./server.js";
 import { QuantumWorker } from "./worker.js";
 import { QuantumSponsorBudget } from "./sponsor.js";
@@ -35,7 +35,7 @@ if (schema !== "zer0_quantum")
   throw new Error("The runtime must use its separate zer0_quantum schema.");
 const shutdown = new AbortController();
 function openDatabase() {
-  return new Database(required("ZER0_QUANTUM_DATABASE_URL"), schema, [1, 2, 3, 4], {
+  return new Database(required("ZER0_QUANTUM_DATABASE_URL"), schema, QUANTUM_SCHEMA_VERSIONS, {
     isolateQuantumLocks: true,
     onConnectionError: () => console.error("Quantum database connection dropped."),
   });

@@ -242,7 +242,7 @@ test("startup migrates a fresh database and serves health until a clean shutdown
   const db = new Pool({ connectionString: url.toString(), connectionTimeoutMillis: 5_000 });
   try {
     const { rows } = await db.query<{ version: number }>("SELECT version FROM zer0_quantum.schema_migrations ORDER BY version");
-    assert.deepEqual(rows.map(({ version }) => version), [1, 2, 3, 4]);
+    assert.deepEqual(rows.map(({ version }) => version), [1, 2, 3, 4, 21]);
   } finally {
     await db.end();
   }

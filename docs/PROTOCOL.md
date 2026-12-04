@@ -20,6 +20,19 @@ Legacy wire labels inside message, backup, and program formats are compatibility
 
 The operator manages the ledger and relays transactions. The availability and security of the underlying Solana network and supported token issuers remain part of the custody model.
 
+## Check an interrupted protected payment
+
+When `/v3/config` reports `paymentStatusVersion: 1`, keep the reviewed intent ID before attempting execution. After an interrupted response or a reload, unlock the same protected account and send that ID to `POST /v3/intents/status`. The lookup uses the current session and does not request another signature or execute a payment.
+
+- `recorded` includes the exact operation. It can still be pending if it is a public payout.
+- `open` means the approval can still execute. A delayed request can still land.
+- `expired` means the approval is sealed and cannot execute.
+- `revoked` means recovery advanced the account epoch before the approval was recorded.
+
+The status response identifies the current protected account and epoch. A recovery key for the same protected account can still check a recorded payment. A missing result or service error leaves the payment unverified. Keep the original intent ID until its outcome is known.
+
+Migration 21 adds the expiry seal to the protected schema. Status checks and execution use the database clock and the same account lock. The seal commits before expiry is reported and prevents a delayed or older runtime from recording that intent later.
+
 ## Verify a vault migration receipt
 
 The [receipt reader](../src/quantum/migration-receipt.ts) takes a pinned source deployment and a previously reviewed migration command and target. It derives the source receipt address and the expected successor SOL pool or SPL token account. It then compares the finalized program-owned receipt with the entire expected payload. A missing receipt returns no evidence. A different cluster, stale context, ordinary payout receipt, or changed amount or destination fails verification. Use an independently verified source deployment and corroborate finalized state across RPC providers before crediting funds.
