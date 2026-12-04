@@ -14,8 +14,8 @@ import { tokenAddress, TOKEN_PROGRAM } from "../src/vault.js";
 import { serviceFixture } from "./quantum-service-support.js";
 import { signed } from "./support.js";
 
-async function quantumHttpFixture(t: TestContext, assets?: QuantumAsset[]) {
-  const f = await serviceFixture(undefined, assets);
+async function quantumHttpFixture(t: TestContext, assets?: QuantumAsset[], versions?: readonly number[]) {
+  const f = await serviceFixture(versions, assets);
   t.after(() => f.close());
   const server = createQuantumApplication(f.service, "http://localhost:3000");
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -410,6 +410,80 @@ test("protected SPL payouts require a live canonical receiving account before re
   logOutAfterLookup = true;
   assert.equal((await execute(interrupted)).status, 401);
   assert.equal((await f.db.pool.query("SELECT id FROM operations WHERE id=$1", [interrupted.id])).rowCount, 0);
+});
+
+test("legacy protected schema supports SOL and applies SPL preflight without an expiry seal", async (t) => {
+  const mint = Keypair.generate().publicKey;
+  const { f, request } = await quantumHttpFixture(t, [
+    { mint: SOL_ASSET, symbol: "SOL", decimals: 9 },
+    { mint: mint.toBase58(), symbol: "FIXTURE", decimals: 6 },
+  ], [1, 2, 3]);
+  const payer = await f.enroll();
+  const recipient = await f.enroll();
+  t.after(() => { payer.key.destroy(); recipient.key.destroy(); });
+  assert.deepEqual((await f.db.pool.query("SELECT version FROM schema_migrations ORDER BY version")).rows,
+    [1, 2, 3].map(version => ({ version })));
+  const config = await request("/v3/config");
+  assert.equal(config.body.paymentStatusVersion, undefined);
+  assert.equal(config.body.paymentHistoryVersion, undefined);
+  await f.credit(payer.policy);
+  const depositId = "fixture:legacy-spl-payout";
+  await f.service.ledger.deposit({
+    id: depositId, owner: payer.policy, recipient: payer.policy, mint: mint.toBase58(), amount: "1000",
+  }, depositId);
+
+  const owner = new PublicKey(recipient.wallet);
+  const active = classicReceivingAccount(owner, mint);
+  let tokenAccount: AccountInfo<Buffer> | null = active;
+  let lookups = 0;
+  f.rail.connection.getMultipleAccountsInfoAndContext = async (keys) => {
+    lookups++;
+    assert.deepEqual(keys, [owner, tokenAddress(owner, mint)]);
+    return { context: { slot: 101 }, value: [null, tokenAccount] };
+  };
+  const prepare = async (action: "send" | "withdraw", asset: string) => {
+    const reply = await request("/v3/intents", {
+      action, asset, recipient: action === "send" ? recipient.policy : recipient.wallet, amountAtoms: "100",
+    }, payer.token);
+    assert.equal(reply.status, 200);
+    return {
+      id: reply.body.id as string,
+      signature: Buffer.from(payer.key.sign(Buffer.from(reply.body.message, "base64"))).toString("base64"),
+    };
+  };
+  const execute = (approval: Awaited<ReturnType<typeof prepare>>) =>
+    request("/v3/intents/execute", approval, payer.token);
+
+  const sent = await execute(await prepare("send", SOL_ASSET));
+  assert.equal(sent.status, 200);
+  assert.equal(sent.body.operation.status, "confirmed");
+  const sol = await execute(await prepare("withdraw", SOL_ASSET));
+  assert.equal(sol.status, 200);
+  assert.equal(sol.body.operation.status, "pending");
+  assert.equal(lookups, 0);
+  assert.deepEqual(await f.service.ledger.balance(payer.policy, SOL_ASSET), { privateAtoms: "800", reservedAtoms: "100" });
+
+  const plan = await prepare("withdraw", mint.toBase58());
+  tokenAccount = null;
+  assert.equal((await execute(plan)).body.code, "receiving_account_missing");
+  assert.deepEqual(await f.service.ledger.balance(payer.policy, mint.toBase58()), { privateAtoms: "1000", reservedAtoms: "0" });
+  tokenAccount = active;
+  const queued = await execute(plan);
+  assert.equal(queued.status, 200);
+  assert.equal(queued.body.operation.status, "pending");
+  assert.equal(lookups, 3);
+  tokenAccount = null;
+  assert.deepEqual(await execute(plan), queued);
+  assert.equal(lookups, 3);
+  assert.deepEqual(await f.service.ledger.balance(payer.policy, mint.toBase58()), { privateAtoms: "900", reservedAtoms: "100" });
+
+  tokenAccount = active;
+  const expired = await prepare("withdraw", mint.toBase58());
+  await f.db.pool.query("UPDATE quantum_intents SET expires_at=now()-interval '1 second' WHERE id=$1", [expired.id]);
+  assert.equal((await execute(expired)).body.code, "expired_intent");
+  assert.equal(lookups, 4);
+  assert.equal((await request("/v3/intents/status", { id: expired.id }, payer.token)).status, 404);
+  assert.equal((await f.db.pool.query("SELECT id FROM payout_jobs")).rowCount, 2);
 });
 
 test("protected send validates recipients before preparing approval and preserves public payout", async (t) => {

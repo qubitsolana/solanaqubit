@@ -48,6 +48,7 @@ type PaymentIntent = PaymentIntentDetails & {
   operation_id: string | null;
   has_operation: boolean;
   closed_at: Date | null;
+  expired: boolean;
 };
 type PaymentStatus = { id: string; policy: string; wallet: string; epoch: string } & (
   | { state: "open" | "expired" | "revoked" }
@@ -169,6 +170,9 @@ function matchesFinalizedPlan(
 
 export class QuantumService {
   readonly ledger: Ledger;
+  private get canSealPaymentExpiry(): boolean {
+    return this.db.migrationVersions.includes(21);
+  }
   constructor(
     readonly db: Database,
     readonly vault: QuantumRail,
@@ -210,7 +214,7 @@ export class QuantumService {
       enabled: true,
       stage: this.network === "mainnet-beta" ? "live" : "candidate",
       protocolVersion: 1 as const,
-      ...(this.db.migrationVersions.includes(21)
+      ...(this.canSealPaymentExpiry
         ? { paymentStatusVersion: 1 as const, paymentHistoryVersion: 1 as const }
         : {}),
       depositStatusVersion: 1 as const,
@@ -844,8 +848,10 @@ export class QuantumService {
     };
   }
   private async lockedIntent(tx: Tx, id: string, policy: string): Promise<PaymentIntent | undefined> {
+    const closure = this.canSealPaymentExpiry ? "i.closed_at" : "NULL::timestamptz AS closed_at";
     const { rows: [intent] } = await tx.query<PaymentIntent>(
-      `SELECT i.id,i.policy,i.epoch,i.action,i.payload,i.message,i.consumed_at,i.operation_id,i.closed_at,
+      `SELECT i.id,i.policy,i.epoch,i.action,i.payload,i.message,i.consumed_at,i.operation_id,${closure},
+              i.expires_at<=clock_timestamp() AS expired,
               EXISTS (SELECT 1 FROM operations o WHERE o.id=i.id::text) AS has_operation
          FROM quantum_intents i WHERE i.id=$1 AND i.policy=$2 FOR UPDATE`,
       [id, policy],
@@ -853,6 +859,7 @@ export class QuantumService {
     return intent;
   }
   private async sealExpiredIntent(tx: Tx, intent: PaymentIntent): Promise<boolean> {
+    if (!this.canSealPaymentExpiry) return intent.expired;
     if (intent.closed_at !== null) return true;
     const closed = await tx.query(
       `WITH observation AS MATERIALIZED (SELECT clock_timestamp() AS observed_at)
@@ -864,6 +871,8 @@ export class QuantumService {
     return closed.rowCount === 1;
   }
   async paymentStatus(token: unknown, intentId: unknown): Promise<PaymentStatus> {
+    if (!this.canSealPaymentExpiry)
+      throw new Fault("not_found", "Route not found.", 404);
     const id = paymentIntentId(intentId);
     const { policy } = await this.session(token);
     return this.lock(policy, async () => {
@@ -887,13 +896,14 @@ export class QuantumService {
     });
   }
   private async preflightNewSplPayout(current: QuantumSession, id: string, signature: Buffer) {
+    const open = this.canSealPaymentExpiry ? "AND closed_at IS NULL" : "";
     const { rows: [intent] } = await this.db.pool.query<{
       payload: Pick<StoredCommand, "asset" | "destination">;
       message: Buffer;
     }>(
       `SELECT payload,message FROM quantum_intents
         WHERE id=$1 AND policy=$2 AND epoch=$3 AND action='withdraw' AND payload->>'asset'<>$4
-          AND consumed_at IS NULL AND operation_id IS NULL AND closed_at IS NULL
+          AND consumed_at IS NULL AND operation_id IS NULL ${open}
           AND expires_at>clock_timestamp()
           AND NOT EXISTS (SELECT 1 FROM operations WHERE operations.id=quantum_intents.id::text)`,
       [id, current.policy, current.epoch, SOL_ASSET],
