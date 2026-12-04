@@ -78,6 +78,17 @@ Schema version 11 saves the exact reviewed command and successor commitment with
 
 An already recorded debit or expiry can be read without an RPC request. A successful finalized transaction with a missing required receipt is inconsistent evidence and keeps the funds reserved. Release still requires the finalized Clock and receipt absence in the same bank. Holds created before version 11 can use the original explicit plan after upgrading.
 
+### Run recovery from a new process
+
+Set `DATABASE_URL` to the isolated rehearsal ledger and `MIGRATION_RPC_URL` to its Solana RPC. Use the name of its existing version 11 schema and the receipt address.
+
+```sh
+npm run build
+npm run --silent quantum:resume-migration -- --schema "$REHEARSAL_SCHEMA" --receipt "$MIGRATION_RECEIPT"
+```
+
+The command returns one JSON object with state `reserved`, `debited`, `expired`, or `not_found`. Add `--min-context-slot` to require that floor on new evidence reads. Exit code `2` means invalid inputs or configuration. Exit code `1` means recovery could not confirm an outcome. Retry using the same receipt address. The command uses the existing ledger and recorded attempts.
+
 ## Rehearse a withdrawal from a compatible successor
 
 The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. The source records version 9 transaction evidence even when a later transfer changes the successor pool. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.

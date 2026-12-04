@@ -11,6 +11,7 @@
     "test": "npm run build && node --test build/tests/*.test.js",
     "test:rpc": "npm run build && node --test build/integration/*.test.js",
     "quantum:demo": "npm run build && node scripts/quantum-demo.mjs",
+    "quantum:resume-migration": "node build/src/quantum/resume-migration-cli.js",
     "quantum:start": "node build/src/quantum/cli.js",
     "start": "node build/src/cli.js serve",
     "migrate": "node build/src/cli.js migrate",
