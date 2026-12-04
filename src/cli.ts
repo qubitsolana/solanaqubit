@@ -16,7 +16,7 @@ import { reconcileCustody } from "./reconciliation.js";
 import { assertSolanaGenesis } from "./network.js";
 import type { LegacyPaymentMigrationReview } from "./legacy-payment-migration.js";
 import { legacyReceiverDepositsPaused } from "./legacy-receiving-custody.js";
-import { assertLegacyPaymentRuntimeBinding, LEGACY_PAYMENT_MIGRATION_VERSIONS } from "./migration.js";
+import { assertLegacyPaymentRuntimeBinding, assertNativePaymentRuntime, LEGACY_PAYMENT_MIGRATION_VERSIONS } from "./migration.js";
 
 function required(key: string): string {
   const value =
@@ -45,6 +45,7 @@ if (action === "migrate" && legacyReview)
   throw new Error("Use the separate review and import commands for the legacy receiving schema.");
 const db = new Database(required("DATABASE_URL"), legacyReview ? legacySchema : undefined,
   legacyReview ? LEGACY_PAYMENT_MIGRATION_VERSIONS : undefined);
+if (!legacyReview) await assertNativePaymentRuntime(db);
 if (action === "migrate") {
   await db.migrate();
   await db.close();
@@ -86,7 +87,7 @@ if (action === "migrate") {
       required("VAULT_SIGNER_KEY"),
       required("VAULT_TOKEN_FILE"),
     );
-    const worker = new SettlementWorker(db, ledger, vault, signer);
+    const worker = new SettlementWorker(db, ledger, vault, signer, Boolean(legacyReview));
     const observer = new DepositObserver(db, ledger, vault);
     const components = legacyReview ? ["observer", "settlement", "reconciliation", "deposit_admission"]
       : ["observer", "settlement", "reconciliation"];

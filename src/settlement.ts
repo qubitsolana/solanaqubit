@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Database } from "./database.js";
-import { Ledger } from "./ledger.js";
+import { Ledger, lockLedgerMode } from "./ledger.js";
 import { Fault } from "./domain.js";
 import type { MessageSigner, PayoutRequest, PreparedPayout } from "./vault.js";
 
@@ -24,10 +24,13 @@ export class SettlementWorker {
     readonly ledger: Ledger,
     readonly rail: SettlementRail,
     readonly signer: MessageSigner,
+    readonly requireServing = false,
   ) {}
   async tick(): Promise<boolean> {
     const lease = randomUUID();
     const job = await this.db.atomic(async (tx) => {
+      if (this.requireServing && (await lockLedgerMode(tx)) !== "serving")
+        return null;
       const r = await tx.query(
         "SELECT p.*,o.mint,o.recipient,o.amount FROM payout_jobs p JOIN operations o USING(id) WHERE p.phase IN ('reserved','prepared','submitted') AND (p.lease_until IS NULL OR p.lease_until<now()) ORDER BY p.updated_at LIMIT 1 FOR UPDATE OF p SKIP LOCKED",
       );
@@ -76,6 +79,8 @@ export class SettlementWorker {
       } else {
         prepared = await this.rail.prepare(request, this.signer);
         const saved = await this.db.atomic(async (tx) => {
+          if (this.requireServing && (await lockLedgerMode(tx)) !== "serving")
+            return false;
           const update = await tx.query(
             "UPDATE payout_jobs SET phase='prepared',signed_transaction=$3,signature=$4,last_valid_height=$5,updated_at=now() WHERE id=$1 AND lease_owner=$2 AND lease_until>now() AND phase='reserved'",
             [
@@ -96,9 +101,24 @@ export class SettlementWorker {
                 prepared.lastValidHeight,
               ],
             );
-          return update;
+          return Boolean(update.rowCount);
         });
-        if (!saved.rowCount) return true;
+        if (!saved) return true;
+      }
+      if (this.requireServing) {
+        // Commit admission before calling the RPC. A freeze gates later admissions.
+        const admitted = await this.db.atomic(async (tx) => {
+          if ((await lockLedgerMode(tx)) !== "serving") return false;
+          const eligible = await tx.query(
+            `SELECT 1 FROM payout_jobs
+             WHERE id=$1 AND lease_owner=$2 AND lease_until>clock_timestamp()
+               AND phase IN ('prepared','submitted') AND signed_transaction=$3 AND signature=$4
+             FOR UPDATE`,
+            [job.id, lease, prepared.encoded, prepared.signature],
+          );
+          return Boolean(eligible.rowCount);
+        });
+        if (!admitted) return true;
       }
       const signature = await this.rail.broadcast(prepared.encoded);
       if (signature !== prepared.signature)
