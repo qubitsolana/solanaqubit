@@ -115,6 +115,22 @@ node build/src/check-legacy-deposit-cutover.js --withdrawals \
 
 For each classic SPL Token escrow mint, the check compares opening custody plus verified net deposits minus finalized payout debits with closing custody and frozen private supply, including treasury holdings. Refunded burns contribute zero. The approval message binds both escrow banks, verified payments and frozen balances to the exact receiving snapshot. This compares custody endpoints and reviewed payment flows. Verify any separately routed escrow activity, the actual custody transfer and the receiving vault independently before importing or activating.
 
+### Stage a custody-verified receiving import
+
+The legacy receiving schema adds migration 017 to the ordinary payment migration schema. Start with a separate unused isolated schema on migration 016 and register its exact mint list. Use `readMigrationReceiver` to read its identity against the reviewed deployment manifest. Pin the final review to that identity and the frozen source checkpoint.
+
+Store the reviewed payment, source inventory, escrow, transfer, source program and receiving vault in a `LegacyPaymentMigrationReview`. Collect the corresponding `LegacyPaymentMigrationEvidence` from the two archived chains and the signed bank observations. The two public archive witnesses must cover the full transfer interval after the escrow cutoff. For each positive classic SPL mint they must show one successful transaction that keeps deposits blocked, releases the exact liability to the canonical receiver token account, and restores the withdrawal block within the same transaction.
+
+Use the same finalized escrow cutoff bank for the opening receiving observation. Include the raw mint and both custody token accounts for every approved mint, the source and receiver Program and ProgramData accounts, the paused receiving configuration and its mint policies. The receiver starts empty and ends exactly backed. The source ends empty for those mints. Sign the exact opening and closing observations with both approved observers after verifying their provenance and the reviewed program artifacts.
+
+```sh
+node build/src/legacy-payment-migration-cli.js check --review review.json --evidence evidence.json --snapshot snapshot.json
+node build/src/legacy-payment-migration-cli.js pin --review review.json --schema receiving_schema
+node build/src/legacy-payment-migration-cli.js apply --review review.json --evidence evidence.json --snapshot snapshot.json --approval approval.txt --schema receiving_schema
+```
+
+`check` emits the exact message for the approved signer. Store the detached signature in `approval.txt`. Set `DATABASE_URL` or `DATABASE_URL_FILE` for the pinned receiving database. Set `TREASURY_WALLET` to its reviewed treasury for `apply`. The importer rechecks the archives, account observations and signature, then commits the balances and receipts in one transaction. An exact retry returns the existing migration ID. The receiving ledger stays frozen until a separate activation check verifies current custody and writer isolation.
+
 ## Local verification
 
 Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.

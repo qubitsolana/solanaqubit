@@ -19,6 +19,16 @@ import {
   legacyEscrowCustodyObservationMessage,
 } from "../src/legacy-escrow-custody.js";
 import {
+  type LegacyPaymentMigrationEvidence,
+  type LegacyPaymentMigrationReview,
+  verifyLegacyPaymentMigration,
+} from "../src/legacy-payment-migration.js";
+import {
+  type LegacyReceivingCustodyBinding,
+  type LegacyReceivingCustodyEvidence,
+  legacyReceivingCustodyObservationMessage,
+} from "../src/legacy-receiving-custody.js";
+import {
   type LegacySourceBalanceReview,
   type LegacySourceInventory,
   legacySourceInventoryMessage,
@@ -29,7 +39,16 @@ import {
   type LegacyWithdrawalCutoverReview,
   verifyLegacyWithdrawalCutover,
 } from "../src/legacy-withdrawal-cutover.js";
-import type { Snapshot } from "../src/migration.js";
+import {
+  importLegacyCustodyApproved,
+  PAYMENT_MIGRATION_VERSIONS,
+  readMigrationReceiver,
+  type MigrationReceiver,
+  type Snapshot,
+} from "../src/migration.js";
+import { addLegacyTransferFixture } from "./legacy-custody-transfer-fixture.js";
+import { syntheticLegacyEscrowProgram, syntheticReceivingVault } from "./legacy-receiving-vault-fixture.js";
+import { fixture as databaseFixture } from "./support.js";
 
 const key = (byte: number) => new PublicKey(Buffer.alloc(32, byte));
 const signature = (byte: number) => encode58(Buffer.alloc(64, byte));
@@ -439,12 +458,10 @@ test("combined cutoff proves a payout and a refund without comparing slots acros
   assert.deepEqual(JSON.parse(output), result);
 });
 
-test("cutoff CLI binds reconciled source balances and custody to the payment evidence and receiving snapshot", async (t) => {
+function balanceFixture(receiverOverride?: MigrationReceiver) {
   const { review, evidence } = paymentFixture();
-  const dir = await mkdtemp(join(tmpdir(), "qubit-balance-cutover-cli-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const source = { ledgerId: "10000000-0000-4000-8000-000000000001", checkpoint: "10000000-0000-4000-8000-000000000002" };
-  const receiver = {
+  const receiver = receiverOverride ?? {
     ledgerId: "10000000-0000-4000-8000-000000000003", genesisHash: review.deposit.archive.genesisHash,
     programId: key(70).toBase58(), configId: key(71).toBase58(), releaseSha256: "c".repeat(64),
     assets: [{ mint: mint.toBase58(), decimals: 6 }],
@@ -495,6 +512,42 @@ test("cutoff CLI binds reconciled source balances and custody to the payment evi
     format: "qubit-balance-snapshot-v2", source, receiver, createdAt: "2026-01-01T00:00:00.000Z",
     balances: [{ mint: mint.toBase58(), owner: owner.toBase58(), available: "58" }],
   };
+  const custodyReview: LegacyEscrowCustodyReview = {
+    observers: inventoryReview.observers,
+    mints: [{ mint: mint.toBase58(), freezeAuthority: null, openingSupplyAtoms: "0" }],
+  };
+  const observe = (message: (name: string) => string) => custodyReview.observers.map(({ name }, index) => ({
+    observer: name, signature: sign(null, Buffer.from(message(name)), authorities[index]!.privateKey).toString("base64"),
+  }));
+  function vaultHolding(owner: PublicKey, atoms: bigint) {
+    const data = Buffer.alloc(165);
+    data.set(mint.toBytes());
+    data.set(owner.toBytes(), 32);
+    data.writeBigUInt64LE(atoms, 64);
+    data[108] = 1;
+    return row(tokenAddress(owner, mint, token), token, data);
+  }
+  function escrowBank(tip: LegacyEscrowCustodyEvidence["opening"]["tip"], atoms: bigint) {
+    return { tip, genesisHash: review.deposit.archive.genesisHash,
+      accounts: [row(mint, token, mintData), vaultHolding(instance, atoms)] };
+  }
+  function custodyEvidence(atoms: bigint): LegacyEscrowCustodyEvidence {
+    const banks = { opening: escrowBank(review.deposit.archive.lower, 0n), closing: escrowBank(review.escrowThrough, atoms) };
+    return { ...banks, attestations: observe((name) => legacyEscrowCustodyObservationMessage(
+      review, custodyReview, banks, name,
+    )) };
+  }
+  return {
+    review, evidence, owner, snapshot, inventoryReview, inventory, attestations, custodyReview,
+    escrowBank, vaultHolding, custodyEvidence, observe,
+    approve: (message: string) => sign(null, Buffer.from(message), authorities[0].privateKey).toString("base64"),
+  };
+}
+
+test("cutoff CLI binds reconciled source balances and custody to the payment evidence and receiving snapshot", async (t) => {
+  const { review, evidence, inventoryReview, inventory, attestations, snapshot, custodyReview, custodyEvidence } = balanceFixture();
+  const dir = await mkdtemp(join(tmpdir(), "qubit-balance-cutover-cli-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
   const files = await Promise.all(Object.entries({
     review, evidence, "inventory-review": inventoryReview,
     "inventory-evidence": { inventory, attestations }, snapshot,
@@ -512,27 +565,6 @@ test("cutoff CLI binds reconciled source balances and custody to the payment evi
     /requires both inventory files, --withdrawals and a v2 --snapshot/);
 
   recordDepositAfterPrivateOpening(review, evidence);
-  const custodyReview: LegacyEscrowCustodyReview = {
-    observers: inventoryReview.observers,
-    mints: [{ mint: mint.toBase58(), freezeAuthority: null, openingSupplyAtoms: "0" }],
-  };
-  function escrowBank(tip: LegacyEscrowCustodyEvidence["opening"]["tip"], atoms: bigint) {
-    const escrowData = Buffer.alloc(165);
-    escrowData.set(mint.toBytes());
-    escrowData.set(instance.toBytes(), 32);
-    escrowData.writeBigUInt64LE(atoms, 64);
-    escrowData[108] = 1;
-    return { tip, genesisHash: review.deposit.archive.genesisHash,
-      accounts: [row(mint, token, mintData), row(tokenAddress(instance, mint, token), token, escrowData)] };
-  }
-  function custodyEvidence(atoms: bigint): LegacyEscrowCustodyEvidence {
-    const banks = { opening: escrowBank(review.deposit.archive.lower, 0n), closing: escrowBank(review.escrowThrough, atoms) };
-    return { ...banks, attestations: custodyReview.observers.map(({ name }, index) => ({
-      observer: name, signature: sign(null, Buffer.from(legacyEscrowCustodyObservationMessage(
-        review, custodyReview, banks, name,
-      )), authorities[index]!.privateKey).toString("base64"),
-    })) };
-  }
   const custodyReviewFile = join(dir, "custody-review.json");
   const custodyEvidenceFile = join(dir, "custody-evidence.json");
   const custodyArgs = [...args, "--custody-review", custodyReviewFile, "--custody-evidence", custodyEvidenceFile];
@@ -581,6 +613,111 @@ test("combined cutoff rejects missing, conflicting, and redirected withdrawal ou
     archive.blocks[1]!.transactions.splice(1, 0, escrowRelease(20n, 42n, signature(56)));
   f.review.releasePauses[0]!.pause.transactionIndex = 2;
   assert.throws(() => verifyLegacyWithdrawalCutover(f.review, f.evidence), /both a finalized payout and refund/);
+});
+
+test("legacy receiving CLI checks both custody proofs and imports exact signed wallet balances once", async (t) => {
+  const db = await databaseFixture(PAYMENT_MIGRATION_VERSIONS);
+  t.after(() => db.close());
+  const mintId = mint.toBase58();
+  await db.db.pool.query("DELETE FROM assets");
+  await db.ledger.addAsset(mintId, "TEST", 6);
+  const vault = syntheticReceivingVault();
+  const sourceProgram = syntheticLegacyEscrowProgram(program.toBase58());
+  const receiver = await readMigrationReceiver(db.db, {
+    genesisHash: key(24).toBase58(), programId: vault.programId, configId: vault.configId,
+    releaseSha256: vault.releaseSha256, assets: [{ mint: mintId, decimals: 6 }],
+  });
+  const f = balanceFixture(receiver);
+  f.review.deposit.escrow.releaseSha256 = sourceProgram.releaseSha256;
+  recordDepositAfterPrivateOpening(f.review, f.evidence);
+  const liabilities = [{ mint: mintId, openingAtoms: "0", closingAtoms: "58", depositedAtoms: "98", paidAtoms: "40" }];
+  const transfer = addLegacyTransferFixture(f.review, receiver, { mints: liabilities, custodySha256: "e".repeat(64) });
+  const plan: LegacyPaymentMigrationReview = {
+    approver: f.owner.toBase58(), payment: f.review, source: f.inventoryReview,
+    custody: f.custodyReview, transfer: transfer.review, receivingVault: vault.vaultReview,
+    sourceProgram: sourceProgram.sourceProgramReview,
+  };
+  const binding: LegacyReceivingCustodyBinding = {
+    payment: f.review, receiver, through: transfer.review.through, custodyReview: f.custodyReview,
+    liabilities, vaultReview: vault.vaultReview, sourceProgramReview: sourceProgram.sourceProgramReview,
+  };
+  const receiverKey = new PublicKey(receiver.configId);
+  function receivingEvidence(closingPublicMintSupply?: bigint, openingMintLamports = "1"): LegacyReceivingCustodyEvidence {
+    const opening = f.escrowBank(f.review.escrowThrough, 58n);
+    const closing = f.escrowBank(transfer.review.through, 0n);
+    opening.accounts[0]!.lamports = openingMintLamports;
+    opening.accounts.push(f.vaultHolding(receiverKey, 0n), ...vault.accounts([mintId]), ...sourceProgram.accounts());
+    closing.accounts.push(f.vaultHolding(receiverKey, 58n), ...vault.accounts([mintId]), ...sourceProgram.accounts());
+    if (closingPublicMintSupply !== undefined) {
+      const mintRow = closing.accounts[0]!;
+      const data = Buffer.from(mintRow.data, "base64");
+      data.writeBigUInt64LE(closingPublicMintSupply, 36);
+      mintRow.data = data.toString("base64");
+    }
+    const banks = { opening, closing };
+    return { ...banks, attestations: f.observe((name) => legacyReceivingCustodyObservationMessage(binding, banks, name)) };
+  }
+  const evidence: LegacyPaymentMigrationEvidence = {
+    payment: f.evidence, source: { inventory: f.inventory, attestations: f.attestations },
+    custody: f.custodyEvidence(58n), transfer: transfer.evidence, receivingVault: receivingEvidence(),
+  };
+  const dir = await mkdtemp(join(tmpdir(), "qubit-legacy-receiving-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const reviewPath = join(dir, "review.json");
+  const evidencePath = join(dir, "evidence.json");
+  const snapshotPath = join(dir, "snapshot.json");
+  const approvalPath = join(dir, "approval.txt");
+  await Promise.all([
+    writeFile(reviewPath, JSON.stringify(plan), { mode: 0o600 }),
+    writeFile(evidencePath, JSON.stringify(evidence), { mode: 0o600 }),
+    writeFile(snapshotPath, JSON.stringify(f.snapshot), { mode: 0o600 }),
+  ]);
+  const args = ["--review", reviewPath, "--evidence", evidencePath, "--snapshot", snapshotPath];
+  const cli = (action: string, argv: string[]) => JSON.parse(execFileSync(process.execPath,
+    ["build/src/legacy-payment-migration-cli.js", action, ...argv], {
+      encoding: "utf8", env: {
+        ...process.env, DATABASE_URL: db.db.pool.options.connectionString!,
+        TREASURY_WALLET: db.treasury.publicKey.toBase58(),
+      },
+    }));
+  const proof = verifyLegacyPaymentMigration(f.snapshot, plan, evidence);
+  assert.throws(() => verifyLegacyPaymentMigration(f.snapshot, plan, {
+    ...evidence, receivingVault: receivingEvidence(undefined, "2"),
+  }), /disagree on the exact escrow cutoff bank/);
+  assert.deepEqual(cli("check", args), proof);
+  assert.equal(cli("pin", ["--review", reviewPath, "--schema", db.db.schema]).receivingLedgerId, receiver.ledgerId);
+  const approved = f.approve(proof.approvalMessage);
+  await writeFile(approvalPath, approved, { mode: 0o600 });
+  const importOnce = () => importLegacyCustodyApproved(db.ledger, f.snapshot, plan, evidence, approved);
+  await assert.rejects(importLegacyCustodyApproved(db.ledger, f.snapshot, plan, evidence,
+    f.approve("a different approval")), { code: "invalid_approval" });
+  const deposit = db.ledger.deposit.bind(db.ledger);
+  db.ledger.deposit = async (...params) => {
+    await deposit(...params);
+    throw new Error("fixture crash after credit");
+  };
+  try {
+    await assert.rejects(importOnce(), /fixture crash after credit/);
+  } finally {
+    db.ledger.deposit = deposit;
+  }
+  assert.deepEqual(await db.ledger.balance(f.owner.toBase58(), mintId), { privateAtoms: "0", reservedAtoms: "0" });
+  assert.deepEqual(await Promise.all([importOnce(), importOnce()]), [proof.snapshotSha256, proof.snapshotSha256]);
+  assert.deepEqual(cli("apply", [...args, "--approval", approvalPath, "--schema", db.db.schema]),
+    { migrationId: proof.snapshotSha256, mode: "frozen" });
+  assert.deepEqual(await db.ledger.balance(f.owner.toBase58(), mintId), { privateAtoms: "58", reservedAtoms: "0" });
+  const { rows: [stored] } = await db.db.pool.query(
+    `SELECT mode, migration_id AS "migrationId", receiving_transfer_sha256 AS "transfer"
+       FROM deployment_state JOIN payment_legacy_migration_receipt USING (migration_id)`,
+  );
+  assert.deepEqual(stored, { mode: "frozen", migrationId: proof.snapshotSha256, transfer: proof.receivingTransferSha256 });
+  const alternate = { ...evidence, receivingVault: receivingEvidence(100n) };
+  const alternateProof = verifyLegacyPaymentMigration(f.snapshot, plan, alternate);
+  assert.notEqual(alternateProof.receivingTransferSha256, proof.receivingTransferSha256);
+  await assert.rejects(importLegacyCustodyApproved(db.ledger, f.snapshot, plan, alternate,
+    f.approve(alternateProof.approvalMessage)), { code: "legacy_receipt_conflict" });
+  await assert.rejects(db.db.pool.query("UPDATE deployment_state SET mode='serving'"), /legacy.*activate/i);
+  await assert.rejects(db.db.pool.query("UPDATE deployment_state SET mode='isolated'"), /must remain frozen/);
 });
 
 test("combined cutoff requires a continuous release fence and a unique reviewed nonce map", () => {

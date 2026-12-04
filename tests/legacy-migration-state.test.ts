@@ -72,7 +72,19 @@ test("legacy receiving enforcement rolls back a valid signature-only import from
   const attempt = () => importApproved(
     f.ledger, snapshot, signature, { source, receiver, approver: owner }, async () => "100",
   );
-  await assert.rejects(attempt(), /legacy.*custody|custody.*receipt/i);
+  await assert.rejects(attempt(), { code: "legacy_custody_approval_required" });
+  await assert.rejects(f.db.atomic(async (tx) => {
+    await f.ledger.deposit({
+      id: "fixture:pre-legacy-import", mint: f.mint, owner, recipient: owner, amount: "100",
+    }, "fixture-pre-legacy-receipt", tx);
+    await tx.query(
+      `INSERT INTO payment_migration_import
+         (migration_id, receiving_ledger_id, source_ledger_id, source_checkpoint, approver, approval_signature)
+       VALUES ($1,$2,$3,$4,$5,$6)`,
+      [migrationId, receiver.ledgerId, source.ledgerId, source.checkpoint, owner, signature],
+    );
+    await tx.query("UPDATE deployment_state SET mode='frozen',migration_id=$1", [migrationId]);
+  }), /policy-bound legacy migration custody approval/);
   assert.deepEqual(await f.ledger.balance(owner, f.mint), { privateAtoms: "0", reservedAtoms: "0" });
   const { rows: [rolledBack] } = await f.db.pool.query(
     `SELECT migration_id, mode,

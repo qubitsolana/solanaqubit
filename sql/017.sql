@@ -64,6 +64,9 @@ BEGIN
   IF NEW.mode NOT IN ('isolated', 'frozen') OR NEW.activated_at IS NOT NULL THEN
     RAISE EXCEPTION 'A legacy migration receiver cannot activate in this schema version';
   END IF;
+  IF NEW.migration_id IS NOT NULL AND NEW.mode <> 'frozen' THEN
+    RAISE EXCEPTION 'An imported legacy migration receiver must remain frozen';
+  END IF;
   IF NEW.migration_id IS DISTINCT FROM OLD.migration_id THEN
     IF TG_TABLE_SCHEMA IS DISTINCT FROM pg_catalog.current_schema() OR
        pg_catalog.pg_my_temp_schema() <> 0 OR
