@@ -217,6 +217,14 @@ After the owner proof finalizes, prepare the reviewed instruction and sign the r
 
 If an admitted transaction executes before staging, run source recovery by its receipt. Two independent finalized RPCs must agree on the exact signed transaction, custody transfer, consumed proofs, and retained receipt. Recovery journals that signature and debits the held balance in one source transaction. The successor then uses that committed debit to resume credit. If evidence is missing or disagrees while an outbound account exists, the source keeps the balance reserved for reconciliation.
 
+### Retain verified receiving credit on the source
+
+Pair source version 25 with receiver version 26 for a fresh isolated rehearsal. The source must have no existing credit permits and the receiver must have no existing migration credits. Existing rehearsals continue under their original versions. Add `--credit-evidence` to both recovery commands alongside the version 24 flags.
+
+The source attempt commits to the corroborated receiving plan before the receiver writes. The receiver commits the exact source attempt ID with the receipt claim, credit operation, and journal. Recovery rereads those rows on the pinned original writer, checks the committed plan, and acknowledges the matching evidence record on the independent source. A source attempt has one outcome. After a lost commit reply, exact receiver evidence can confirm the credit or a durable acknowledged rollback can permit a new attempt.
+
+A receiver restored to an earlier snapshot can retain its original database identity. If the receiver loses a credit the source confirmed, recovery stops for reconciliation. The original source evidence identifies the attempt and expected credit. Recover the receiver from its authoritative records before resuming.
+
 ## Rehearse a withdrawal from a compatible successor
 
 The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. The source records version 9 transaction evidence even when a later transfer changes the successor pool. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.
