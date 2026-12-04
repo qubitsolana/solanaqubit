@@ -13,7 +13,7 @@ import { signatureBytes } from "./encoding.js";
 
 export function verifyWallet(
   owner: string,
-  message: string,
+  message: string | Uint8Array,
   signature: string,
 ): boolean {
   try {
@@ -26,7 +26,8 @@ export function verifyWallet(
       format: "der",
       type: "spki",
     });
-    return verify(null, Buffer.from(message, "utf8"), key, bytes);
+    const payload = typeof message === "string" ? Buffer.from(message, "utf8") : message;
+    return verify(null, payload, key, bytes);
   } catch {
     return false;
   }

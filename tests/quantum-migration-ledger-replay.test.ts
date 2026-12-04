@@ -308,6 +308,20 @@ test("the custody-gated source debit survives retry and rejects unverified custo
   await assert.rejects(settle(resumedSource), /previously observed finalized migration receipt is missing/);
   assert.deepEqual(await readDebit(resumedSource), debit);
   await checkLiabilities(5n, successorInitial, amount);
+
+  const upgraded = new Database(DATABASE, sourceSchema, [...custodyVersions, 9]);
+  t.after(() => upgraded.close());
+  await upgraded.migrate();
+  observe(108, true);
+  assert.deepEqual(await readDebit(upgraded), debit);
+  assert.deepEqual(await settle(upgraded), debit);
+  const beforeSignatureRetry = reads.length;
+  await assert.rejects(
+    settleSourceMigration(upgraded, config, rpc, command, target, 0, "unrecorded-signature"),
+    /custody snapshots instead of a recorded transaction/,
+  );
+  assert.equal(reads.length, beforeSignatureRetry);
+  assert.equal((await upgraded.pool.query("SELECT transaction_custody FROM source_migration_outcomes")).rows[0].transaction_custody, null);
 });
 
 test("custody schema upgrades preserve legacy rows without treating them as verified", async (t) => {
