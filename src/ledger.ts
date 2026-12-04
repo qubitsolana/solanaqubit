@@ -334,32 +334,28 @@ export class Ledger {
     };
   }
   async operations(owner: string, tx?: Tx): Promise<Operation[]> {
-    const reader = tx ?? this.db.pool;
-    const r = await reader.query(
-      "SELECT * FROM operations WHERE owner=$1 OR (kind='send' AND recipient=$1) ORDER BY created_at DESC LIMIT 50",
+    // A single snapshot keeps deposits visible while they move to the ledger.
+    const { rows } = await (tx ?? this.db.pool).query(
+      `SELECT * FROM (
+        (SELECT id, kind, wire_signature, owner, recipient, amount, state, created_at,
+                settlement_signature, reason, 0 AS activity_group
+           FROM operations
+          WHERE owner=$1 OR (kind='send' AND recipient=$1)
+          ORDER BY created_at DESC LIMIT 50)
+        UNION ALL
+        (SELECT 'deposit:' || p.receipt, 'deposit', p.signature, p.owner, p.owner, p.amount,
+                CASE WHEN p.state='expired' THEN 'failed' ELSE p.state END, p.created_at,
+                NULL, p.reason, 1
+           FROM pending_deposits p
+          WHERE p.owner=$1
+            AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.source_receipt=p.receipt)
+          ORDER BY p.created_at DESC LIMIT 50)
+      ) AS activity
+      ORDER BY date_trunc('milliseconds', created_at) DESC, activity_group, created_at DESC
+      LIMIT 50`,
       [owner],
     );
-    const p = await reader.query(
-      "SELECT p.* FROM pending_deposits p WHERE p.owner=$1 AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.source_receipt=p.receipt) ORDER BY p.created_at DESC LIMIT 50",
-      [owner],
-    );
-    return [
-      ...r.rows.map(view),
-      ...p.rows.map((row) => ({
-        id: `deposit:${row.receipt}`,
-        type: "deposit" as const,
-        signature: row.signature,
-        owner: row.owner,
-        recipient: row.owner,
-        amountAtoms: row.amount,
-        status: row.state === "expired" ? "failed" : row.state,
-        createdAt: new Date(row.created_at).toISOString(),
-        settlementSignature: null,
-        error: row.reason,
-      })),
-    ]
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, 50);
+    return rows.map(view);
   }
   async audit(): Promise<
     { mint: string; backing: string; liabilities: string; balanced: boolean }[]
