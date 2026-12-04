@@ -16,7 +16,7 @@ import {
 } from "@solana/web3.js";
 import { Database } from "../src/database.js";
 import { Ledger } from "../src/ledger.js";
-import { RecoveryKey, keyFingerprint } from "../src/quantum/crypto.js";
+import { RecoveryKey, keyFingerprint, verifyQuantum } from "../src/quantum/crypto.js";
 import {
   MIGRATE,
   REGISTER,
@@ -39,9 +39,11 @@ import {
   migrationTargetHash,
   type MigrationTarget,
 } from "../src/quantum/migration.js";
+import { migrationInstructionCommitment } from "../src/quantum/migration-signing-admission.js";
 import {
   checkSourceMigrationReceivingReadiness,
   pinSourceMigrationRehearsal,
+  prepareReviewedMigrationAdmission,
   readSettledSourceMigration,
   recordSourceMigrationSubmission,
   reserveSourceMigration,
@@ -399,6 +401,16 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false } of rehearsal
       mint: SOL_ASSET, amount: deposit.amount,
     }, depositAddress);
     const receivingWriterDb = fencedWriter ? successorDb : undefined;
+    const signingReview = {
+      sourceDomain: f.domain,
+      ownerProof: f.vault.proofAddress(f.keyRecord, command.nonce).toBase58(),
+      operatorKeyRecord: f.operatorRecord,
+      payer: f.payer.publicKey.toBase58(),
+    };
+    const prepareAdmission = (receiver: Database, reviewedCommand = command, review = signingReview) =>
+      prepareReviewedMigrationAdmission(sourceDb, receiver, deployment, f.bank, reviewedCommand, target, review);
+    if (receivingWriterDb)
+      await assert.rejects(prepareAdmission(receivingWriterDb), /source hold is required/i);
     const hold = await reserveSourceMigration(sourceDb, deployment, f.bank, command, target, receivingWriterDb);
     assert.deepEqual(await sourceLedger.balance(f.policy, SOL_ASSET), {
       privateAtoms: "3000000", reservedAtoms: amount,
@@ -411,15 +423,54 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false } of rehearsal
         await checkSourceMigrationReceivingReadiness(sourceDb, receivingWriterDb, deployment, command, target),
         await readSuccessorMigrationWriter(receivingWriterDb, deployment),
       );
+      await assert.rejects(prepareAdmission(receivingWriterDb), /finalized migration proof/i);
     }
     const ownerProof = await f.vault.proof(f.keyRecord, command, f.sign(f.user, command));
-    const operatorProof = await f.vault.proof(
-      f.operatorRecord, command, f.sign(f.operator, command),
-    );
+    let admission: Awaited<ReturnType<typeof prepareAdmission>> | undefined;
+    if (receivingWriterDb && otherSuccessorDb) {
+      const wrongDomain = Buffer.from(signingReview.sourceDomain);
+      wrongDomain[0]! ^= 1;
+      await assert.rejects(prepareAdmission(receivingWriterDb, { ...command, amount: "1" }), /plan|conflict/i);
+      await assert.rejects(prepareAdmission(receivingWriterDb, command, {
+        ...signingReview, sourceDomain: wrongDomain,
+      }), /signing domain/i);
+      await assert.rejects(prepareAdmission(receivingWriterDb, command, {
+        ...signingReview, operatorKeyRecord: f.keyRecord,
+      }), /source operator/i);
+      await assert.rejects(prepareAdmission(otherSuccessorDb), /different receiving/i);
+      const stale = { ...signingReview, minContextSlot: Number(f.bank.svm.getClock().slot) + 1 };
+      await assert.rejects(prepareAdmission(receivingWriterDb, command, stale), /observation is.*stale/i);
+      const unrelated = { ...command, nonce: randomBytes(32) };
+      const unrelatedProof = await f.vault.proof(f.keyRecord, unrelated, f.sign(f.user, unrelated));
+      await assert.rejects(prepareAdmission(receivingWriterDb, command, {
+        ...signingReview, ownerProof: unrelatedProof.toBase58(),
+      }), /proof does not match/i);
+      admission = await prepareAdmission(receivingWriterDb);
+      assert.equal(admission.receiptAddress, hold.receiptAddress);
+      assert.equal(admission.ownerProof, ownerProof.toBase58());
+      assert.equal(admission.operatorProof, f.vault.proofAddress(f.operatorRecord, command.nonce).toBase58());
+      assert.ok(admission.finalizedSlot >= hold.observedAbsentSlot);
+      assert.match(admission.reference, /^[0-9a-f]{64}$/);
+      assert.equal((await prepareAdmission(receivingWriterDb)).reference, admission.reference);
+      assert.deepEqual(admission.message, quantumMessage(deployment.sourceProgramId, deployment.sourceConfigId, f.domain, command));
+    }
+    const operatorSignature = admission ? f.operator.sign(admission.message) : f.sign(f.operator, command);
+    if (admission) assert.ok(verifyQuantum(f.operator.publicKey, admission.message, operatorSignature));
+    const operatorProof = await f.vault.proof(f.operatorRecord, command, operatorSignature);
+    const instruction = migrationInstruction(f.vault, command, ownerProof, operatorProof, target);
+    if (admission) {
+      assert.equal(migrationInstructionCommitment(instruction), admission.instructionHash);
+      const changed = migrationInstruction(f.vault, command, ownerProof, operatorProof, target);
+      changed.keys[0] = { ...changed.keys[0]!, isSigner: false };
+      assert.notEqual(migrationInstructionCommitment(changed), admission.instructionHash);
+      changed.keys[0] = instruction.keys[0]!;
+      changed.data[0]! ^= 1;
+      assert.notEqual(migrationInstructionCommitment(changed), admission.instructionHash);
+    }
     f.bank.svm.warpToSlot(f.bank.svm.getClock().slot + 1n);
     const migrationInstructions = [
       ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
-      migrationInstruction(f.vault, command, ownerProof, operatorProof, target),
+      admission?.instruction ?? instruction,
     ];
     const migrate = () => f.submit(migrationInstructions);
     // Capture the balances around the actual signed transaction in the local bank.
@@ -554,6 +605,8 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false } of rehearsal
     })();
     const migration = records.get(migrationSignature);
     assert.ok(migration);
+    if (receivingWriterDb)
+      await assert.rejects(prepareAdmission(receivingWriterDb), /receipt already exists|already been debited/i);
     if (handoff) {
       const receiptIndex = migration.transaction.message.accountKeys.findIndex(
         (account) => account.toBase58() === hold.receiptAddress,

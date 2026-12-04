@@ -111,7 +111,7 @@ function tokenBalance(balances: Meta["preTokenBalances"], index: number, mint: s
   return { amount, decimals };
 }
 
-function checkedProof(
+export function readFinalizedMigrationProofKey(
   account: AccountInfo<Buffer> | null | undefined,
   address: PublicKey,
   program: PublicKey,
@@ -226,8 +226,8 @@ async function observeMigrationProofs(
         throw new Error("Incomplete finalized migration evidence.");
       const receiptAbsent = isMigrationReceiptAbsent(account);
       if (consumed ? !receiptAbsent : receiptAbsent) {
-        const ownerKey = checkedProof(owner, ownerProof, custody.sourceProgram, custody.sourceConfig, command, consumed);
-        const operatorKey = checkedProof(operator, operatorProof, custody.sourceProgram, custody.sourceConfig, command, consumed);
+        const ownerKey = readFinalizedMigrationProofKey(owner, ownerProof, custody.sourceProgram, custody.sourceConfig, command, consumed);
+        const operatorKey = readFinalizedMigrationProofKey(operator, operatorProof, custody.sourceProgram, custody.sourceConfig, command, consumed);
         if (ownerKey.equals(operatorKey)) throw new Error("Migration requires separate proof keys.");
       }
       return { context: result.context, value: account };
