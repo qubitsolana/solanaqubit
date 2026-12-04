@@ -6,6 +6,8 @@ Internal sends appear in both participants' Qubit activity. A public payout appe
 
 A protected account holds funds in a separate vault. The owner creates and backs up a dedicated ML-DSA-44 key before funding it. The vault checks an owner proof and an operator proof for public withdrawals. The authorized message binds the program, configuration, scope, account, asset, value, destination, nonce, epoch, and expiry. Pending payouts retain their reservation until reconciliation determines the outcome.
 
+A protected internal send credits another verified Qubit protected account and stays in the operator-managed journal. A payout to a regular wallet uses a public Solana transaction. The payout identifies the sending protected account, destination wallet and amount, along with the transaction timing. Balances and transfers inside Qubit stay in the Qubit journal.
+
 Recovery authorizes a destination wallet and a replacement key with the existing protected owner key. Recovery advances the policy epoch, which invalidates earlier authorizations. Keep the completed backup with the protected account address and deployment information.
 
 The service checks the stored epoch, linked wallet, key record, and active session in the same database transaction that reads protected activity or records a protected payment. Once the service records a finalized recovery, an earlier session cannot read the protected account, prepare a payment, or commit one. The on-chain vault checks the current epoch again when releasing a withdrawal.

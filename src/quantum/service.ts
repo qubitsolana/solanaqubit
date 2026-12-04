@@ -16,7 +16,7 @@ import {
   verifyDestinationRecoverySignature,
   type QuantumCommand,
 } from "./messages.js";
-import type { QuantumPolicy, QuantumVault } from "./vault.js";
+import { UnverifiedQuantumPolicyError, type QuantumPolicy, type QuantumVault } from "./vault.js";
 import type { QuantumSponsorship } from "./sponsor.js";
 import {
   isVerifiedQuantumRelease,
@@ -639,9 +639,22 @@ export class QuantumService {
         ? policyIdentity(input.recipient)
         : wallet(input.recipient);
     if (input.action === "send") {
+      if (PublicKey.isOnCurve(new PublicKey(recipient).toBytes()))
+        throw new Fault(
+          "protected_recipient_required",
+          "Use a Qubit protected account address for this send. For a regular Solana wallet, choose Payout to Solana.",
+        );
       if (recipient === state.policy)
         throw new Fault("same_policy", "Choose a different quantum account.");
-      await this.sync(recipient);
+      try {
+        await this.sync(recipient);
+      } catch (error) {
+        if (!(error instanceof UnverifiedQuantumPolicyError)) throw error;
+        throw new Fault(
+          "protected_recipient_required",
+          "Enter an active Qubit protected account address. For a regular Solana wallet, choose Payout to Solana.",
+        );
+      }
     }
     const id = randomUUID(),
       expiresAt = new Date(Date.now() + 300000).toISOString();
