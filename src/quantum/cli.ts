@@ -5,7 +5,8 @@ import { Keypair, Transaction } from "@solana/web3.js";
 import { Database } from "../database.js";
 import { RemoteQuantumSigner } from "./signer.js";
 import { QuantumVault, type SubmitQuantum } from "./vault.js";
-import { QUANTUM_SCHEMA_VERSIONS, QuantumService } from "./service.js";
+import { QUANTUM_DEPOSIT_HISTORY_SCHEMA_VERSIONS, QUANTUM_SCHEMA_VERSIONS, QuantumService } from "./service.js";
+import { migrateDepositHistory, verifyDepositHistory } from "./deposit-history-startup.js";
 import { createQuantumApplication } from "./server.js";
 import { QuantumWorker } from "./worker.js";
 import { QuantumSponsorBudget } from "./sponsor.js";
@@ -15,8 +16,8 @@ import { checkQuantumStartup, required, startupCheck } from "./startup.js";
 
 const args = process.argv.slice(2);
 const mode = args[0] ?? "serve";
-const usage = "Usage: node build/src/quantum/cli.js [serve|--preflight|--migrate|--help]";
-if (args.length > 1 || !["serve", "--preflight", "--migrate", "--help"].includes(mode))
+const usage = "Usage: node build/src/quantum/cli.js [serve|--preflight|--migrate|--verify-deposit-history|--help]";
+if (args.length > 1 || !["serve", "--preflight", "--migrate", "--verify-deposit-history", "--help"].includes(mode))
   throw new Error(usage);
 if (mode === "--help") {
   console.log(usage);
@@ -27,19 +28,36 @@ if (process.env.ZER0_QUANTUM_ENABLED !== "true")
   throw new Error("Quantum candidate is disabled.");
 if (process.env.ZER0_QUANTUM_OPERATOR_FILE)
   throw new Error("The payment runtime does not load an operator seed. Configure the separate quantum signer.");
-const network = required("ZER0_QUANTUM_NETWORK");
-if (!["localnet", "devnet", "mainnet-beta"].includes(network))
-  throw new Error("Unknown quantum network.");
 const schema = required("ZER0_QUANTUM_SCHEMA");
 if (schema !== "zer0_quantum")
   throw new Error("The runtime must use its separate zer0_quantum schema.");
-const shutdown = new AbortController();
+const depositHistoryFlag = process.env.ZER0_QUANTUM_DEPOSIT_HISTORY_ENABLED;
+if (depositHistoryFlag !== undefined && depositHistoryFlag !== "true" && depositHistoryFlag !== "false")
+  throw new Error("Invalid configuration: ZER0_QUANTUM_DEPOSIT_HISTORY_ENABLED");
+const depositHistory = depositHistoryFlag === "true";
+const migrations = depositHistory ? QUANTUM_DEPOSIT_HISTORY_SCHEMA_VERSIONS : QUANTUM_SCHEMA_VERSIONS;
 function openDatabase() {
-  return new Database(required("ZER0_QUANTUM_DATABASE_URL"), schema, QUANTUM_SCHEMA_VERSIONS, {
+  return new Database(required("ZER0_QUANTUM_DATABASE_URL"), schema, migrations, {
     isolateQuantumLocks: true,
     onConnectionError: () => console.error("Quantum database connection dropped."),
   });
 }
+if (mode === "--verify-deposit-history") {
+  if (!depositHistory) throw new Error("Deposit history must be explicitly enabled for verification.");
+  const database = openDatabase();
+  try {
+    await startupCheck("Quantum deposit history verification failed.", () => verifyDepositHistory(database));
+  } finally {
+    await database.close();
+  }
+  console.log("Quantum deposit history schema verified.");
+  process.exit(0);
+}
+
+const network = required("ZER0_QUANTUM_NETWORK");
+if (!["localnet", "devnet", "mainnet-beta"].includes(network))
+  throw new Error("Unknown quantum network.");
+const shutdown = new AbortController();
 let runtimeDatabase: Database | undefined;
 const endpoint = required("ZER0_QUANTUM_RPC_URL");
 const connection = await startupCheck("Invalid configuration: ZER0_QUANTUM_RPC_URL", () =>
@@ -54,7 +72,8 @@ const setup = await checkQuantumStartup(network, connection, async () => {
 if (mode === "--migrate") {
   const database = openDatabase();
   try {
-    await startupCheck("Quantum schema migration failed.", () => database.migrate());
+    await startupCheck("Quantum schema migration failed.", () => depositHistory
+      ? migrateDepositHistory(database) : database.migrate());
   } finally {
     await database.close();
   }
@@ -143,7 +162,8 @@ const sponsorship = new QuantumSponsorBudget(
 );
 const service = new QuantumService(db, vault, setup.domain, setup.assets, network, sponsorship, setup.release);
 try {
-  await startupCheck("Quantum schema migration failed.", () => db.migrate());
+  if (depositHistory) await startupCheck("Quantum deposit history verification failed.", () => verifyDepositHistory(db));
+  else await startupCheck("Quantum schema migration failed.", () => db.migrate());
   await startupCheck("Quantum ledger initialization failed. Check the vault and registered assets.", () => service.initialize());
 } catch (error) {
   await db.close();
