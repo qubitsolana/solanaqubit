@@ -2,11 +2,19 @@ import { createHash, randomUUID } from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
 import { Database, type Tx } from "./database.js";
 import { Ledger } from "./ledger.js";
-import { Fault, MAX_AMOUNT, amount, wallet } from "./domain.js";
+import { Fault, MAX_AMOUNT, amount, digest, wallet } from "./domain.js";
 import { verifyWallet } from "./auth.js";
 import { assertNoUnresolvedDeposits } from "./deposits.js";
+import { signatureBytes } from "./encoding.js";
+import type {
+  LegacyPaymentMigrationEvidence,
+  LegacyPaymentMigrationReview,
+  legacyPaymentMigrationPolicy,
+  verifyLegacyPaymentMigration,
+} from "./legacy-payment-migration.js";
 
 export const PAYMENT_MIGRATION_VERSIONS = [1, 2, 16] as const;
+export const LEGACY_PAYMENT_MIGRATION_VERSIONS = [...PAYMENT_MIGRATION_VERSIONS, 17] as const;
 
 type Balance = { owner: string; mint: string; available: string };
 
@@ -126,6 +134,11 @@ export function validateReceiver(receiver: MigrationReceiver): void {
     throw new Fault("invalid_migration_receiver", "Provide a receiving ledger identity.");
 }
 
+export function migrationReceiverSha256(receiver: MigrationReceiver): string {
+  validateReceiver(receiver);
+  return digest(canonicalReceiver(receiver));
+}
+
 export function validateSource(source: MigrationSource): void {
   if (
     !source ||
@@ -140,6 +153,38 @@ export function validateSource(source: MigrationSource): void {
 function requireMigrationSchema(db: Database): void {
   if (!db.migrationVersions.includes(16))
     throw new Fault("migration_not_prepared", "Set up the payment migration schema first.");
+}
+
+type LegacyPolicy = ReturnType<typeof legacyPaymentMigrationPolicy>;
+type LegacyProof = ReturnType<typeof verifyLegacyPaymentMigration>;
+type ImportAuthorization =
+  | { kind: "native"; backing: (mint: string) => Promise<string> }
+  | { kind: "legacy"; proof: LegacyProof; approvalSha256: string };
+
+async function usesLegacyPolicy(tx: Tx): Promise<boolean> {
+  const { rows: [result] } = await tx.query<{ enabled: boolean }>(
+    "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=17) AS enabled",
+  );
+  return result?.enabled === true;
+}
+
+function policyValues(policy: LegacyPolicy) {
+  return [
+    policy.receivingLedgerId, policy.sourceLedgerId, policy.sourceCheckpoint,
+    policy.receiverManifestSha256, policy.sourceReviewSha256, policy.custodyReviewSha256, policy.approver,
+  ];
+}
+
+async function assertLegacyPolicy(tx: Tx, policy: LegacyPolicy): Promise<void> {
+  const match = await tx.query(
+    `SELECT 1 FROM payment_legacy_migration_policy WHERE singleton
+       AND receiving_ledger_id=$1 AND source_ledger_id=$2 AND source_checkpoint=$3
+       AND receiver_manifest_sha256=$4 AND source_review_sha256=$5 AND custody_review_sha256=$6
+       AND approver=$7`,
+    policyValues(policy),
+  );
+  if (!match.rowCount)
+    throw new Fault("legacy_policy_mismatch", "The evidence differs from this receiver's pinned legacy migration policy.", 409);
 }
 
 async function ledgerId(tx: Tx): Promise<string> {
@@ -190,6 +235,8 @@ export async function exportFrozen(
   return db.atomic(async (tx) => {
     if ((await lockState(tx)).mode !== "frozen")
       throw new Fault("migration_not_frozen", "Freeze writes before exporting.", 409);
+    if (await usesLegacyPolicy(tx))
+      throw new Fault("legacy_custody_approval_required", "The legacy receiving ledger requires a separate custody approval.");
     const sourceId = await ledgerId(tx);
     if (sourceId === target.ledgerId)
       throw new Fault("migration_export_target", "Use a separate receiving ledger.");
@@ -238,6 +285,55 @@ export async function importApproved(
   approval: MigrationApproval,
   backing: (mint: string) => Promise<string>,
 ): Promise<string> {
+  return importPaymentSnapshot(ledger, snapshot, signature, approval, { kind: "native", backing });
+}
+
+export async function pinLegacyPaymentMigration(db: Database, review: LegacyPaymentMigrationReview): Promise<void> {
+  requireMigrationSchema(db);
+  const { legacyPaymentMigrationPolicy } = await import("./legacy-payment-migration.js");
+  const policy = legacyPaymentMigrationPolicy(review);
+  await db.atomic(async (tx) => {
+    const state = await lockState(tx);
+    if (!(await usesLegacyPolicy(tx)))
+      throw new Fault("migration_not_prepared", "Apply the isolated legacy receiving schema before pinning a policy.");
+    if ((await ledgerId(tx)) !== policy.receivingLedgerId || state.mode !== "isolated" || state.migration_id)
+      throw new Fault("migration_receiver_mismatch", "Pin a policy on the exact unused isolated legacy receiving ledger.", 409);
+    await assertAssets(tx, review.source.receiver);
+    await tx.query(
+      `INSERT INTO payment_legacy_migration_policy
+       (receiving_ledger_id,source_ledger_id,source_checkpoint,receiver_manifest_sha256,
+        source_review_sha256,custody_review_sha256,approver)
+       VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (singleton) DO NOTHING`,
+      policyValues(policy),
+    );
+    await assertLegacyPolicy(tx, policy);
+  });
+}
+
+export async function importLegacyCustodyApproved(
+  ledger: Ledger,
+  snapshot: Snapshot,
+  review: LegacyPaymentMigrationReview,
+  evidence: LegacyPaymentMigrationEvidence,
+  signature: string,
+): Promise<string> {
+  const { verifyLegacyPaymentMigration } = await import("./legacy-payment-migration.js");
+  const proof = verifyLegacyPaymentMigration(snapshot, review, evidence);
+  if (!verifyWallet(proof.policy.approver, proof.approvalMessage, signature))
+    throw new Fault("invalid_approval", "The legacy custody approval signature is invalid.", 401);
+  const approvalSha256 = createHash("sha256").update(proof.approvalMessage).digest("hex");
+  return importPaymentSnapshot(ledger, snapshot, signatureBytes(signature).toString("base64"), {
+    approver: proof.policy.approver, source: review.source.source, receiver: review.source.receiver,
+  }, { kind: "legacy", proof, approvalSha256 });
+}
+
+async function importPaymentSnapshot(
+  ledger: Ledger,
+  snapshot: Snapshot | LegacySnapshot,
+  signature: string,
+  approval: MigrationApproval,
+  authorization: ImportAuthorization,
+): Promise<string> {
   if (snapshot?.format === "zer0-snapshot-v1")
     throw new Fault("legacy_snapshot_approval", "Export and approve a new snapshot for the intended receiving ledger.");
   if (
@@ -265,9 +361,11 @@ export async function importApproved(
     throw new Fault("migration_receiver_mismatch", "Use a separate receiving ledger.");
 
   const message = snapshotMessage(snapshot);
-  if (!verifyWallet(approver, message, signature))
+  if (authorization.kind === "native" && !verifyWallet(approver, message, signature))
     throw new Fault("invalid_approval", "The migration approval signature is invalid.", 401);
   const id = createHash("sha256").update(message).digest("hex");
+  if (authorization.kind === "legacy" && authorization.proof.snapshotSha256 !== id)
+    throw new Fault("invalid_approval", "The approved legacy snapshot changed during verification.", 409);
   const balances = canonicalBalances(snapshot.balances);
   const totals = new Map(receiver.assets.map(({ mint }) => [mint, 0n]));
   const seen = new Set<string>();
@@ -290,13 +388,32 @@ export async function importApproved(
     const state = await lockState(tx);
     if ((await ledgerId(tx)) !== receiver.ledgerId)
       throw new Fault("migration_receiver_mismatch", "This ledger is not the approved receiver.", 409);
+    const legacy = await usesLegacyPolicy(tx);
+    if (authorization.kind === "legacy") {
+      if (!legacy) throw new Fault("migration_not_prepared", "Apply the isolated legacy receiving schema before importing.");
+      await assertLegacyPolicy(tx, authorization.proof.policy);
+    } else if (legacy) {
+      throw new Fault("legacy_custody_approval_required", "A signed legacy custody approval is required on this ledger.", 409);
+    }
     await assertAssets(tx, receiver);
     if (state.migration_id === id) {
       const receipt = await tx.query(
         "SELECT 1 FROM payment_migration_import WHERE migration_id=$1 AND receiving_ledger_id=$2",
         [id, receiver.ledgerId],
       );
-      if (receipt.rowCount) return true;
+      if (receipt.rowCount) {
+        if (authorization.kind === "legacy") {
+          const match = await tx.query(
+            `SELECT 1 FROM payment_legacy_migration_receipt WHERE migration_id=$1 AND approval_sha256=$2
+               AND approval_signature=$3 AND payment_sha256=$4 AND inventory_sha256=$5
+               AND custody_sha256=$6 AND receiving_transfer_sha256=$7`,
+            receiptValues(authorization),
+          );
+          if (!match.rowCount)
+            throw new Fault("legacy_receipt_conflict", "This snapshot was imported with different custody evidence.", 409);
+        }
+        return true;
+      }
     }
     const exported = await tx.query("SELECT 1 FROM payment_migration_export WHERE singleton");
     if (state.mode !== "isolated" || state.migration_id || exported.rowCount)
@@ -309,11 +426,21 @@ export async function importApproved(
     return false;
   }
 
+  function receiptValues(legacy: Extract<ImportAuthorization, { kind: "legacy" }>) {
+    return [
+      id, legacy.approvalSha256, signature, legacy.proof.paymentSha256,
+      legacy.proof.inventorySha256, legacy.proof.custodySha256, legacy.proof.receivingTransferSha256,
+    ];
+  }
+
   if (await ledger.db.atomic(checkReceiver)) return id;
   // The operator reads finalized custody from the reviewed receiving vault.
   // Check every approved asset, including those with zero liabilities.
+  const provenAmounts = authorization.kind === "legacy"
+    ? new Map(authorization.proof.mints.map(({ mint, atoms }) => [mint, atoms]))
+    : undefined;
   for (const [mint, total] of totals) {
-    const observed = await backing(mint);
+    const observed = authorization.kind === "native" ? await authorization.backing(mint) : provenAmounts?.get(mint);
     if (typeof observed !== "string" || !/^(0|[1-9][0-9]{0,19})$/.test(observed) || BigInt(observed) !== total)
       throw new Fault("backing_mismatch", "Receiving vault custody does not match the snapshot.", 409);
   }
@@ -336,6 +463,14 @@ export async function importApproved(
       "INSERT INTO payment_migration_import(migration_id,receiving_ledger_id,source_ledger_id,source_checkpoint,approver,approval_signature) VALUES($1,$2,$3,$4,$5,$6)",
       [id, receiver.ledgerId, source.ledgerId, source.checkpoint, approver, signature],
     );
+    if (authorization.kind === "legacy") {
+      await tx.query(
+        `INSERT INTO payment_legacy_migration_receipt
+         (migration_id,approval_sha256,approval_signature,payment_sha256,inventory_sha256,custody_sha256,receiving_transfer_sha256)
+         VALUES($1,$2,$3,$4,$5,$6,$7)`,
+        receiptValues(authorization),
+      );
+    }
     await tx.query(
       "UPDATE deployment_state SET mode='frozen',migration_id=$1 WHERE singleton",
       [id],
