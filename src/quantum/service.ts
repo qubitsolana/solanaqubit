@@ -151,6 +151,20 @@ export type QuantumSession = {
   publicKey: Uint8Array;
 };
 
+function matchesFinalizedPlan(
+  state: QuantumSession,
+  kind: "enroll" | "recover",
+  command: QuantumCommand,
+): boolean {
+  const expectedEpoch = (BigInt(command.epoch) + (kind === "recover" ? 1n : 0n)).toString();
+  return command.kind === (kind === "recover" ? RECOVER : REGISTER) &&
+    state.policy === command.policy &&
+    state.wallet === command.destination &&
+    state.keyRecord === command.nextKey &&
+    state.epoch === expectedEpoch &&
+    Buffer.from(keyFingerprint(state.publicKey)).equals(command.nextKeyHash);
+}
+
 export class QuantumService {
   readonly ledger: Ledger;
   constructor(
@@ -419,13 +433,6 @@ export class QuantumService {
     }
     return this.lock(row.policy, async () => {
       const lock = this.db.advisoryLockSignal;
-      const expectedEpoch = (
-        BigInt(command.epoch) + (kind === "recover" ? 1n : 0n)
-      ).toString();
-      const matchesPlan = (state: QuantumSession) =>
-        state.wallet === command.destination &&
-        state.keyRecord === command.nextKey &&
-        state.epoch === expectedEpoch;
       let current: QuantumSession | null = null;
       try {
         current = await this.sync(row.policy);
@@ -451,7 +458,7 @@ export class QuantumService {
           "The separate zer0 key did not authorize this request.",
           401,
         );
-      if (current && matchesPlan(current))
+      if (current && matchesFinalizedPlan(current, kind, command))
         return this.finishPlan(id, current);
       if (row.completed_at)
         throw new Fault(
@@ -467,6 +474,9 @@ export class QuantumService {
           "The account has already recovered.",
           409,
         );
+      // Finish the finalized predecessor while its exact account state is still current.
+      if (kind === "recover" && current!.epoch !== "0")
+        await this.reconcileFinalizedRecovery(current!);
       // Reserve operator storage costs only after verifying the user's signature.
       // Reservations are idempotent and survive crashes and service restarts.
       await this.sponsorship?.reserve(id, kind);
@@ -497,22 +507,39 @@ export class QuantumService {
           command.nextKey,
         );
       const state = await this.sync(row.policy);
-      if (!matchesPlan(state))
+      if (!matchesFinalizedPlan(state, kind, command))
         throw new Error(
           "The finalized policy does not match the signed request.",
         );
       return this.finishPlan(id, state);
     });
   }
+  private async recordPlanCompletion(tx: Tx, id: string): Promise<void> {
+    await tx.query(
+      `UPDATE quantum_plans SET completed_at=COALESCE(completed_at,now()),allocation_secret=$2
+        WHERE id=$1 AND (completed_at IS NULL OR allocation_secret<>$2)`,
+      [id, Buffer.alloc(64)],
+    );
+    await this.sponsorship?.complete(id, tx);
+  }
   private async finishPlan(id: string, state: QuantumSession) {
-    await this.db.atomic(async (tx) => {
-      await tx.query(
-        "UPDATE quantum_plans SET completed_at=COALESCE(completed_at,now()),allocation_secret=$2 WHERE id=$1",
-        [id, Buffer.alloc(64)],
-      );
-    });
-    await this.sponsorship?.complete(id);
+    await this.db.atomic((tx) => this.recordPlanCompletion(tx, id));
     return { policy: state.policy, wallet: state.wallet, epoch: state.epoch };
+  }
+  private async reconcileFinalizedRecovery(state: QuantumSession): Promise<void> {
+    await this.db.atomic(async (tx) => {
+      const { rows } = await tx.query<{ id: string; command: StoredPlanCommand }>(
+        `SELECT p.id,p.command
+           FROM quantum_plan_signers s JOIN quantum_plans p ON p.id=s.plan_id
+          WHERE p.kind='recover' AND p.policy=$1 AND p.public_key=$2
+            AND COALESCE(p.command->'command',p.command)->>'nextKey'=$3
+          LIMIT 2`,
+        [state.policy, Buffer.from(state.publicKey), state.keyRecord],
+      );
+      const plan = rows.length === 1 ? rows[0] : undefined;
+      if (plan && matchesFinalizedPlan(state, "recover", loadCommand(readPlanCommand(plan.command).command)))
+        await this.recordPlanCompletion(tx, plan.id);
+    });
   }
   async challenge(policy: unknown) {
     const state = await this.sync(policyIdentity(policy));
@@ -574,6 +601,14 @@ export class QuantumService {
           [this.tokenHash(token), row.policy, row.epoch],
         );
       });
+      if (state.epoch !== "0") {
+        try {
+          await this.reconcileFinalizedRecovery(state);
+        } catch {
+          // A failed bookkeeping attempt must leave replacement-key access available.
+          console.error("Quantum recovery bookkeeping is awaiting retry.");
+        }
+      }
       return {
         token,
         policy: state.policy,
