@@ -322,8 +322,9 @@ export class Ledger {
   async balance(
     owner: string,
     mint: string,
+    tx?: Tx,
   ): Promise<{ privateAtoms: string; reservedAtoms: string }> {
-    const r = await this.db.pool.query(
+    const r = await (tx ?? this.db.pool).query(
       "SELECT available,reserved FROM balances WHERE owner=$1 AND mint=$2",
       [owner, mint],
     );
@@ -332,12 +333,13 @@ export class Ledger {
       reservedAtoms: r.rows[0]?.reserved ?? "0",
     };
   }
-  async operations(owner: string): Promise<Operation[]> {
-    const r = await this.db.pool.query(
-      "SELECT * FROM operations WHERE owner=$1 OR recipient=$1 ORDER BY created_at DESC LIMIT 50",
+  async operations(owner: string, tx?: Tx): Promise<Operation[]> {
+    const reader = tx ?? this.db.pool;
+    const r = await reader.query(
+      "SELECT * FROM operations WHERE owner=$1 OR (kind='send' AND recipient=$1) ORDER BY created_at DESC LIMIT 50",
       [owner],
     );
-    const p = await this.db.pool.query(
+    const p = await reader.query(
       "SELECT p.* FROM pending_deposits p WHERE p.owner=$1 AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.source_receipt=p.receipt) ORDER BY p.created_at DESC LIMIT 50",
       [owner],
     );
