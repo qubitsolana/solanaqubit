@@ -19,7 +19,10 @@ import {
   migrationTargetHash,
   type MigrationTarget,
 } from "../src/quantum/migration.js";
-import { FinalizedMigrationAttemptFailed, migrationSubmissionSignature, verifyFinalizedMigrationTransaction, verifyMigrationSubmission } from "../src/quantum/migration-transaction-custody.js";
+import {
+  FinalizedMigrationAttemptFailed, migrationSubmissionHash, migrationSubmissionSignature,
+  verifyFinalizedMigrationTransaction, verifyMigrationSubmission, type MigrationTransactionAdmission,
+} from "../src/quantum/migration-transaction-custody.js";
 import { encodeCommand, MIGRATE, SOL_ASSET, writeU64, type QuantumCommand } from "../src/quantum/messages.js";
 import { type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
 import { QuantumVault } from "../src/quantum/vault.js";
@@ -29,7 +32,7 @@ const key = (byte: number) => new PublicKey(Buffer.alloc(32, byte));
 
 function fixture(options: {
   spl?: boolean;
-  v0?: boolean;
+  v0?: boolean | "static";
   mutateMigration?: (instruction: TransactionInstruction) => void;
   unrelatedInstruction?: boolean;
 } = {}) {
@@ -103,12 +106,13 @@ function fixture(options: {
       addresses: [source, successor, successorConfig, mint],
     },
   });
-  const v0 = options.v0 ? request.compileToV0Message([table]) : null;
+  const tables = options.v0 === "static" ? [] : [table];
+  const v0 = options.v0 ? request.compileToV0Message(tables) : null;
   const message = v0 ?? request.compileToLegacyMessage();
   const tx = new VersionedTransaction(message);
   tx.sign([payer]);
   const signature = encode58(tx.signatures[0]!);
-  const loadedAddresses = v0?.resolveAddressTableLookups([table]);
+  const loadedAddresses = v0?.resolveAddressTableLookups(tables);
   const keys = [...message.staticAccountKeys, ...(loadedAddresses?.writable ?? []), ...(loadedAddresses?.readonly ?? [])];
   const accountIndex = (address: PublicKey) => {
     const index = keys.findIndex((key) => key.equals(address));
@@ -188,17 +192,22 @@ function fixture(options: {
     },
   };
   const signedTransaction = tx.serialize();
+  const admission: MigrationTransactionAdmission = {
+    wireHash: migrationSubmissionHash(signedTransaction), ownerProof: ownerProofAddress.toBase58(),
+    operatorProof: operatorProofAddress.toBase58(), finalizedSlot: 101,
+  };
   return {
     deployment, command, signature, source, successor, sourceIndex, successorIndex, initialSource,
     initialSuccessor, amount, meta, observation, receipt, ownerProof, operatorProof, response, rpc, transactions, receipts,
-    signedTransaction,
+    signedTransaction, admission,
     hideTransaction() { transactionAvailable = false; },
     stage: (raw = signedTransaction) => verifyMigrationSubmission(rpc, {
       deployment, command, target, signedTransaction: raw, observedAbsentSlot: 100,
     }),
-    verify: (minContextSlot?: number, requireReceiptAfterExecution?: boolean) => verifyFinalizedMigrationTransaction(rpc, {
-      deployment, command, target, signature, observedAbsentSlot: 100, minContextSlot, requireReceiptAfterExecution,
-    }),
+    verify: (minContextSlot?: number, requireReceiptAfterExecution?: boolean, admission?: MigrationTransactionAdmission) =>
+      verifyFinalizedMigrationTransaction(rpc, {
+        deployment, command, target, signature, observedAbsentSlot: 100, minContextSlot, requireReceiptAfterExecution, admission,
+      }),
   };
 }
 
@@ -232,6 +241,17 @@ test("finalized migration custody ties exact SOL pool deltas to an identified tr
   assert.deepEqual(proof.successor, { address: f.successor.toBase58(), beforeAtoms: "5", afterAtoms: "47" });
   assert.deepEqual(f.transactions, [{ signature: f.signature, options: { commitment: "finalized", maxSupportedTransactionVersion: 0 } }]);
   assert.deepEqual(f.receipts, [{ commitment: "finalized", minContextSlot: 102 }]);
+});
+
+test("finalized admission evidence commits to the static wire, proof addresses and observation slot", async () => {
+  for (const f of [fixture(), fixture({ spl: true, v0: "static" })]) {
+    assert.equal((await f.verify(undefined, true, f.admission))?.signature, f.signature);
+    await assert.rejects(f.verify(undefined, true, { ...f.admission, wireHash: "0".repeat(64) }), /differs from its durable migration admission/i);
+    await assert.rejects(f.verify(undefined, true, { ...f.admission, finalizedSlot: f.response.slot + 1 }), /differs from its durable migration admission/i);
+    await assert.rejects(f.verify(undefined, true, { ...f.admission, operatorProof: f.admission.ownerProof }), /proof accounts differ/i);
+  }
+  const lookups = fixture({ spl: true, v0: true });
+  await assert.rejects(lookups.verify(undefined, true, lookups.admission), /differs from its durable migration admission/i);
 });
 
 test("classic SPL custody uses v0 loaded account indices and exact amounts above the safe integer limit", async () => {

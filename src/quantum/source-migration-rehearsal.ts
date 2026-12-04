@@ -14,7 +14,7 @@ import { observeMigrationSigningAdmission, type MigrationSigningReview } from ".
 import {
   assertRecordedMigrationTransactionCustody, FinalizedMigrationAttemptFailed, migrationSubmissionHash, migrationSubmissionSignature,
   verifyAdmittedMigrationTransaction, verifyFinalizedMigrationTransaction, verifyMigrationSubmission,
-  type MigrationSubmissionRpc, type MigrationTransactionCustody, type MigrationTransactionRpc,
+  type MigrationSubmissionRpc, type MigrationTransactionAdmission, type MigrationTransactionCustody, type MigrationTransactionRpc,
 } from "./migration-transaction-custody.js";
 import { decodeMigrationTarget, encodeMigrationTarget, migrationTargetHash, type MigrationTarget } from "./migration.js";
 import { decodeCommand, encodeCommand, MIGRATE, SOL_ASSET, type QuantumCommand } from "./messages.js";
@@ -592,6 +592,37 @@ async function assertAdmittedSubmission(tx: Tx, plan: Plan, signature: string, w
   if (!admitted.rowCount) throw new Error("Record the exact durable signing admission before staging this migration.");
 }
 
+type RecordedMigrationAttempt = { signature: string; admission?: MigrationTransactionAdmission };
+
+async function readRecordedMigrationAttempts(tx: Tx, plan: Plan, byAdmission: boolean): Promise<RecordedMigrationAttempt[]> {
+  if (!byAdmission) {
+    const { rows } = await tx.query<{ signature: string }>(
+      `SELECT signature FROM source_migration_submission_attempts
+       WHERE receipt_address=$1 ORDER BY created_at, signature`, [plan.receiptAddress],
+    );
+    return rows;
+  }
+  const { rows } = await tx.query<{
+    signature: string;
+    wire_hash: string;
+    owner_proof: string;
+    operator_proof: string;
+    finalized_slot: string;
+  }>(
+    `SELECT a.signature,a.wire_hash,a.owner_proof,a.operator_proof,a.finalized_slot
+     FROM source_migration_signing_admissions a
+     JOIN source_migration_successor_writer w ON w.singleton AND w.fingerprint=a.writer_fingerprint
+     LEFT JOIN source_migration_submission_attempts s USING (receipt_address,signature)
+     WHERE a.receipt_address=$1 AND a.plan_hash=$2
+     ORDER BY s.created_at NULLS LAST,a.finalized_slot,a.signature`,
+    [plan.receiptAddress, plan.hash],
+  );
+  return rows.map(({ signature, wire_hash, owner_proof, operator_proof, finalized_slot }) => ({
+    signature,
+    admission: { wireHash: wire_hash, ownerProof: owner_proof, operatorProof: operator_proof, finalizedSlot: Number(finalized_slot) },
+  }));
+}
+
 /** Reserve a reviewed plan before submitting a migration in an isolated rehearsal. */
 export async function reserveSourceMigration(
   db: Database,
@@ -763,16 +794,13 @@ export async function settleSourceMigration(
   const plan = migrationPlan(binding, command, target);
   const byTransaction = requiresTransactionCustody(db);
   const bySubmission = requiresSubmissionRecord(db);
+  const byAdmission = db.migrationVersions.includes(24);
   if (!byTransaction && transactionSignature !== undefined)
     throw new Error("Transaction-scoped custody requires rehearsal schema version 9.");
   const { record: previousRecord, attempts } = await db.atomic(async (tx) => {
     const record = await requireHold(tx, db, binding, plan);
     if (!bySubmission || record.finalizedSlot !== null || record.expiry) return { record, attempts: [] };
-    const { rows } = await tx.query<{ signature: string }>(
-      `SELECT signature FROM source_migration_submission_attempts
-       WHERE receipt_address=$1 ORDER BY created_at, signature`, [plan.receiptAddress],
-    );
-    return { record, attempts: rows.map(({ signature }) => signature) };
+    return { record, attempts: await readRecordedMigrationAttempts(tx, plan, byAdmission) };
   });
   const previous = unexpiredHold(previousRecord);
   const strict = requiresCustody(db);
@@ -781,6 +809,7 @@ export async function settleSourceMigration(
   const witnessConnection = previous.finalizedSlot === null ? independentWitness(db, connection, witness) : undefined;
   const floor = Math.max(previous.observedAbsentSlot + 1, previous.finalizedSlot ?? 0, minContextSlot);
   let transaction: MigrationTransactionCustody | null = null;
+  let verifiedAdmission: MigrationTransactionAdmission | undefined;
   let corroboratedSlot: number | undefined;
   let snapshot: MigrationCustodySnapshot | undefined;
   let finalizedSlot: number | undefined;
@@ -788,19 +817,23 @@ export async function settleSourceMigration(
     const baseline = requireCustodyBaseline(previousRecord, plan);
     if (byTransaction) {
       if (!bySubmission && !transactionSignature) throw new Error("A migration transaction signature is required.");
-      if (bySubmission && transactionSignature !== undefined && !attempts.includes(transactionSignature))
+      const candidates = bySubmission
+        ? attempts.filter(({ signature }) => transactionSignature === undefined || transactionSignature === signature)
+        : [{ signature: transactionSignature! }];
+      if (bySubmission && transactionSignature !== undefined && candidates.length === 0)
         throw new Error("The migration transaction signature has not been recorded for this hold.");
-      if (bySubmission && attempts.length === 0)
+      if (candidates.length === 0) {
+        if (byAdmission) return null;
         throw new Error("Record a signed migration transaction before settlement.");
-      const candidates = transactionSignature === undefined ? attempts : [transactionSignature];
+      }
       const rpc = transactionRpc(connection);
       const witnessRpc = witnessConnection && transactionRpc(witnessConnection);
-      for (const signature of candidates) {
+      for (const { signature, admission } of candidates) {
         try {
           const input = {
             deployment: plan.deployment, command: plan.command, target: plan.target,
             signature, observedAbsentSlot: baseline.finalizedSlot, minContextSlot: floor,
-            requireReceiptAfterExecution: supportsStoredPlans(db),
+            requireReceiptAfterExecution: supportsStoredPlans(db), admission,
           };
           if (witnessRpc) {
             const agreement = await corroborateMigrationTransaction(
@@ -814,7 +847,10 @@ export async function settleSourceMigration(
         } catch (error) {
           if (!bySubmission || !(error instanceof FinalizedMigrationAttemptFailed)) throw error;
         }
-        if (transaction) break;
+        if (transaction) {
+          verifiedAdmission = admission;
+          break;
+        }
       }
       finalizedSlot = transaction?.receiptSlot;
     } else {
@@ -842,10 +878,20 @@ export async function settleSourceMigration(
     const record = await requireHold(tx, db, binding, plan);
     const hold = unexpiredHold(record);
     if (hold.finalizedSlot !== null) {
-      if (strict) requireCustodyResult(record, plan, transactionSignature);
+      if (strict) requireCustodyResult(record, plan, byAdmission ? transaction?.signature ?? transactionSignature : transactionSignature);
       return hold;
     }
     if (db.migrationVersions.includes(19)) await requireDurableSuccessorCommit(tx);
+    if (byAdmission) {
+      if (!transaction || !verifiedAdmission || corroboratedSlot === undefined)
+        throw new Error("Source settlement requires corroborated evidence for an admitted transaction.");
+      await assertAdmittedSubmission(tx, plan, transaction.signature, verifiedAdmission.wireHash);
+      await tx.query(
+        `INSERT INTO source_migration_submission_attempts (receipt_address, signature)
+         VALUES ($1, $2) ON CONFLICT (receipt_address, signature) DO NOTHING`,
+        [plan.receiptAddress, transaction.signature],
+      );
+    }
     const { asset, policy, amount } = hold;
     const backing = await tx.query(
       "UPDATE assets SET backing=backing-$2 WHERE mint=$1 AND backing >= $2", [asset, amount],
@@ -879,7 +925,7 @@ export async function settleSourceMigration(
       await tx.query(outcome, [hold.receiptAddress, slot]);
     }
     return { ...hold, finalizedSlot: slot };
-  });
+  }, byAdmission ? { requireCommitAcknowledgement: true } : undefined);
 }
 
 /** Read the immutable debit for the exact approved plan in a pinned rehearsal ledger. */
@@ -1150,7 +1196,7 @@ export async function resumeSourceMigration(
   const refresh = (receiptPresent = false) => db.atomic(async (tx) =>
     recordedResolution(tx, await requireHold(tx, db, binding, plan), plan, receiptPresent),
   );
-  if (loaded.initial.reason === "awaiting_finality") {
+  const settle = async (): Promise<ResumedSourceMigration | null> => {
     try {
       const debit = await settleSourceMigration(db, plan.deployment, connection, plan.command, plan.target, minContextSlot, undefined, witness);
       if (debit) return refresh();
@@ -1158,13 +1204,26 @@ export async function resumeSourceMigration(
       if (error instanceof SourceMigrationExpired) return refresh();
       throw error;
     }
+    return null;
+  };
+  const staged = loaded.initial.reason === "awaiting_finality";
+  if (staged) {
+    const result = await settle();
+    if (result) return result;
   }
   try {
     const expiry = await releaseExpiredSourceMigration(db, plan.deployment, connection, plan.command, plan.target, minContextSlot, witness);
     return expiry ? { state: "expired", expiry } : refresh();
   } catch (error) {
     if (error instanceof SourceMigrationDebited) return refresh();
-    if (error instanceof SourceMigrationReceiptPresent) return refresh(true);
+    if (error instanceof SourceMigrationReceiptPresent) {
+      // Check unstaged admissions once the retained receipt shows there is evidence to recover.
+      if (!staged && db.migrationVersions.includes(24)) {
+        const result = await settle();
+        if (result) return result;
+      }
+      return refresh(true);
+    }
     throw error;
   }
 }
