@@ -37,7 +37,9 @@ import {
   readSettledSourceMigration,
   recordSourceMigrationSubmission,
   reserveSourceMigration,
+  resumeSourceMigration,
   settleSourceMigration,
+  type SourceMigrationHold,
 } from "../src/quantum/source-migration-rehearsal.js";
 import { pinSuccessorReceiptRehearsal, type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
 import { QuantumVault } from "../src/quantum/vault.js";
@@ -56,7 +58,7 @@ const DATABASE = "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/ze
 
 for (const handoff of [false, true]) test(
   handoff
-    ? "compiled vaults resume a staged migration across database connections before credit and payout"
+    ? "compiled vaults resume a migration by receipt address across database connections before credit and payout"
     : "compiled vaults and two ledgers reconcile a real migration and a payout requiring the successor keys",
   {
     timeout: 180_000,
@@ -189,7 +191,7 @@ for (const handoff of [false, true]) test(
       f.operatorRecord, command, f.sign(f.operator, command),
     );
     const suffix = randomBytes(6).toString("hex");
-    const sourceVersions = handoff ? [1, 2, 6, 7, 8, 9, 10] : [1, 2, 6, 7, 8, 9];
+    const sourceVersions = handoff ? [1, 2, 6, 7, 8, 9, 10, 11] : [1, 2, 6, 7, 8, 9];
     const sourceDb = new Database(DATABASE, `qubit_source_rehearsal_${suffix}`, sourceVersions);
     const successorDb = new Database(DATABASE, `qubit_successor_rehearsal_${suffix}`, [1, 2, 5]);
     t.after(async () => {
@@ -292,6 +294,19 @@ for (const handoff of [false, true]) test(
           const abandoned = signAttempt(1);
           const broadcast = signAttempt(2);
           assert.notEqual(abandoned.signature, broadcast.signature);
+          const stagedDuringRead = await resumeSourceMigration(sourceDb, {
+            ...sourceRpc,
+            async getMultipleAccountsInfoAndContext(keys: PublicKey[]) {
+              assert.equal(keys.length, 2, "The hold initially has no submission attempts");
+              assert.equal(
+                await recordSourceMigrationSubmission(sourceDb, deployment, f.bank, command, target, abandoned.raw),
+                abandoned.signature,
+              );
+              return f.bank.getMultipleAccountsInfoAndContext(keys);
+            },
+          }, hold.receiptAddress);
+          assert.ok(stagedDuringRead?.state === "reserved");
+          assert.equal(stagedDuringRead.reason, "awaiting_finality");
           for (const attempt of [abandoned, broadcast, abandoned]) {
             assert.equal(
               await recordSourceMigrationSubmission(sourceDb, deployment, f.bank, command, target, attempt.raw),
@@ -304,8 +319,14 @@ for (const handoff of [false, true]) test(
           );
           const expected = [abandoned.signature, broadcast.signature].sort();
           assert.deepEqual(rows.map(({ signature }) => signature), expected);
+          const clock = f.bank.svm.getClock();
+          assert.ok(clock.slot > BigInt(hold.observedAbsentSlot));
+          assert.ok(clock.unixTimestamp < BigInt(command.expiresAt));
           const beforeReads = transactionReads.length;
-          assert.equal(await settleSourceMigration(sourceDb, deployment, sourceRpc, command, target), null);
+          const pending = await resumeSourceMigration(sourceDb, sourceRpc, hold.receiptAddress);
+          assert.ok(pending?.state === "reserved");
+          assert.equal(pending.reason, "awaiting_finality");
+          assert.deepEqual(pending.hold, hold);
           assert.deepEqual(transactionReads.slice(beforeReads).sort(), expected);
           signature = await f.bank.sendRawTransaction(broadcast.raw);
           assert.equal(signature, broadcast.signature);
@@ -381,10 +402,18 @@ for (const handoff of [false, true]) test(
         `INSERT INTO source_migration_outcomes (receipt_address, finalized_slot, outcome, transaction_custody)
          VALUES ($1, $2, 'debited', $3)`, [hold.receiptAddress, receiptSlot, { signature: unrelatedSignature }],
       ), { code: "23503" });
-      await assert.rejects(settleSourceMigration(resumedSource, deployment, {
+      await assert.rejects(resumeSourceMigration(resumedSource, {
         ...sourceRpc,
         async getTransaction() { throw new Error("Fixture RPC temporarily unavailable."); },
-      }, command, target, receiptSlot), /temporarily unavailable/);
+      }, hold.receiptAddress, receiptSlot), /temporarily unavailable/);
+      await assert.rejects(resumeSourceMigration(resumedSource, {
+        ...sourceRpc,
+        async getMultipleAccountsInfoAndContext(keys: PublicKey[]) {
+          assert.equal(keys.length, 3, "A missing receipt after finalized execution must not trigger expiry");
+          const result = await f.bank.getMultipleAccountsInfoAndContext(keys);
+          return { context: result.context, value: [null, ...result.value.slice(1)] };
+        },
+      }, hold.receiptAddress, receiptSlot), /succeeded but its required receipt is missing/);
     } else {
       await assert.rejects(
         settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, receiptSlot),
@@ -401,10 +430,21 @@ for (const handoff of [false, true]) test(
     assert.deepEqual(await sourceLedger.balance(f.policy, SOL_ASSET), {
       privateAtoms: "3000000", reservedAtoms: amount,
     });
-    const debit = await settleSourceMigration(
-      handoff ? resumedSource : sourceDb, deployment, sourceRpc, command, target, receiptSlot,
-      handoff ? undefined : migrationSignature,
-    );
+    let debit: SourceMigrationHold | null;
+    if (handoff) {
+      const resumed = await resumeSourceMigration(resumedSource, sourceRpc, hold.receiptAddress, receiptSlot);
+      assert.ok(resumed?.state === "debited");
+      debit = resumed.hold;
+      assert.deepEqual(debit, { ...hold, finalizedSlot: receiptSlot });
+      const offline = {
+        async getGenesisHash(): Promise<never> { throw new Error("Unexpected chain request"); },
+        async getAccountInfoAndContext(): Promise<never> { throw new Error("Unexpected receipt request"); },
+        async getMultipleAccountsInfoAndContext(): Promise<never> { throw new Error("Unexpected finalized observation"); },
+      };
+      assert.deepEqual(await resumeSourceMigration(resumedSource, offline, hold.receiptAddress), resumed);
+    } else {
+      debit = await settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, receiptSlot, migrationSignature);
+    }
     const { rows: [recorded] } = await sourceDb.pool.query(
       `SELECT h.custody_baseline, o.custody_result, o.transaction_custody FROM source_migration_holds h
        JOIN source_migration_outcomes o USING (receipt_address) WHERE h.receipt_address=$1`,

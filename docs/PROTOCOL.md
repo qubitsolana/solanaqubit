@@ -66,6 +66,12 @@ After a timeout or restart, reopen the same reviewed plan and call `settleSource
 
 Before upgrading an existing rehearsal schema to version 10, pause its workers and resolve its open holds with the previous version. Finalized legacy debits remain readable after the upgrade.
 
+### Resume from a receipt address
+
+Schema version 11 saves the exact reviewed command and successor commitment with each new hold. Use `resumeSourceMigration(sourceDb, rpc, receiptAddress)` after a restart. It recovers the plan from the pinned local ledger, checks recorded attempts, and reports whether the funds are reserved, debited, or released at expiry. A reserved result explains whether the hold is waiting for submission, finality, or evidence for an existing receipt.
+
+An already recorded debit or expiry can be read without an RPC request. A successful finalized transaction with a missing required receipt is inconsistent evidence and keeps the funds reserved. Release still requires the finalized Clock and receipt absence in the same bank. Holds created before version 11 can use the original explicit plan after upgrading.
+
 ## Rehearse a withdrawal from a compatible successor
 
 The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. The source records version 9 transaction evidence even when a later transfer changes the successor pool. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.

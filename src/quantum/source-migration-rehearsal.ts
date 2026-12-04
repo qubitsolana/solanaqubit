@@ -13,8 +13,8 @@ import {
   verifyFinalizedMigrationTransaction, verifyMigrationSubmission,
   type MigrationSubmissionRpc, type MigrationTransactionCustody, type MigrationTransactionRpc,
 } from "./migration-transaction-custody.js";
-import { migrationTargetHash, type MigrationTarget } from "./migration.js";
-import { encodeCommand, MIGRATE, SOL_ASSET, type QuantumCommand } from "./messages.js";
+import { decodeMigrationTarget, encodeMigrationTarget, migrationTargetHash, type MigrationTarget } from "./migration.js";
+import { decodeCommand, encodeCommand, MIGRATE, SOL_ASSET, type QuantumCommand } from "./messages.js";
 import { type SuccessorReceiptRehearsal } from "./successor-receipt-credit.js";
 import { outboundReceiptAddress } from "./vault.js";
 
@@ -41,6 +41,17 @@ export type SourceMigrationExpiry = {
   clockUnixTimestamp: string;
 };
 
+type PendingReason = "awaiting_submission" | "awaiting_finality" | "receipt_needs_verification";
+
+export type ResumedSourceMigration =
+  | { state: "reserved"; hold: SourceMigrationHold; reason: PendingReason }
+  | { state: "debited"; hold: SettledSourceMigration }
+  | { state: "expired"; expiry: SourceMigrationExpiry };
+
+class SourceMigrationExpired extends Error {}
+class SourceMigrationDebited extends Error {}
+class SourceMigrationReceiptPresent extends Error {}
+
 type StoredHold = SourceMigrationHold & {
   expiry?: SourceMigrationExpiry;
   custodyBaseline?: MigrationCustodySnapshot;
@@ -54,12 +65,17 @@ function address(value: string): PublicKey {
   return key;
 }
 
-function bindingFor(db: Database, config: SuccessorReceiptRehearsal): Binding {
+function requireRehearsalSchema(db: Database): void {
   const versions = db.migrationVersions.join(",");
-  if (config.mode !== "rehearsal" || !/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(db.schema) ||
-      !["1,2,6", "1,2,6,7", "1,2,6,7,8", "1,2,6,7,8,9", "1,2,6,7,8,9,10"].includes(versions)) {
+  if (!/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(db.schema) ||
+      !["1,2,6", "1,2,6,7", "1,2,6,7,8", "1,2,6,7,8,9", "1,2,6,7,8,9,10", "1,2,6,7,8,9,10,11"].includes(versions)) {
     throw new Error("Source migration requires a dedicated rehearsal ledger.");
   }
+}
+
+function bindingFor(db: Database, config: SuccessorReceiptRehearsal): Binding {
+  requireRehearsalSchema(db);
+  if (config.mode !== "rehearsal") throw new Error("Source migration requires a dedicated rehearsal ledger.");
   assertSolanaGenesis("localnet", config.genesisHash);
   if (config.sourceProgramId === config.successorProgramId)
     throw new Error("Successor program must differ from the source program.");
@@ -98,7 +114,7 @@ function migrationPlan(binding: Binding, input: QuantumCommand, reviewedTarget: 
     successorProgramId: successorProgram, successorConfigId: successorConfig,
   };
   return {
-    source: { genesisHash, programId, configId }, deployment, command, target, receiptAddress,
+    source: { genesisHash, programId, configId }, deployment, command, commandBytes, target, receiptAddress,
     hash: digest(["qubit-source-migration-v1", ...binding, commandBytes.toString("hex")]),
   };
 }
@@ -119,6 +135,10 @@ function requiresTransactionCustody(db: Database): boolean {
 
 function requiresSubmissionRecord(db: Database): boolean {
   return db.migrationVersions.includes(10);
+}
+
+function supportsStoredPlans(db: Database): boolean {
+  return db.migrationVersions.includes(11);
 }
 
 function custodyRpc(connection: MigrationConnection): ExpiryConnection {
@@ -201,7 +221,7 @@ async function storedHold(tx: Tx, db: Database, plan: Plan): Promise<StoredHold 
 }
 
 function unexpiredHold(hold: StoredHold): SourceMigrationHold {
-  if (hold.expiry) throw new Error("The source migration expired and its nonce cannot be reused.");
+  if (hold.expiry) throw new SourceMigrationExpired("The source migration expired and its nonce cannot be reused.");
   const { expiry, custodyBaseline, custodyResult, transactionCustody, ...summary } = hold;
   return summary;
 }
@@ -348,14 +368,24 @@ export async function reserveSourceMigration(
     );
     if (!reserve.rowCount) throw new Fault("insufficient_funds", "Insufficient private balance.");
     const params = [plan.receiptAddress, plan.hash, policy, asset, amount, absentSlot];
-    await tx.query(
-      baseline
-        ? `INSERT INTO source_migration_holds (receipt_address, plan_hash, policy, asset, amount, observed_absent_slot, custody_baseline)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`
-        : `INSERT INTO source_migration_holds (receipt_address, plan_hash, policy, asset, amount, observed_absent_slot)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-      baseline ? [...params, baseline] : params,
-    );
+    if (supportsStoredPlans(db)) {
+      if (!baseline) throw new Error("A stored plan requires a verified custody baseline.");
+      await tx.query(
+        `INSERT INTO source_migration_holds
+          (receipt_address, plan_hash, policy, asset, amount, observed_absent_slot, custody_baseline, reviewed_command, reviewed_target)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [...params, baseline, plan.commandBytes, encodeMigrationTarget(plan.target)],
+      );
+    } else {
+      await tx.query(
+        baseline
+          ? `INSERT INTO source_migration_holds (receipt_address, plan_hash, policy, asset, amount, observed_absent_slot, custody_baseline)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)`
+          : `INSERT INTO source_migration_holds (receipt_address, plan_hash, policy, asset, amount, observed_absent_slot)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+        baseline ? [...params, baseline] : params,
+      );
+    }
     return { receiptAddress: plan.receiptAddress, policy, asset, amount, observedAbsentSlot: absentSlot, finalizedSlot: null };
   });
 }
@@ -454,6 +484,7 @@ export async function settleSourceMigration(
           transaction = await verifyFinalizedMigrationTransaction(rpc, {
             deployment: plan.deployment, command: plan.command, target: plan.target,
             signature, observedAbsentSlot: baseline.finalizedSlot, minContextSlot: floor,
+            requireReceiptAfterExecution: supportsStoredPlans(db),
           });
         } catch (error) {
           if (!bySubmission || !(error instanceof FinalizedMigrationAttemptFailed)) throw error;
@@ -557,7 +588,7 @@ export async function releaseExpiredSourceMigration(
   if (!supportsExpiry(db)) throw new Error("Source migration expiry requires rehearsal schema version 7.");
   const plan = migrationPlan(binding, command, target);
   const previous = await db.atomic((tx) => requireHold(tx, db, binding, plan));
-  if (previous.finalizedSlot !== null) throw new Error("The source migration has already been debited.");
+  if (previous.finalizedSlot !== null) throw new SourceMigrationDebited("The source migration has already been debited.");
   if ((await connection.getGenesisHash()) !== plan.source.genesisHash)
     throw new Error("Migration expiry RPC is on the wrong network.");
   const floor = Math.max(minContextSlot, previous.observedAbsentSlot + 1, previous.expiry?.finalizedSlot ?? 0);
@@ -579,14 +610,14 @@ export async function releaseExpiredSourceMigration(
   // Both migration instructions require expires_at > Clock::get()?.unix_timestamp.
   const timestamp = clock.data.readBigInt64LE(32);
   if (!isMigrationReceiptAbsent(receipt))
-    throw new Error("An outbound account exists for this migration. Reconcile the receipt before releasing funds.");
+    throw new SourceMigrationReceiptPresent("An outbound account exists for this migration. Reconcile the receipt before releasing funds.");
   if (previous.expiry) assertExpiryObservation(previous.expiry, slot, timestamp);
   if (timestamp < BigInt(plan.command.expiresAt)) return null;
 
   return db.atomic(async (tx) => {
     await lockAsset(tx, plan.command.asset);
     const hold = await requireHold(tx, db, binding, plan);
-    if (hold.finalizedSlot !== null) throw new Error("The source migration has already been debited.");
+    if (hold.finalizedSlot !== null) throw new SourceMigrationDebited("The source migration has already been debited.");
     if (hold.expiry) {
       assertExpiryObservation(hold.expiry, slot, timestamp);
       return hold.expiry;
@@ -605,4 +636,102 @@ export async function releaseExpiredSourceMigration(
     );
     return expiry;
   });
+}
+
+async function recordedResolution(
+  tx: Tx,
+  record: StoredHold,
+  plan: Plan,
+  receiptPresent = false,
+): Promise<ResumedSourceMigration> {
+  if (record.expiry) {
+    const expiry = record.expiry;
+    requireCustodyBaseline(record, plan);
+    if (!Number.isSafeInteger(expiry.finalizedSlot) || expiry.finalizedSlot <= record.observedAbsentSlot ||
+        BigInt(expiry.clockUnixTimestamp) < BigInt(plan.command.expiresAt))
+      throw new Error("The stored migration expiry has invalid finalized evidence.");
+    return { state: "expired", expiry };
+  }
+  const hold = unexpiredHold(record);
+  if (hold.finalizedSlot === null) {
+    requireCustodyBaseline(record, plan);
+    if (receiptPresent) return { state: "reserved", hold, reason: "receipt_needs_verification" };
+    const attempt = await tx.query(
+      "SELECT 1 FROM source_migration_submission_attempts WHERE receipt_address=$1 LIMIT 1", [plan.receiptAddress],
+    );
+    const reason = attempt.rowCount ? "awaiting_finality" : "awaiting_submission";
+    return { state: "reserved", hold, reason };
+  }
+  requireCustodyResult(record, plan);
+  return { state: "debited", hold: { ...hold, finalizedSlot: hold.finalizedSlot } };
+}
+
+/** Reconcile an isolated source hold from the stored plan and recorded attempts. */
+export async function resumeSourceMigration(
+  db: Database,
+  connection: MigrationConnection & ExpiryConnection,
+  receiptAddress: string,
+  minContextSlot = 0,
+): Promise<ResumedSourceMigration | null> {
+  requireRehearsalSchema(db);
+  if (!supportsStoredPlans(db)) throw new Error("Resuming by receipt requires rehearsal schema version 11.");
+  address(receiptAddress);
+  if (!Number.isSafeInteger(minContextSlot) || minContextSlot < 0)
+    throw new Error("Invalid minimum finalized slot.");
+
+  const loaded = await db.atomic(async (tx) => {
+    await assertIsolated(tx, db);
+    const { rows: [row] } = await tx.query<{
+      reviewed_command: Buffer | null;
+      reviewed_target: Buffer | null;
+      genesis_hash: string | null;
+      source_program_id: string;
+      source_config_id: string;
+      successor_program_id: string;
+      successor_config_id: string;
+    }>(
+      `SELECT h.reviewed_command, h.reviewed_target, b.genesis_hash, b.source_program_id,
+              b.source_config_id, b.successor_program_id, b.successor_config_id
+       FROM source_migration_holds h LEFT JOIN source_migration_binding b ON b.singleton
+       WHERE h.receipt_address=$1`,
+      [receiptAddress],
+    );
+    if (!row) return null;
+    if (!row.genesis_hash) throw new Error("The rehearsal ledger has no pinned migration deployment.");
+    if (!row.reviewed_command || !row.reviewed_target)
+      throw new Error("This legacy hold requires its original reviewed plan.");
+    const binding = bindingFor(db, {
+      mode: "rehearsal", genesisHash: row.genesis_hash,
+      sourceProgramId: row.source_program_id, sourceConfigId: row.source_config_id,
+      successorProgramId: row.successor_program_id, successorConfigId: row.successor_config_id,
+    });
+    const plan = migrationPlan(binding, decodeCommand(row.reviewed_command), decodeMigrationTarget(row.reviewed_target));
+    if (plan.receiptAddress !== receiptAddress)
+      throw new Error("The stored plan does not match this migration receipt address.");
+    const hold = await requireHold(tx, db, binding, plan);
+    return { plan, binding, initial: await recordedResolution(tx, hold, plan) };
+  });
+  if (!loaded || loaded.initial.state !== "reserved") return loaded?.initial ?? null;
+
+  const { plan, binding } = loaded;
+  const refresh = (receiptPresent = false) => db.atomic(async (tx) =>
+    recordedResolution(tx, await requireHold(tx, db, binding, plan), plan, receiptPresent),
+  );
+  if (loaded.initial.reason === "awaiting_finality") {
+    try {
+      const debit = await settleSourceMigration(db, plan.deployment, connection, plan.command, plan.target, minContextSlot);
+      if (debit) return refresh();
+    } catch (error) {
+      if (error instanceof SourceMigrationExpired) return refresh();
+      throw error;
+    }
+  }
+  try {
+    const expiry = await releaseExpiredSourceMigration(db, plan.deployment, connection, plan.command, plan.target, minContextSlot);
+    return expiry ? { state: "expired", expiry } : refresh();
+  } catch (error) {
+    if (error instanceof SourceMigrationDebited) return refresh();
+    if (error instanceof SourceMigrationReceiptPresent) return refresh(true);
+    throw error;
+  }
 }

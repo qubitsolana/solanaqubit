@@ -273,7 +273,7 @@ export async function verifyMigrationSubmission(
 /** Check evidence from a trusted finalized rehearsal RPC for a single migration transaction. */
 export async function verifyFinalizedMigrationTransaction(
   connection: MigrationTransactionRpc,
-  input: Plan & { signature: string; minContextSlot?: number },
+  input: Plan & { signature: string; minContextSlot?: number; requireReceiptAfterExecution?: boolean },
 ): Promise<MigrationTransactionCustody | null> {
   const plan = structuredClone(input);
   const { deployment, command, target, signature, observedAbsentSlot, minContextSlot = 0 } = plan;
@@ -334,7 +334,11 @@ export async function verifyFinalizedMigrationTransaction(
   const receipt = await observeMigrationProofs(
     connection, plan, custody, ownerProof, operatorProof, Math.max(slot, minContextSlot), true,
   );
-  if (!receipt) return null;
+  if (!receipt) {
+    if (plan.requireReceiptAfterExecution)
+      throw new Error("The finalized migration succeeded but its required receipt is missing.");
+    return null;
+  }
   const proof: MigrationTransactionCustody = {
     signature, transactionSlot: slot, receiptSlot: receipt.finalizedSlot, genesisHash,
     planHash: custody.planHash, receiptAddress: receipt.address, asset: command.asset, source, successor,
