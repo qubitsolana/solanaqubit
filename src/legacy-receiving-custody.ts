@@ -89,8 +89,8 @@ function verifyProgram(
   return createHash("sha256").update(code).digest("hex");
 }
 
-function verifyVault(
-  accounts: Accounts,
+export function legacyReceiverDepositsPaused(
+  state: Buffer,
   receiver: MigrationReceiver,
   review: LegacyReceivingCustodyBinding["vaultReview"],
 ) {
@@ -101,11 +101,21 @@ function verifyVault(
   const [expectedConfig, bump] = PublicKey.findProgramAddressSync(
     [Buffer.from("config"), admin.toBuffer()], program,
   );
-  const state = accountData(accounts, config, program, false, 106);
-  if (!expectedConfig.equals(config) || !state.subarray(0, 8).equals(configuration) ||
+  if (state.length !== 106 || !expectedConfig.equals(config) || !state.subarray(0, 8).equals(configuration) ||
       !state.subarray(8, 40).equals(admin.toBuffer()) || !state.subarray(40, 72).equals(admin.toBuffer()) ||
-      !state.subarray(72, 104).equals(operator.toBuffer()) || state[104] !== 1 || state[105] !== bump)
-    throw new Error("The paused receiving vault configuration differs from the reviewed admin, operator or PDA.");
+      !state.subarray(72, 104).equals(operator.toBuffer()) || ![0, 1].includes(state[104]!) || state[105] !== bump)
+    throw new Error("The receiving vault configuration differs from the reviewed admin, operator or PDA.");
+  return state[104] === 1;
+}
+
+function verifyVault(
+  accounts: Accounts, receiver: MigrationReceiver, review: LegacyReceivingCustodyBinding["vaultReview"],
+) {
+  const program = address(receiver.programId);
+  const config = address(receiver.configId);
+  const state = accountData(accounts, config, program, false, 106);
+  if (!legacyReceiverDepositsPaused(state, receiver, review))
+    throw new Error("The receiving vault deposits must be paused at the reviewed bank.");
 
   for (const { mint } of receiver.assets) {
     const mintKey = address(mint);

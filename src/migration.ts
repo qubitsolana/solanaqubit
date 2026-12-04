@@ -310,6 +310,37 @@ export async function pinLegacyPaymentMigration(db: Database, review: LegacyPaym
   });
 }
 
+export async function assertLegacyPaymentRuntimeBinding(
+  db: Database,
+  review: LegacyPaymentMigrationReview,
+  runtime: { genesisHash: string; programId: string; configId: string; mint: string; decimals: number; operator?: string },
+): Promise<string> {
+  requireMigrationSchema(db);
+  const { legacyPaymentMigrationPolicy } = await import("./legacy-payment-migration.js");
+  const policy = legacyPaymentMigrationPolicy(review);
+  const { receiver } = review.source;
+  if (runtime.genesisHash !== receiver.genesisHash || runtime.programId !== receiver.programId ||
+      runtime.configId !== receiver.configId ||
+      !receiver.assets.some(({ mint, decimals }) => mint === runtime.mint && decimals === runtime.decimals) ||
+      (runtime.operator !== undefined && runtime.operator !== review.receivingVault.operator))
+    throw new Fault("legacy_runtime_mismatch", "This runtime configuration differs from the reviewed legacy receiver.", 409);
+  return db.atomic(async (tx) => {
+    const state = await lockState(tx);
+    if (!(await usesLegacyPolicy(tx)) || (await ledgerId(tx)) !== policy.receivingLedgerId)
+      throw new Fault("legacy_runtime_mismatch", "Use the exact legacy receiving ledger for this runtime.", 409);
+    await assertLegacyPolicy(tx, policy);
+    await assertAssets(tx, receiver);
+    if (state.mode === "serving") {
+      const activation = await tx.query(
+        "SELECT 1 FROM schema_migrations WHERE version=18",
+      );
+      if (!state.migration_id || !activation.rowCount)
+        throw new Fault("legacy_runtime_mismatch", "The legacy receiver has no guarded service activation.", 409);
+    }
+    return state.mode;
+  });
+}
+
 export async function importLegacyCustodyApproved(
   ledger: Ledger,
   snapshot: Snapshot,

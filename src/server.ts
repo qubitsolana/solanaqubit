@@ -25,6 +25,7 @@ export type ServerOptions = {
   network: "localnet" | "devnet" | "mainnet-beta";
   origin: string;
   feeAtoms: string;
+  legacyReceiver?: boolean;
 };
 async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
   let length = 0;
@@ -81,7 +82,7 @@ export function createApplication(options: ServerOptions) {
   function acceptsPaymentWrites(state: string | undefined) {
     return (
       state === "serving" ||
-      (state === "isolated" && options.network === "localnet")
+      (state === "isolated" && options.network === "localnet" && !options.legacyReceiver)
     );
   }
   async function writesAllowed() {
@@ -91,9 +92,22 @@ export function createApplication(options: ServerOptions) {
     if (!acceptsPaymentWrites(state)) return false;
     if (state === "isolated") return true;
     const checks = await db.pool.query(
-      "SELECT component FROM runtime_health WHERE healthy AND checked_at>now()-interval '30 seconds' AND component IN ('observer','settlement','reconciliation')",
+      `SELECT h.component FROM runtime_health h CROSS JOIN deployment_state d
+         WHERE d.singleton AND d.mode='serving' AND h.healthy
+         AND h.checked_at > now()-interval '30 seconds'
+         AND (d.activated_at IS NULL OR h.checked_at >= d.activated_at)
+         AND h.component IN ('observer','settlement','reconciliation')`,
     );
     return checks.rowCount === 3;
+  }
+  async function depositsAllowed() {
+    if (!options.legacyReceiver) return true;
+    const result = await db.pool.query(
+      `SELECT 1 FROM runtime_health h CROSS JOIN deployment_state d
+         WHERE d.singleton AND d.mode='serving' AND h.component='deposit_admission' AND h.healthy
+         AND h.checked_at > now()-interval '30 seconds' AND h.checked_at >= d.activated_at`,
+    );
+    return result.rowCount === 1;
   }
   async function configuration() {
     const allow = await writesAllowed();
@@ -116,7 +130,7 @@ export function createApplication(options: ServerOptions) {
       },
       capabilities: {
         healthy: allow,
-        deposit: allow,
+        deposit: allow && await depositsAllowed(),
         send: allow,
         withdraw: allow,
         reason: allow
@@ -256,6 +270,9 @@ export function createApplication(options: ServerOptions) {
             "This backend is not enabled for production writes.",
             503,
           );
+        if ((route.pathname === "/v2/deposits/build" || route.pathname === "/v2/deposits/submit") &&
+            !(await depositsAllowed()))
+          throw new Fault("deposits_paused", "The receiving vault is paused for new deposits.", 503);
         const b = await body(req);
         if (route.pathname === "/v2/intents")
           return send(

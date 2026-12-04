@@ -131,6 +131,10 @@ node build/src/legacy-payment-migration-cli.js apply --review review.json --evid
 
 `check` emits the exact message for the approved signer. Store the detached signature in `approval.txt`. Set `DATABASE_URL` or `DATABASE_URL_FILE` for the pinned receiving database. Set `TREASURY_WALLET` to its reviewed treasury for `apply`. The importer rechecks the archives, account observations and signature, then commits the balances and receipts in one transaction. An exact retry returns the existing migration ID. The receiving ledger stays frozen until a separate activation check verifies current custody and writer isolation.
 
+Bind the receiving runtime to the exact ledger with `LEGACY_PAYMENT_SCHEMA` and `LEGACY_PAYMENT_REVIEW_FILE`. The review must match the pinned policy and asset inventory. The runtime checks the Solana genesis, program, vault configuration, asset decimals and settlement operator against that review.
+
+The activation evidence extends the same finalized public archive after the custody transfer. It requires a fresh paused receiving bank, the expected backing and a fresh signed source retirement observation. Once the ledger enters serving mode, the API waits for worker checks from the current activation. New deposits also require a current finalized observation that the receiving vault has opened deposits. Previously finalized deposit receipts can still be credited while new deposits are paused.
+
 ## Local verification
 
 Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.

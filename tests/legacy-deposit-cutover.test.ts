@@ -14,6 +14,11 @@ import {
 } from "../src/legacy-deposit-cutover.js";
 import { legacyDepositEventId } from "../src/legacy-deposit-credit.js";
 import {
+  type LegacyActivationPublicEvidence,
+  legacyActivationPublicObservationMessage,
+  verifyLegacyActivationPublicBank,
+} from "../src/legacy-activation-public-bank.js";
+import {
   type LegacyEscrowCustodyEvidence,
   type LegacyEscrowCustodyReview,
   legacyEscrowCustodyObservationMessage,
@@ -40,6 +45,7 @@ import {
   verifyLegacyWithdrawalCutover,
 } from "../src/legacy-withdrawal-cutover.js";
 import {
+  assertLegacyPaymentRuntimeBinding,
   importLegacyCustodyApproved,
   PAYMENT_MIGRATION_VERSIONS,
   readMigrationReceiver,
@@ -686,6 +692,17 @@ test("legacy receiving CLI checks both custody proofs and imports exact signed w
   }), /disagree on the exact escrow cutoff bank/);
   assert.deepEqual(cli("check", args), proof);
   assert.equal(cli("pin", ["--review", reviewPath, "--schema", db.db.schema]).receivingLedgerId, receiver.ledgerId);
+  const runtime = {
+    genesisHash: receiver.genesisHash, programId: receiver.programId, configId: receiver.configId,
+    mint: mintId, decimals: 6, operator: vault.vaultReview.operator,
+  };
+  await assertLegacyPaymentRuntimeBinding(db.db, plan, runtime);
+  await assert.rejects(assertLegacyPaymentRuntimeBinding(db.db, plan, {
+    ...runtime, operator: vault.vaultReview.admin,
+  }), { code: "legacy_runtime_mismatch" });
+  await assert.rejects(assertLegacyPaymentRuntimeBinding(db.db, {
+    ...plan, approver: f.custodyReview.observers[1].signer,
+  }, runtime), { code: "legacy_policy_mismatch" });
   const approved = f.approve(proof.approvalMessage);
   await writeFile(approvalPath, approved, { mode: 0o600 });
   const importOnce = () => importLegacyCustodyApproved(db.ledger, f.snapshot, plan, evidence, approved);
@@ -711,6 +728,35 @@ test("legacy receiving CLI checks both custody proofs and imports exact signed w
        FROM deployment_state JOIN payment_legacy_migration_receipt USING (migration_id)`,
   );
   assert.deepEqual(stored, { mode: "frozen", migrationId: proof.snapshotSha256, transfer: proof.receivingTransferSha256 });
+
+  const prior = transfer.review.through;
+  const latest = { slot: prior.slot + 1, blockhash: key(90).toBase58() };
+  const activatedBank = { ...evidence.receivingVault.closing, tip: latest };
+  const quietBlock = { ...latest, parentSlot: prior.slot, previousBlockhash: prior.blockhash, transactions: [] };
+  const pairedBanks = { opening: evidence.receivingVault.opening, closing: activatedBank };
+  const activationBinding = { review: plan, imported: proof, opening: pairedBanks.opening };
+  const afterImport: LegacyActivationPublicEvidence = {
+    closing: activatedBank,
+    observedAtMs: 1770000001000,
+    archives: [
+      { ...transfer.evidence.archives[0], blocks: [quietBlock] },
+      { ...transfer.evidence.archives[1], blocks: [quietBlock] },
+    ],
+    custodyAttestations: f.observe((name) =>
+      legacyReceivingCustodyObservationMessage({ ...binding, through: latest }, pairedBanks, name)),
+    freshnessAttestations: [],
+  };
+  afterImport.freshnessAttestations = f.observe((name) =>
+    legacyActivationPublicObservationMessage(activationBinding, afterImport, name));
+  const clock = { notBeforeMs: 1770000000000, nowMs: 1770000001050, maxAgeMs: 100 };
+  assert.equal(verifyLegacyActivationPublicBank(activationBinding, afterImport, clock).through.slot, latest.slot);
+  assert.throws(() => verifyLegacyActivationPublicBank(activationBinding, afterImport, {
+    ...clock, nowMs: clock.nowMs + clock.maxAgeMs,
+  }), /trusted freshness window/);
+  assert.throws(() => verifyLegacyActivationPublicBank(activationBinding, {
+    ...afterImport, observedAtMs: afterImport.observedAtMs + 1,
+  }, clock), /valid freshness signature/);
+
   const alternate = { ...evidence, receivingVault: receivingEvidence(100n) };
   const alternateProof = verifyLegacyPaymentMigration(f.snapshot, plan, alternate);
   assert.notEqual(alternateProof.receivingTransferSha256, proof.receivingTransferSha256);

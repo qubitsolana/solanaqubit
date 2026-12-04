@@ -268,6 +268,69 @@ function findMoves(
   return moves.flatMap(({ scope }) => done.has(scope.mint) ? [done.get(scope.mint)!] : []);
 }
 
+function deploymentAccounts(payment: LegacyWithdrawalCutoverReview, receiver: MigrationReceiver): string[] {
+  const { escrow, mints } = payment.deposit;
+  const accounts = [escrow.instance, receiver.configId, escrow.programId, receiver.programId];
+  const receivingProgram = address(receiver.programId);
+  const destination = address(receiver.configId);
+  for (const candidate of [address(escrow.programId), receivingProgram]) {
+    const [programData] = PublicKey.findProgramAddressSync([candidate.toBuffer()], upgradeableLoader);
+    accounts.push(programData.toBase58());
+  }
+  for (const mint of mints) {
+    const [policy] = PublicKey.findProgramAddressSync([
+      Buffer.from("asset"), destination.toBuffer(), address(mint.mint).toBuffer(),
+    ], receivingProgram);
+    accounts.push(policy.toBase58());
+  }
+  return accounts;
+}
+
+/** Keep the receiver paused while both archives cover all custody accounts through activation review. */
+export function verifyLegacyCustodyQuietInterval(
+  payment: LegacyWithdrawalCutoverReview,
+  receiver: MigrationReceiver,
+  lower: LegacyBlockAnchor,
+  upper: LegacyBlockAnchor,
+  archives: LegacyCustodyTransferEvidence["archives"],
+): string {
+  validateReceiver(receiver);
+  const { escrow, archive, mints } = payment.deposit;
+  demand(receiver.genesisHash === archive.genesisHash && lower.slot >= payment.escrowThrough.slot,
+    "custody activation must extend the reviewed escrow history");
+  verifyLegacyCutoverArchive(archives, { providers: archive.providers, genesisHash: archive.genesisHash, lower, upper });
+  const source = address(escrow.instance);
+  const destination = address(receiver.configId);
+  const program = address(escrow.programId);
+  const accounts = deploymentAccounts(payment, receiver);
+  accounts.push(PublicKey.findProgramAddressSync([Buffer.from("withdrawal_bitmap"), source.toBuffer()], program)[0]
+    .toBase58());
+  for (const { mint } of mints) {
+    const key = address(mint);
+    const [gate] = PublicKey.findProgramAddressSync([Buffer.from("allowed_mint"), source.toBuffer(), key.toBuffer()], program);
+    accounts.push(gate.toBase58(), tokenAddress(source, key).toBase58(), tokenAddress(destination, key).toBase58());
+  }
+  for (const witness of archives) {
+    for (const block of witness.blocks) {
+      for (const transaction of block.transactions) {
+        const resolved = resolveSuccessfulTransaction(transaction);
+        demand(!resolved || !hasWritableAccount(resolved, accounts),
+          "custody or vault state was writable after the reviewed transfer");
+      }
+    }
+  }
+  return digest({
+    format: "qubit-legacy-post-transfer-quiet-v1",
+    genesis: archive.genesisHash,
+    providers: archive.providers,
+    receiver: receiver.ledgerId,
+    lower: [lower.slot, lower.blockhash],
+    upper: [upper.slot, upper.blockhash],
+    accounts: accounts.sort(),
+    blocks: archives[0].blocks.map(({ slot, blockhash }) => [slot, blockhash]),
+  });
+}
+
 export function verifyLegacyCustodyTransfer(
   payment: LegacyWithdrawalCutoverReview,
   receiver: MigrationReceiver,
@@ -325,18 +388,7 @@ export function verifyLegacyCustodyTransfer(
   verifyLegacyCutoverArchive(evidence.archives, {
     providers: archive.providers, genesisHash: archive.genesisHash, lower: payment.escrowThrough, upper: review.through,
   });
-  const protectedAccounts = [escrow.instance, receiver.configId, escrow.programId, receiver.programId];
-  const receivingProgram = address(receiver.programId);
-  for (const candidate of [program, receivingProgram]) {
-    const [programData] = PublicKey.findProgramAddressSync([candidate.toBuffer()], upgradeableLoader);
-    protectedAccounts.push(programData.toBase58());
-  }
-  for (const mint of mints) {
-    const [policy] = PublicKey.findProgramAddressSync([
-      Buffer.from("asset"), destination.toBuffer(), address(mint.mint).toBuffer(),
-    ], receivingProgram);
-    protectedAccounts.push(policy.toBase58());
-  }
+  const protectedAccounts = deploymentAccounts(payment, receiver);
   const first = findMoves(evidence.archives[0], receiver.configId, review, moves, protectedAccounts);
   const second = findMoves(evidence.archives[1], receiver.configId, review, moves, protectedAccounts);
   demand(JSON.stringify(first) === JSON.stringify(second), "archive witnesses disagree on the custody release");
