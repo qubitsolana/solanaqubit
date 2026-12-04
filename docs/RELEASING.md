@@ -151,6 +151,32 @@ Emergency freeze closes new payment admissions on that receiver. Reconcile previ
 
 Use a PostgreSQL 16 or later service login with read access to the migration and activation records. Give ledger workers the usual payment-table grants and column-level `UPDATE (singleton)` on `deployment_state` for row locking. Keep ownership, schema creation and writes to migration and activation metadata with the migration role. Check grants inherited by the service login and roles it can assume. [PostgreSQL row locking](https://www.postgresql.org/docs/16/sql-select.html) · [Privilege inspection](https://www.postgresql.org/docs/16/functions-info.html)
 
+### Prepare RPC capture files
+
+Generate request templates and normalize saved responses offline with the same reviewed migration manifest. The command reads files and prints JSON. Before collecting any responses, confirm the scope against the operational exclusions. Keep requests, captures and normalized evidence in the private review workspace.
+
+```sh
+node build/src/legacy-rpc-evidence-cli.js plan STAGE --review review.json
+node build/src/legacy-rpc-evidence-cli.js normalize STAGE --review review.json --input capture.json
+```
+
+| Stage | Scope |
+| --- | --- |
+| `public-cutoff` | Public archive opening through the escrow cutoff |
+| `private-cutoff` | Reviewed private archive interval |
+| `custody-transfer` | Escrow cutoff through the reviewed transfer checkpoint |
+| `activation-window` | Transfer checkpoint through the fresh activation bank |
+| `escrow-open`, `escrow-cutoff` | Public mint and escrow holding at the opening or cutoff bank |
+| `receiving-open`, `receiving-close`, `activation-close` | Both custody holdings, reviewed mints and policies, receiver configuration, and source and receiver program accounts at the selected bank |
+
+Add `--anchor fresh.json` to both `activation-window` and `activation-close`, with the same reviewed `{ "slot": ..., "blockhash": ... }`.
+
+For an archive stage, save two captures as an array. Each capture has `provider`, `genesis` and `blocks`. Use the two provider labels from the plan and keep each provider's responses independently sourced. `genesis` is the raw JSON-RPC envelope for `getGenesisHash`. `blocks` contains raw `getBlock` envelopes with the requested slot as their response ID. Follow `result.parentSlot` from the upper checkpoint back to the lower one, and check the lower header separately. Include full blocks only above the lower checkpoint. The request uses legacy and v0 compiled transactions, matching the custody decoders. If any required block is unavailable or exceeds that version, stop the capture. [Solana getBlock](https://solana.com/developers/docs/rpc/http/getblock)
+
+For a custody bank, save one object with `genesis`, `block` and `batches`. Save the raw genesis and block header envelopes from the plan. Each batch has the ordered `addresses` from its request and the raw JSON-RPC `response`. The normalizer checks `context.slot` on every batch. `minContextSlot` sets a lower bound. An exact historical bank requires retained account-state receipts or a reviewed historical snapshot. Preserve the unmodified JSON numbers from RPC so large lamport values remain exact. [Solana getMultipleAccounts](https://solana.com/developers/docs/rpc/http/getmultipleaccounts)
+
+The normalized archive pair and bank objects feed the migration evidence and witness commands. Observers verify where each capture came from before signing. A provider label in a saved response does not establish its provenance.
+
 ### Prepare observer signatures
 
 Run the witness command on each observer's independently captured input. It reads local JSON and emits the reviewed observer's exact `message` as JSON. Sign the decoded message string and store the detached signature with that observer name. Keep the account captures and evidence files in the private review workspace.
