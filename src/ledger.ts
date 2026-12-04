@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { Database, type Tx } from "./database.js";
 import {
   amount,
@@ -36,6 +37,41 @@ function view(row: Record<string, any>): Operation {
     error: row.reason,
   };
 }
+
+function operationFingerprint(kind: string, command: Command): string {
+  return digest([
+    kind, command.mint, command.owner, command.recipient, command.amount, command.fee ?? "0",
+  ]);
+}
+
+function depositEntries(command: Command): Entry[] {
+  return [
+    { owner: command.recipient, bucket: "available", delta: command.amount },
+    { owner: "@vault", bucket: "custody", delta: `-${command.amount}` },
+  ];
+}
+
+export async function assertRecordedDeposit(tx: Tx, command: Command, receipt: string): Promise<void> {
+  const operation = await tx.query(
+    `SELECT 1 FROM operations
+      WHERE id=$1 AND kind='deposit' AND mint=$2 AND owner=$3 AND recipient=$4 AND amount=$5
+        AND fee=$6 AND source_receipt=$7 AND fingerprint=$8 AND state='credited'`,
+    [command.id, command.mint, command.owner, command.recipient, command.amount,
+      command.fee ?? "0", receipt, operationFingerprint("deposit", command)],
+  );
+  if (!operation.rowCount)
+    throw new Error("The recorded successor operation does not match the migration credit.");
+  const { rows: [event] } = await tx.query<{
+    operation_id: string; event_type: string; entries: unknown;
+  }>(
+    "SELECT operation_id,event_type,entries FROM journal WHERE event_id=$1",
+    [`${command.id}:credit`],
+  );
+  if (event?.operation_id !== command.id || event.event_type !== "credit" ||
+      !isDeepStrictEqual(event.entries, depositEntries(command)))
+    throw new Error("The recorded successor journal does not match the migration credit.");
+}
+
 export class Ledger {
   constructor(
     readonly db: Database,
@@ -80,14 +116,7 @@ export class Ledger {
     const existing = await tx.query("SELECT * FROM operations WHERE id=$1", [
       c.id,
     ]);
-    const fingerprint = digest([
-      kind,
-      c.mint,
-      c.owner,
-      c.recipient,
-      c.amount,
-      c.fee ?? "0",
-    ]);
+    const fingerprint = operationFingerprint(kind, c);
     if (existing.rowCount) {
       if (existing.rows[0].fingerprint !== fingerprint)
         throw new Fault(
@@ -189,10 +218,7 @@ export class Ledger {
         "UPDATE operations SET wire_signature=(SELECT signature FROM pending_deposits WHERE receipt=$2) WHERE id=$1",
         [c.id, receipt],
       );
-      await this.journal(tx, c.id, "credit", [
-        { owner: c.recipient, bucket: "available", delta: c.amount },
-        { owner: "@vault", bucket: "custody", delta: `-${c.amount}` },
-      ]);
+      await this.journal(tx, c.id, "credit", depositEntries(c));
       return this.fetch(tx, c.id);
     };
     return existingTx ? work(existingTx) : this.db.atomic(work);

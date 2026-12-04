@@ -28,7 +28,8 @@ const creditPrivileges = [
   },
   {
     relation: "successor_receipt_credits", privilege: "SELECT",
-    columns: ["genesis_hash", "source_program_id", "receipt_address", "evidence_hash", "finalized_slot", "operation_id", "source_writer_claim_id"],
+    columns: ["genesis_hash", "source_program_id", "receipt_address", "evidence_hash", "target_hash",
+      "finalized_slot", "operation_id", "source_writer_claim_id"],
   },
   {
     relation: "operations", privilege: "INSERT",
@@ -40,6 +41,7 @@ const creditPrivileges = [
   { relation: "balances", privilege: "UPDATE", columns: ["available"] },
   { relation: "pending_deposits", privilege: "SELECT", columns: ["receipt", "signature"] },
   { relation: "journal", privilege: "INSERT", columns: ["event_id", "operation_id", "event_type", "entries"] },
+  { relation: "journal", privilege: "SELECT", columns: ["event_id", "operation_id", "event_type", "entries"] },
 ];
 const RESUMABLE_SCHEMAS = [
   SUCCESSOR_CORROBORATION_VERSIONS.join(","),
