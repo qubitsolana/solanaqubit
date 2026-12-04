@@ -27,7 +27,7 @@ export function rpcResult(envelope: unknown, expectedId?: string | number): unkn
   return rpcResponse(envelope, expectedId).result;
 }
 
-function archiveBlock(envelope: unknown): LegacyArchiveBlock {
+export function readLegacyRpcArchiveBlock(envelope: unknown): LegacyArchiveBlock {
   const { id: slot, result } = rpcResponse(envelope);
   if (typeof slot !== "number" || slot < 0)
     throw new Error("A getBlock response ID must be the requested numeric slot.");
@@ -47,7 +47,7 @@ function archiveWitness(capture: unknown): LegacyArchiveWitness {
   const genesisHash = rpcResult(capture.genesis, "genesis");
   if (typeof genesisHash !== "string")
     throw new Error("Expected a getGenesisHash response containing a genesis hash.");
-  const blocks = capture.blocks.map(archiveBlock).sort((left, right) => left.slot - right.slot);
+  const blocks = capture.blocks.map(readLegacyRpcArchiveBlock).sort((left, right) => left.slot - right.slot);
   return { provider: capture.provider, genesisHash, blocks };
 }
 

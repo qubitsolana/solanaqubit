@@ -3,8 +3,10 @@ import { test } from "node:test";
 import {
   AddressLookupTableProgram, Keypair, SystemProgram, Transaction, TransactionMessage, VersionedTransaction,
 } from "@solana/web3.js";
+import { projectLegacyArchiveTransaction } from "../src/legacy-cutover-archive.js";
 import { normalizeLegacyRpcArchives } from "../src/legacy-rpc-archive.js";
 import { legacyArchiveCaptureRequests } from "../src/legacy-rpc-capture-requests.js";
+import { assertArchiveProbeCapability } from "../src/legacy-rpc-probe-capabilities.js";
 
 import { archiveRequest, archiveValidatorFixture } from "./archive-validator-support.js";
 
@@ -82,6 +84,7 @@ test("a finalized v0 lookup receipt binds the resolved recipient alongside the s
   assert.deepEqual(entry.meta.loadedAddresses, { writable: [recipient.toBase58()], readonly: [] });
   assert.equal(entry.transaction.message.instructions[0]?.programIdIndex, 1);
   assert.deepEqual(entry.transaction.message.instructions[0]?.accounts, [0, 2]);
+  assertArchiveProbeCapability("v0-lookups", projectLegacyArchiveTransaction(entry), entry, []);
 
   // Both labels use the isolated validator receipt. Only the paired comparison is under test.
   const first = { provider: scope.providers[0], genesis: genesisResponse, blocks: [receipt] };
