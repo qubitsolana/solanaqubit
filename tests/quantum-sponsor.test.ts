@@ -25,10 +25,10 @@ test("sponsor budgets survive restart, bound concurrent costs, and preserve a re
   await assert.rejects(budget().reserve(await plan(),"recover"),/daily budget/);
   const low = new QuantumSponsorBudget(db,10n,{enroll:100n,recover:100n},async()=>70n,20n,()=>new Date("2026-12-01T12:00:00Z"));
   await assert.rejects(low.reserve(await plan(),"enroll"),/temporarily unavailable/);
-  await budget().complete(accepted);
+  await db.atomic((tx) => budget().complete(accepted, tx));
   await low.reserve(await plan(),"enroll");
   // Completing a plan releases its outstanding storage reservation but never
   // resets the daily anti-abuse budget; repeated complete is harmless.
-  await budget().complete(accepted);
+  await db.atomic((tx) => budget().complete(accepted, tx));
   assert.equal((await db.pool.query("SELECT reserved FROM quantum_sponsor_days WHERE day='2026-11-30' AND kind='enroll'")).rows[0].reserved,"30");
 });
