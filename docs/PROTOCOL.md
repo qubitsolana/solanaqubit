@@ -4,6 +4,8 @@ The regular payment service records deposits, private transfers, pending withdra
 
 Internal sends appear in both participants' Qubit activity. A public payout appears in the payer's Qubit activity. The destination wallet receives the settlement on Solana.
 
+Each activity row includes the asset `mint` even while a deposit is pending. Interpret `amountAtoms` using that asset's configured decimals. For an incoming internal send, `owner` identifies the sender and `recipient` identifies the receiving protected account.
+
 A protected account holds funds in a separate vault. The owner creates and backs up a dedicated ML-DSA-44 key before funding it. The vault checks an owner proof and an operator proof for public withdrawals. The authorized message binds the program, configuration, scope, account, asset, value, destination, nonce, epoch, and expiry. Pending payouts retain their reservation until reconciliation determines the outcome.
 
 A protected internal send credits another verified Qubit protected account and stays in the operator-managed journal. A payout to a regular wallet uses a public Solana transaction. The payout identifies the sending protected account, destination wallet and amount, along with the transaction timing. The sending protected account also records its linked Solana wallet publicly. Balances and transfers inside Qubit stay in the Qubit journal.

@@ -16,10 +16,13 @@ import {
   type QuantumCommand,
   SOL_ASSET,
 } from "../src/quantum/messages.js";
-import { QuantumService, type QuantumRail } from "../src/quantum/service.js";
+import { QuantumService, type QuantumAsset, type QuantumRail } from "../src/quantum/service.js";
 import type { QuantumPolicy } from "../src/quantum/vault.js";
 
-export async function serviceFixture(migrationVersions: readonly number[] = [1, 2, 3, 21]) {
+export async function serviceFixture(
+  migrationVersions: readonly number[] = [1, 2, 3, 21],
+  assets: QuantumAsset[] = [{ mint: SOL_ASSET, symbol: "SOL", decimals: 9 }],
+) {
   const schema = `test_pq_${randomBytes(6).toString("hex")}`;
   const db = new Database(
     "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate",
@@ -205,7 +208,7 @@ export async function serviceFixture(migrationVersions: readonly number[] = [1, 
     db,
     rail,
     domain,
-    [{ mint: SOL_ASSET, symbol: "SOL", decimals: 9 }],
+    assets,
     "localnet",
   );
   await service.initialize();

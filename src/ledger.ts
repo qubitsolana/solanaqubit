@@ -25,6 +25,7 @@ function view(row: Record<string, any>): Operation {
   return {
     id: row.id,
     type: row.kind,
+    mint: row.mint,
     signature: row.wire_signature ?? row.id,
     owner: row.owner,
     recipient: row.recipient,
@@ -358,13 +359,13 @@ export class Ledger {
     // A single snapshot keeps deposits visible while they move to the ledger.
     const { rows } = await (tx ?? this.db.pool).query(
       `SELECT * FROM (
-        (SELECT id, kind, wire_signature, owner, recipient, amount, state, created_at,
+        (SELECT id, kind, mint, wire_signature, owner, recipient, amount, state, created_at,
                 settlement_signature, reason, 0 AS activity_group
            FROM operations
           WHERE owner=$1 OR (kind='send' AND recipient=$1)
           ORDER BY created_at DESC LIMIT 50)
         UNION ALL
-        (SELECT 'deposit:' || p.receipt, 'deposit', p.signature, p.owner, p.owner, p.amount,
+        (SELECT 'deposit:' || p.receipt, 'deposit', p.mint, p.signature, p.owner, p.owner, p.amount,
                 CASE WHEN p.state='expired' THEN 'failed' ELSE p.state END, p.created_at,
                 NULL, p.reason, 1
            FROM pending_deposits p

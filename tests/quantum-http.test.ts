@@ -2,17 +2,18 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { Keypair, PublicKey, type Connection } from "@solana/web3.js";
+import type { Operation } from "../src/domain.js";
 import { RecoveryKey } from "../src/quantum/crypto.js";
 import { SOL_ASSET, destinationRecoveryMessage, parseCommand } from "../src/quantum/messages.js";
 import { createQuantumApplication } from "../src/quantum/server.js";
-import { loadCommand } from "../src/quantum/service.js";
+import { loadCommand, type QuantumAsset } from "../src/quantum/service.js";
 import { QuantumVault } from "../src/quantum/vault.js";
 import { QuantumWorker } from "../src/quantum/worker.js";
 import { serviceFixture } from "./quantum-service-support.js";
 import { signed } from "./support.js";
 
-async function quantumHttpFixture(t: TestContext) {
-  const f = await serviceFixture();
+async function quantumHttpFixture(t: TestContext, assets?: QuantumAsset[]) {
+  const f = await serviceFixture(undefined, assets);
   t.after(() => f.close());
   const server = createQuantumApplication(f.service, "http://localhost:3000");
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -90,6 +91,90 @@ test("quantum HTTP accepts only separate-key authorization and isolates account 
     (await request("/v3/account", undefined, login.body.token)).status,
     401,
   );
+});
+
+test("protected activity keeps the exact asset and shows mixed transfers only to their authorized accounts", async (t) => {
+  const tokenMint = Keypair.generate().publicKey.toBase58();
+  const { f, request } = await quantumHttpFixture(t, [
+    { mint: SOL_ASSET, symbol: "SOL", decimals: 9 },
+    { mint: tokenMint, symbol: "USDC", decimals: 6 },
+  ]);
+  const payer = await f.enroll();
+  const payee = await f.enroll();
+  const other = await f.enroll();
+  t.after(() => {
+    for (const account of [payer, payee, other]) account.key.destroy();
+  });
+  await f.credit(payer.policy, "2000000000");
+  async function activity(token: string): Promise<Operation[]> {
+    const response = await request("/v3/account", undefined, token);
+    assert.equal(response.status, 200);
+    return response.body.operations;
+  }
+
+  const receipt = Keypair.generate().publicKey.toBase58();
+  const depositId = `deposit:${receipt}`;
+  await f.db.pool.query(
+    `INSERT INTO pending_deposits(receipt,owner,mint,amount,signature)
+     VALUES($1,$2,$3,'5000000','synthetic-deposit-signature')`,
+    [receipt, payer.policy, tokenMint],
+  );
+  const pendingActivity = await activity(payer.token);
+  const pending = pendingActivity.find(({ id }) => id === depositId);
+  assert.equal(pending?.mint, tokenMint);
+  assert.equal(pending?.status, "submitted");
+  assert.equal(pending?.amountAtoms, "5000000");
+  assert.ok(pendingActivity.some(({ mint, amountAtoms, status }) =>
+    mint === SOL_ASSET && amountAtoms === "2000000000" && status === "credited"));
+  assert.deepEqual(await activity(payee.token), []);
+
+  f.receipts.set(receipt, {
+    policy: payer.policy,
+    asset: tokenMint,
+    direction: 0,
+    amount: "5000000",
+    wallet: payer.wallet,
+    nonce: Buffer.alloc(32, 7),
+  });
+  const deposit = await request("/v3/deposits/observe", { receipt }, payer.token);
+  assert.equal(deposit.status, 200);
+  assert.equal(deposit.body.operation.mint, tokenMint);
+  const matchingDeposits = (await activity(payer.token)).filter(({ id }) => id === depositId);
+  assert.equal(matchingDeposits.length, 1);
+  assert.equal(matchingDeposits[0]?.status, "credited");
+  assert.equal(matchingDeposits[0]?.mint, tokenMint);
+
+  const send = await f.service.prepareIntent(payer.token, {
+    action: "send", recipient: payee.policy, asset: SOL_ASSET, amountAtoms: "1500000000",
+  });
+  const payout = await f.service.prepareIntent(payer.token, {
+    action: "withdraw", recipient: payee.wallet, asset: tokenMint, amountAtoms: "1250000",
+  });
+  for (const plan of [send, payout]) {
+    const execute = await request("/v3/intents/execute", {
+      id: plan.id,
+      signature: Buffer.from(payer.key.sign(Buffer.from(plan.message, "base64"))).toString("base64"),
+    }, payer.token);
+    assert.equal(execute.status, 200);
+    assert.equal(execute.body.operation.mint, plan.asset);
+  }
+
+  const outgoing = await activity(payer.token);
+  const outgoingSend = outgoing.find(({ id }) => id === send.id);
+  assert.equal(outgoingSend?.mint, SOL_ASSET);
+  assert.equal(outgoingSend.recipient, payee.policy);
+  const outgoingPayout = outgoing.find(({ id }) => id === payout.id);
+  assert.equal(outgoingPayout?.mint, tokenMint);
+  assert.equal(outgoingPayout.amountAtoms, "1250000");
+  assert.equal(outgoingPayout.status, "pending");
+  const incoming = await activity(payee.token);
+  assert.deepEqual(incoming, [outgoingSend]);
+  assert.equal(incoming[0]?.owner, payer.policy);
+  assert.deepEqual(await activity(other.token), []);
+
+  const status = await request("/v3/intents/status", { id: payout.id }, payer.token);
+  assert.equal(status.status, 200);
+  assert.equal(status.body.operation.mint, tokenMint);
 });
 
 test("protected send validates recipients before preparing approval and preserves public payout", async (t) => {
