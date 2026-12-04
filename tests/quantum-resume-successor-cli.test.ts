@@ -42,6 +42,7 @@ test("successor recovery command help needs no database, review file or RPC", ()
   const result = run(["--help"]);
   assert.equal(result.status, 0);
   assert.match(result.stdout, /--source-schema .*--successor-schema .*--receipt .*--review-file/);
+  assert.match(result.stdout, /--fenced-receiver/);
   assert.match(result.stdout, /awaiting_source.*awaiting_successor.*credited/);
   assert.equal(result.stderr, "");
 });
@@ -54,6 +55,7 @@ test("successor recovery rejects malformed or duplicate options before loading a
     [args, /reviewed successor JSON file/],
     [[...args, "--review-file", "ignored", "--min-context-slot", "9007199254740992"], /safe integer/],
     [[...args, "--receipt", receipt], /each successor recovery option once/],
+    [[...args, "--pinned-receiver", "--fenced-receiver"], /Choose either --pinned-receiver or --fenced-receiver/],
     [[...args, "--token=private-argument"], /documented successor recovery options/],
   ] as const) {
     const result = run([...argv]);
@@ -61,6 +63,21 @@ test("successor recovery rejects malformed or duplicate options before loading a
     assert.equal(result.stdout, "");
     assert.match(result.stderr, message);
     assert.doesNotMatch(result.stderr, /private-argument/);
+  }
+});
+
+test("fenced successor recovery requires a separate TCP receiver setting", (t) => {
+  const argv = [...args, "--review-file", reviewFile(t), "--fenced-receiver"];
+  const source = "postgresql://fixture:private-db-password@127.0.0.1:1/rehearsal";
+  for (const successor of [undefined, "postgresql:///rehearsal", "https://u:private-receiver-password@localhost/"]) {
+    const result = run(argv, {
+      DATABASE_URL: source,
+      ...(successor === undefined ? {} : { SUCCESSOR_DATABASE_URL: successor }),
+    });
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /Set SUCCESSOR_DATABASE_URL to its reviewed PostgreSQL TCP connection/);
+    assert.doesNotMatch(result.stderr, /private-(db|receiver)-password/);
   }
 });
 

@@ -17,6 +17,9 @@ import {
 import { decodeMigrationTarget, encodeMigrationTarget, migrationTargetHash, type MigrationTarget } from "./migration.js";
 import { decodeCommand, encodeCommand, MIGRATE, SOL_ASSET, type QuantumCommand } from "./messages.js";
 import { type SuccessorReceiptRehearsal } from "./successor-receipt-credit.js";
+import {
+  claimSuccessorCreditPermit, pinSuccessorWriter, readSuccessorCreditPermit, type SuccessorWriter,
+} from "./successor-writer-authority.js";
 import { outboundReceiptAddress } from "./vault.js";
 
 type ReceiptConnection = Pick<Connection, "getGenesisHash" | "getAccountInfoAndContext">;
@@ -27,6 +30,7 @@ const SYSVAR_OWNER = new PublicKey("Sysvar1111111111111111111111111111111111111"
 export const SOURCE_MIGRATION_RESUME_VERSIONS = [1, 2, 6, 7, 8, 9, 10, 11] as const;
 export const SOURCE_MIGRATION_CORROBORATION_VERSIONS = [...SOURCE_MIGRATION_RESUME_VERSIONS, 12] as const;
 export const SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS = [...SOURCE_MIGRATION_CORROBORATION_VERSIONS, 14] as const;
+export const SOURCE_MIGRATION_FENCED_WRITER_VERSIONS = [...SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS, 19] as const;
 
 export type SourceMigrationHold = {
   receiptAddress: string;
@@ -80,7 +84,7 @@ function requireRehearsalSchema(db: Database): void {
   if (!/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(db.schema) ||
       !["1,2,6", "1,2,6,7", "1,2,6,7,8", "1,2,6,7,8,9", "1,2,6,7,8,9,10",
         SOURCE_MIGRATION_RESUME_VERSIONS.join(","), SOURCE_MIGRATION_CORROBORATION_VERSIONS.join(","),
-        SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS.join(",")].includes(versions)) {
+        SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS.join(","), SOURCE_MIGRATION_FENCED_WRITER_VERSIONS.join(",")].includes(versions)) {
     throw new Error("Source migration requires a dedicated rehearsal ledger.");
   }
 }
@@ -207,6 +211,12 @@ async function assertPinned(tx: Tx, db: Database, binding: Binding): Promise<str
       "SELECT ledger_id FROM source_migration_successor_ledger WHERE singleton",
     );
     if (!pin) throw new Error("The source migration requires a pinned receiving ledger.");
+    if (db.migrationVersions.includes(19)) {
+      const { rowCount } = await tx.query(
+        "SELECT 1 FROM source_migration_successor_writer WHERE ledger_id=$1", [pin.ledger_id],
+      );
+      if (!rowCount) throw new Error("The source migration requires a pinned receiving writer.");
+    }
     return pin.ledger_id;
   }
 }
@@ -331,13 +341,19 @@ export async function pinSourceMigrationRehearsal(
   db: Database,
   config: SuccessorReceiptRehearsal,
   successorLedgerId?: string,
+  writer?: SuccessorWriter,
 ): Promise<void> {
   const binding = bindingFor(db, config);
+  const pinnedWriter = writer && { ...writer };
   if (db.migrationVersions.includes(14)) {
     if (!successorLedgerId || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(successorLedgerId))
       throw new Error("The source migration requires a valid pinned receiving ledger ID.");
   } else if (successorLedgerId !== undefined) {
     throw new Error("Receiving-ledger pinning requires source rehearsal schema version 14.");
+  }
+  if (db.migrationVersions.includes(19) !== (pinnedWriter !== undefined) ||
+      (pinnedWriter && pinnedWriter.ledgerId !== successorLedgerId)) {
+    throw new Error("A pinned receiving writer and its ledger identity are required for source rehearsal schema version 19.");
   }
   await db.atomic(async (tx) => {
     await assertIsolated(tx, db);
@@ -352,8 +368,32 @@ export async function pinSourceMigrationRehearsal(
         [successorLedgerId],
       );
     }
+    if (pinnedWriter) await pinSuccessorWriter(tx, pinnedWriter);
     if ((await assertPinned(tx, db, binding)) !== successorLedgerId)
       throw new Error("The source migration is pinned to a different receiving ledger.");
+  });
+}
+
+/** Use the immutable source ledger as the credit authority outside receiver backups. */
+export async function sourceSuccessorCreditPermit(
+  db: Database,
+  config: SuccessorReceiptRehearsal,
+  writer: SuccessorWriter,
+  receiptAddress: string,
+  evidenceHash: string,
+  claim: boolean,
+): Promise<{ id: string; created: boolean } | undefined> {
+  const binding = bindingFor(db, config);
+  if (!db.migrationVersions.includes(19))
+    throw new Error("A receiving writer permit requires source rehearsal schema version 19.");
+  const approvedWriter = { ...writer };
+  address(receiptAddress);
+  return db.atomic(async (tx) => {
+    if ((await assertPinned(tx, db, binding)) !== approvedWriter.ledgerId)
+      throw new Error("The source migration is pinned to a different receiving ledger.");
+    if (claim) return claimSuccessorCreditPermit(tx, approvedWriter, receiptAddress, evidenceHash);
+    const id = await readSuccessorCreditPermit(tx, approvedWriter, receiptAddress, evidenceHash);
+    return id === undefined ? undefined : { id, created: false };
   });
 }
 

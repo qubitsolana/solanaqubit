@@ -16,7 +16,17 @@ jobs:
           POSTGRES_USER: zer0_candidate
           POSTGRES_PASSWORD: local-test-only
           POSTGRES_DB: zer0_candidate
-        ports: [55439:5432]
+        ports: ["55439:5432"]
+        options: >-
+          --health-cmd "pg_isready -U zer0_candidate"
+          --health-interval 2s --health-timeout 2s --health-retries 20
+      successor-postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: zer0_candidate
+          POSTGRES_PASSWORD: local-test-only
+          POSTGRES_DB: zer0_candidate
+        ports: ["55440:5432"]
         options: >-
           --health-cmd "pg_isready -U zer0_candidate"
           --health-interval 2s --health-timeout 2s --health-retries 20
@@ -49,6 +59,7 @@ jobs:
       - name: Ledger, API, migration and SVM tests
         env:
           QUANTUM_REHEARSAL_SUCCESSOR_ELF: target/rehearsal-successor/zer0_quantum_vault.so
+          TEST_SUCCESSOR_DATABASE_URL: postgresql://zer0_candidate:local-test-only@127.0.0.1:55440/zer0_candidate
         run: npm test
       - name: Full validator RPC test
         run: python3 scripts/test-rpc.py
