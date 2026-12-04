@@ -14,6 +14,11 @@ import {
 } from "../src/legacy-deposit-cutover.js";
 import { legacyDepositEventId } from "../src/legacy-deposit-credit.js";
 import {
+  type LegacyEscrowCustodyEvidence,
+  type LegacyEscrowCustodyReview,
+  legacyEscrowCustodyObservationMessage,
+} from "../src/legacy-escrow-custody.js";
+import {
   type LegacySourceBalanceReview,
   type LegacySourceInventory,
   legacySourceInventoryMessage,
@@ -164,6 +169,7 @@ test("checks the net credit for a deposit before the pause in the same finalized
   const { review, evidence } = fixture();
   const result = verifyLegacyDepositCutover(review, evidence);
   assert.equal(result.verifiedDeposits, 1);
+  assert.deepEqual(result.flows, [{ mint: mint.toBase58(), depositedAtoms: "98" }]);
   assert.equal(result.escrowCutoffSlot, 110);
   assert.equal(result.channelCutoffSlot, 81);
   assert.match(result.evidenceSha256, /^[a-f0-9]{64}$/);
@@ -392,12 +398,32 @@ function paymentFixture() {
   return { review, evidence, secondId, releaseSignature, refundSignature };
 }
 
+function recordDepositAfterPrivateOpening(
+  review: LegacyWithdrawalCutoverReview,
+  evidence: LegacyWithdrawalCutoverEvidence,
+) {
+  const credit = evidence.deposit.channel.credits[0]!;
+  const depositTx = credit.transaction as ReturnType<typeof fixture>["credit"]["transaction"];
+  const prior = { slot: 70, blockhash: key(58).toBase58() };
+  const credited = { slot: credit.slot, blockhash: key(59).toBase58() };
+  const upper = review.deposit.channel.through;
+  review.channelArchive.lower = prior;
+  for (const archive of evidence.channelArchives) {
+    archive.blocks.unshift(
+      { ...credited, parentSlot: prior.slot, previousBlockhash: prior.blockhash, transactions: [structuredClone(depositTx)] },
+      { ...upper, parentSlot: credited.slot, previousBlockhash: credited.blockhash, transactions: [] },
+    );
+  }
+  return depositTx;
+}
+
 test("combined cutoff proves a payout and a refund without comparing slots across chains", async (t) => {
   const { review, evidence } = paymentFixture();
   const result = verifyLegacyWithdrawalCutover(review, evidence);
   assert.equal(result.verifiedDeposits, 1);
   assert.equal(result.paidWithdrawals, 1);
   assert.equal(result.refundedWithdrawals, 1);
+  assert.deepEqual(result.flows, [{ mint: mint.toBase58(), depositedAtoms: "98", paidAtoms: "40" }]);
   assert.equal(result.escrowCutoffSlot, 120);
   assert.equal(result.channelCutoffSlot, 92);
   const dir = await mkdtemp(join(tmpdir(), "qubit-payment-cutover-cli-"));
@@ -413,7 +439,7 @@ test("combined cutoff proves a payout and a refund without comparing slots acros
   assert.deepEqual(JSON.parse(output), result);
 });
 
-test("cutoff CLI binds reconciled source balances to the payment evidence and receiving snapshot", async (t) => {
+test("cutoff CLI binds reconciled source balances and custody to the payment evidence and receiving snapshot", async (t) => {
   const { review, evidence } = paymentFixture();
   const dir = await mkdtemp(join(tmpdir(), "qubit-balance-cutover-cli-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -484,6 +510,57 @@ test("cutoff CLI binds reconciled source balances to the payment evidence and re
   assert.match(result.approvalMessage, /^Solana Qubit reconciled legacy balance cutover v1\n/);
   assert.throws(() => execFileSync(process.execPath, args.slice(0, -2), { stdio: "pipe" }),
     /requires both inventory files, --withdrawals and a v2 --snapshot/);
+
+  recordDepositAfterPrivateOpening(review, evidence);
+  const custodyReview: LegacyEscrowCustodyReview = {
+    observers: inventoryReview.observers,
+    mints: [{ mint: mint.toBase58(), freezeAuthority: null, openingSupplyAtoms: "0" }],
+  };
+  function escrowBank(tip: LegacyEscrowCustodyEvidence["opening"]["tip"], atoms: bigint) {
+    const escrowData = Buffer.alloc(165);
+    escrowData.set(mint.toBytes());
+    escrowData.set(instance.toBytes(), 32);
+    escrowData.writeBigUInt64LE(atoms, 64);
+    escrowData[108] = 1;
+    return { tip, genesisHash: review.deposit.archive.genesisHash,
+      accounts: [row(mint, token, mintData), row(tokenAddress(instance, mint, token), token, escrowData)] };
+  }
+  function custodyEvidence(atoms: bigint): LegacyEscrowCustodyEvidence {
+    const banks = { opening: escrowBank(review.deposit.archive.lower, 0n), closing: escrowBank(review.escrowThrough, atoms) };
+    return { ...banks, attestations: custodyReview.observers.map(({ name }, index) => ({
+      observer: name, signature: sign(null, Buffer.from(legacyEscrowCustodyObservationMessage(
+        review, custodyReview, banks, name,
+      )), authorities[index]!.privateKey).toString("base64"),
+    })) };
+  }
+  const custodyReviewFile = join(dir, "custody-review.json");
+  const custodyEvidenceFile = join(dir, "custody-evidence.json");
+  const custodyArgs = [...args, "--custody-review", custodyReviewFile, "--custody-evidence", custodyEvidenceFile];
+  await Promise.all([
+    writeFile(join(dir, "review.json"), JSON.stringify(review)),
+    writeFile(join(dir, "evidence.json"), JSON.stringify(evidence)),
+    writeFile(custodyReviewFile, JSON.stringify(custodyReview), { mode: 0o600 }),
+    writeFile(custodyEvidenceFile, JSON.stringify(custodyEvidence(58n)), { mode: 0o600 }),
+  ]);
+  const backed = JSON.parse(execFileSync(process.execPath, custodyArgs, { encoding: "utf8" }));
+  assert.equal(backed.custodyWindowAligned, true);
+  assert.deepEqual(backed.custody.mints, [{
+    mint: mint.toBase58(), openingAtoms: "0", closingAtoms: "58", depositedAtoms: "98", paidAtoms: "40",
+  }]);
+  assert.match(backed.approvalMessage, /^Solana Qubit reconciled legacy escrow custody cutover v1\n/);
+  const stale = custodyEvidence(58n);
+  stale.closing.tip = { ...stale.closing.tip, blockhash: key(72).toBase58() };
+  await writeFile(custodyEvidenceFile, JSON.stringify(stale));
+  assert.throws(() => execFileSync(process.execPath, custodyArgs, { stdio: "pipe" }),
+    /exact reviewed finalized bank/);
+  const unsigned = custodyEvidence(58n);
+  unsigned.attestations[1]!.signature = unsigned.attestations[0]!.signature;
+  await writeFile(custodyEvidenceFile, JSON.stringify(unsigned));
+  assert.throws(() => execFileSync(process.execPath, custodyArgs, { stdio: "pipe" }),
+    /missing a valid observer signature/);
+  await writeFile(custodyEvidenceFile, JSON.stringify(custodyEvidence(59n)));
+  assert.throws(() => execFileSync(process.execPath, custodyArgs, { stdio: "pipe" }),
+    /custody differs from the verified payment flows or frozen liabilities/);
 });
 
 test("combined cutoff rejects missing, conflicting, and redirected withdrawal outcomes", () => {
@@ -526,21 +603,35 @@ test("combined cutoff requires a continuous release fence and a unique reviewed 
   assert.throws(() => verifyLegacyWithdrawalCutover(review, evidence), /payout occurred after the reviewed release pause/);
 });
 
-test("combined cutoff corroborates deposit credits in the private archive and rejects re-credit", () => {
+test("custody-aligned cutoff rejects credits included at or before the opening private checkpoint", () => {
   const { review, evidence } = paymentFixture();
-  const credit = evidence.deposit.channel.credits[0]!;
-  const depositTx = credit.transaction as ReturnType<typeof fixture>["credit"]["transaction"];
-  const prior = { slot: 70, blockhash: key(58).toBase58() };
-  const credited = { slot: credit.slot, blockhash: key(59).toBase58() };
-  const upper = review.deposit.channel.through;
-  review.channelArchive.lower = prior;
+  const options = { alignCustodyWindow: true };
+  const crossesOpening = /privately credited at or before the opening custody checkpoint/;
+  assert.throws(() => verifyLegacyWithdrawalCutover(review, evidence, options), crossesOpening);
+  const previousLower = review.channelArchive.lower;
+  const creditSlot = evidence.deposit.channel.credits[0]!.slot;
+  const lower = { slot: creditSlot, blockhash: key(58).toBase58() };
+  review.channelArchive.lower = lower;
   for (const archive of evidence.channelArchives) {
-    archive.blocks.unshift(
-      { ...credited, parentSlot: prior.slot, previousBlockhash: prior.blockhash, transactions: [structuredClone(depositTx)] },
-      { ...upper, parentSlot: credited.slot, previousBlockhash: credited.blockhash, transactions: [] },
-    );
+    archive.blocks.unshift({
+      ...previousLower, parentSlot: lower.slot, previousBlockhash: lower.blockhash, transactions: [],
+    });
   }
   assert.equal(verifyLegacyWithdrawalCutover(review, evidence).verifiedDeposits, 1);
+  assert.throws(() => verifyLegacyWithdrawalCutover(review, evidence, options), crossesOpening);
+});
+
+test("combined cutoff corroborates deposit credits in the private archive and rejects re-credit", () => {
+  const { review, evidence } = paymentFixture();
+  const depositTx = recordDepositAfterPrivateOpening(review, evidence);
+  const ordinary = verifyLegacyWithdrawalCutover(review, evidence);
+  assert.equal(ordinary.verifiedDeposits, 1);
+  assert.equal(ordinary.custodyWindowAligned, false);
+  assert.deepEqual(verifyLegacyWithdrawalCutover(review, evidence, { alignCustodyWindow: false }), ordinary);
+  const aligned = verifyLegacyWithdrawalCutover(review, evidence, { alignCustodyWindow: true });
+  assert.equal(aligned.custodyWindowAligned, true);
+  assert.notEqual(aligned.evidenceSha256, ordinary.evidenceSha256);
+  assert.deepEqual(aligned.flows, ordinary.flows);
   for (const archive of evidence.channelArchives) archive.blocks[0]!.transactions.pop();
   assert.throws(() => verifyLegacyWithdrawalCutover(review, evidence), /omits a deposit credit/);
   const repeated = structuredClone(depositTx);

@@ -97,7 +97,23 @@ node build/src/check-legacy-deposit-cutover.js --withdrawals \
 
 The check verifies the two signed observations against the exact private archive tip and reconciles all reviewed mint supply to the frozen token holdings. The prepared v2 snapshot must preserve every wallet's exact base-unit balance under the corresponding public mint. Any treasury balance follows its reviewed treasury wallet and is counted separately in the output. The supported profiles are plain SPL Token mints and associated accounts, or Token-2022 mints with only PermanentDelegate and associated accounts with only ImmutableOwner. Resolve unsupported, frozen, delegated, or non-associated positive holdings before using this path.
 
-The output binds the payment cutoff, frozen inventory, and exact snapshot in one approval message. Observer signatures attest what the operators captured. Confirm the database fence and completeness at capture time and verify finalized escrow backing separately. The ordinary import accepts its own signed v2 snapshot. This offline verifier does not apply balances, move custody, or authorize activation.
+The output binds the payment cutoff, frozen inventory, and exact snapshot in one approval message. Observer signatures attest what the operators captured. Confirm the database fence and completeness at capture time and verify finalized escrow backing separately. The ordinary import accepts its own signed v2 snapshot. Apply balances, move custody and activate the receiver only after the corresponding operational reviews.
+
+### Reconcile finalized escrow custody
+
+Choose paired opening checkpoints on the public and private chains after the reviewed escrow token accounts exist. At those checkpoints, confirm that the private supply matches escrow custody and that no payments remain unresolved across the opening boundary. Keep the private opening supply evidence with the review. The stricter cutoff rejects a public-window deposit that was credited at or before the private opening checkpoint.
+
+Supply a `LegacyEscrowCustodyReview` with the opening private supply per mint, reviewed mint freeze authorities and two pinned observers. Each observer independently verifies the opening boundary and obtains the raw public mint and escrow token account rows at the exact opening and closing finalized banks. Record each bank's genesis, committed slot and blockhash. Solana RPC `minContextSlot` provides a lower bound on the read slot. Sign `legacyEscrowCustodyObservationMessage` only after verifying the exact read context and checkpoint provenance.
+
+```sh
+node build/src/check-legacy-deposit-cutover.js --withdrawals \
+  --review payment-review.json --evidence payment-evidence.json \
+  --inventory-review inventory-review.json --inventory-evidence inventory-evidence.json \
+  --custody-review custody-review.json --custody-evidence custody-evidence.json \
+  --snapshot frozen-snapshot.json
+```
+
+For each classic SPL Token escrow mint, the check compares opening custody plus verified net deposits minus finalized payout debits with closing custody and frozen private supply, including treasury holdings. Refunded burns contribute zero. The approval message binds both escrow banks, verified payments and frozen balances to the exact receiving snapshot. This compares custody endpoints and reviewed payment flows. Verify any separately routed escrow activity, the actual custody transfer and the receiving vault independently before importing or activating.
 
 ## Local verification
 
