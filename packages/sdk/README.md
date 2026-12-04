@@ -13,6 +13,8 @@ The clients receive a transport from your application. `PaymentClient` speaks th
 
 `QuantumClient` uses the deployment and asset configuration supplied at construction for every approval. To switch to another verified deployment, create a new client and start a new approval. Existing client instances keep their original configuration for authorization.
 
+For recovery after a Solana wallet compromise, call `recover(currentKey, policy, newWallet, replacementKey, { requireNewWallet: true })`. A compatible service checks the destination against the finalized linked wallet before the client asks for a recovery signature. Deliberate key-only rotations can use the existing call without this option.
+
 ## Build and package
 
 From the repository root, install the reviewed workspace dependencies and pack only the SDK subpackage. The pack step compiles the shared client modules and emits JavaScript and TypeScript declarations.

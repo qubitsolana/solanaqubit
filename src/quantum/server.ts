@@ -110,6 +110,7 @@ export function createQuantumApplication(
               policy: b.policy,
               newWallet: b.newWallet,
               publicKey: b.publicKey,
+              requireNewWallet: b.requireNewWallet,
             }),
           );
         if (path === "/v3/recovery/complete")

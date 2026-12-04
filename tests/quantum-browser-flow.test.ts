@@ -100,7 +100,12 @@ test(
       "10000000",
     );
     const destination = Keypair.generate().publicKey;
-    await client.recover(key, enrolled.policy, destination.toBase58(), next);
+    await assert.rejects(
+      client.recover(key, enrolled.policy, enrolled.wallet, next, { requireNewWallet: true }),
+      /Choose a different Solana wallet/,
+    );
+    assert.equal((await client.account()).wallet, enrolled.wallet);
+    await client.recover(key, enrolled.policy, destination.toBase58(), next, { requireNewWallet: true });
     assert.equal(
       (
         await fetch(base + "/v3/account", {

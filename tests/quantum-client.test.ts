@@ -127,8 +127,11 @@ test("recovery requires an open replacement key through approval", async (t) => 
     "locked before review",
     "locked during review",
     "open current key",
+    "different wallet verified",
+    "different wallet verification missing",
   ]) {
     await t.test(scenario, async (t) => {
+      const requireNewWallet = scenario.startsWith("different wallet");
       const config = settings(),
         key = RecoveryKey.generate(),
         next = scenario === "open current key" ? key : RecoveryKey.generate(),
@@ -166,9 +169,10 @@ test("recovery requires an open replacement key through approval", async (t) => 
         return sign(bytes);
       };
       const result = { policy, wallet: newWallet, epoch: "8" };
-      const transport: QuantumTransport = async <T>(path: string) => {
+      const transport: QuantumTransport = async <T>(path: string, body?: unknown) => {
         requests.push(path);
         if (path === "/v3/recovery/prepare") {
+          assert.equal((body as { requireNewWallet?: boolean }).requireNewWallet, requireNewWallet ? true : undefined);
           await Promise.resolve();
           if (scenario === "locked during review") next.destroy();
           return {
@@ -180,6 +184,7 @@ test("recovery requires an open replacement key through approval", async (t) => 
             command: commandJson(command),
             message: toBase64(message),
             expiresAt: command.expiresAt,
+            ...(scenario === "different wallet verified" ? { newWalletVerified: true } : {}),
           } as T;
         }
         assert.equal(path, "/v3/recovery/complete");
@@ -187,9 +192,9 @@ test("recovery requires an open replacement key through approval", async (t) => 
       };
       const client = new QuantumClient(config, transport);
 
-      if (scenario === "open current key") {
+      if (scenario === "open current key" || scenario === "different wallet verified") {
         assert.deepEqual(
-          await client.recover(key, policy, newWallet, next),
+          await client.recover(key, policy, newWallet, next, { requireNewWallet }),
           result,
         );
         assert.deepEqual(requests, [
@@ -197,6 +202,10 @@ test("recovery requires an open replacement key through approval", async (t) => 
           "/v3/recovery/complete",
         ]);
         assert.equal(signatures, 1);
+      } else if (requireNewWallet) {
+        await assert.rejects(client.recover(key, policy, newWallet, next, { requireNewWallet }), /could not verify a different/);
+        assert.deepEqual(requests, ["/v3/recovery/prepare"]);
+        assert.equal(signatures, 0);
       } else {
         if (scenario === "locked before review") next.destroy();
         await assert.rejects(

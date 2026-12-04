@@ -73,6 +73,7 @@ type Plan = {
   publicKey?: string;
   keyFingerprint?: string;
   review?: Record<string, unknown>;
+  newWalletVerified?: unknown;
 };
 const zero32 = new Uint8Array(32);
 const TOKEN = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -391,8 +392,11 @@ export class QuantumClient {
     policy: string,
     newWallet: string,
     nextKey: RecoveryKey,
+    { requireNewWallet = false }: { requireNewWallet?: boolean } = {},
   ): Promise<Access> {
     return this.exclusive(async () => {
+      if (typeof requireNewWallet !== "boolean")
+        throw new Error("Choose a valid recovery mode.");
       address(policy);
       wallet(newWallet);
       requireOpenReplacementKey(nextKey);
@@ -400,7 +404,10 @@ export class QuantumClient {
         policy,
         newWallet,
         publicKey: toBase64(nextKey.publicKey),
+        ...(requireNewWallet ? { requireNewWallet: true } : {}),
       });
+      if (requireNewWallet && plan?.newWalletVerified !== true)
+        throw new Error("The recovery service could not verify a different Solana wallet. Try again when the service supports this check.");
       this.checkKey(plan, nextKey);
       if (typeof plan.keyRecord !== "string")
         throw new Error("Missing replacement public key address.");
