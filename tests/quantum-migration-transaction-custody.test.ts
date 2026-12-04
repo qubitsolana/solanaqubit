@@ -196,8 +196,8 @@ function fixture(options: {
     stage: (raw = signedTransaction) => verifyMigrationSubmission(rpc, {
       deployment, command, target, signedTransaction: raw, observedAbsentSlot: 100,
     }),
-    verify: (minContextSlot?: number) => verifyFinalizedMigrationTransaction(rpc, {
-      deployment, command, target, signature, observedAbsentSlot: 100, minContextSlot,
+    verify: (minContextSlot?: number, requireReceiptAfterExecution?: boolean) => verifyFinalizedMigrationTransaction(rpc, {
+      deployment, command, target, signature, observedAbsentSlot: 100, minContextSlot, requireReceiptAfterExecution,
     }),
   };
 }
@@ -252,6 +252,7 @@ test("returns no evidence until both transaction and receipt are visible at fina
   const f = fixture();
   f.observation.value[0] = null;
   assert.equal(await f.verify(), null);
+  await assert.rejects(f.verify(undefined, true), /succeeded but its required receipt is missing/);
   f.observation.value[0] = f.receipt;
   f.hideTransaction();
   assert.equal(await f.verify(), null);

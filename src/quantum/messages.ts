@@ -55,6 +55,27 @@ export function encodeCommand(c: QuantumCommand): Buffer {
   ]);
 }
 
+export function decodeCommand(bytes: Uint8Array): QuantumCommand {
+  if (!(bytes instanceof Uint8Array) || bytes.length !== COMMAND_BYTES)
+    throw new Error("Invalid quantum command byte length.");
+  const data = Buffer.from(bytes);
+  const command = {
+    kind: data[0]!,
+    policy: new PublicKey(data.subarray(1, 33)).toBase58(),
+    epoch: data.readBigUInt64LE(33).toString(),
+    nonce: data.subarray(41, 73),
+    asset: new PublicKey(data.subarray(73, 105)).toBase58(),
+    amount: data.readBigUInt64LE(105).toString(),
+    destination: new PublicKey(data.subarray(113, 145)).toBase58(),
+    nextKey: new PublicKey(data.subarray(145, 177)).toBase58(),
+    nextKeyHash: data.subarray(177, 209),
+    expiresAt: data.readBigUInt64LE(209).toString(),
+  };
+  if (!encodeCommand(command).equals(data))
+    throw new Error("Noncanonical quantum command encoding.");
+  return command;
+}
+
 export function toBase64(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("base64");
 }

@@ -67,6 +67,26 @@ export function encodeMigrationTarget(target: MigrationTarget): Buffer {
     n,
   ]);
 }
+export function decodeMigrationTarget(bytes: Uint8Array): MigrationTarget {
+  if (!(bytes instanceof Uint8Array) || bytes.length !== MIGRATION_TARGET_BYTES)
+    throw new Error("Invalid migration target byte length.");
+  const data = Buffer.from(bytes);
+  const target = {
+    program: new PublicKey(data.subarray(0, 32)).toBase58(),
+    config: new PublicKey(data.subarray(32, 64)).toBase58(),
+    policy: new PublicKey(data.subarray(64, 96)).toBase58(),
+    vault: new PublicKey(data.subarray(96, 128)).toBase58(),
+    codeHash: data.subarray(128, 160),
+    stateHash: data.subarray(160, 192),
+    keyFingerprint: data.subarray(192, 224),
+    codeLength: data.readUInt32LE(224),
+    protocolVersion: data.readUInt16LE(228),
+    suiteId: data.readUInt16LE(230),
+  };
+  if (!encodeMigrationTarget(target).equals(data))
+    throw new Error("Noncanonical migration target encoding.");
+  return target;
+}
 export function migrationTargetHash(target: MigrationTarget): Buffer {
   return hash(encodeMigrationTarget(target));
 }

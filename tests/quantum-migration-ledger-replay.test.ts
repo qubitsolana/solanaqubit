@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test, type TestContext } from "node:test";
-import { PublicKey, SYSVAR_CLOCK_PUBKEY, type GetAccountInfoConfig, type GetMultipleAccountsConfig } from "@solana/web3.js";
+import { PublicKey, SYSVAR_CLOCK_PUBKEY, type Connection, type GetAccountInfoConfig, type GetMultipleAccountsConfig } from "@solana/web3.js";
 import { Database } from "../src/database.js";
 import { Ledger } from "../src/ledger.js";
-import { MIGRATE, type QuantumCommand } from "../src/quantum/messages.js";
+import { encodeCommand, MIGRATE, type QuantumCommand } from "../src/quantum/messages.js";
 import { encodeMigrationTarget, migrationTargetHash, type MigrationTarget } from "../src/quantum/migration.js";
 import { captureMigrationCustodyBefore, verifyMigrationCustodyTransfer } from "../src/quantum/migration-custody.js";
 import { creditReviewedSlhMigrationSuccessor } from "../src/quantum/migration-successor-binding.js";
@@ -13,6 +13,7 @@ import {
   readSettledSourceMigration,
   releaseExpiredSourceMigration,
   reserveSourceMigration,
+  resumeSourceMigration,
   settleSourceMigration,
 } from "../src/quantum/source-migration-rehearsal.js";
 import { creditSuccessorReceipt, pinSuccessorReceiptRehearsal, type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
@@ -22,6 +23,28 @@ import { discriminator, tokenAddress, TOKEN_PROGRAM } from "../src/vault.js";
 const DATABASE = "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate";
 const key = (n: number) => new PublicKey(Buffer.alloc(32, n));
 const custodyVersions = [1, 2, 6, 7, 8];
+const resumableVersions = [...custodyVersions, 9, 10, 11];
+
+function clockObserver(
+  rpc: Pick<Connection, "getGenesisHash" | "getAccountInfoAndContext">,
+  receiptAddress: string,
+  clockUnixTimestamp: bigint,
+) {
+  return {
+    ...rpc,
+    async getMultipleAccountsInfoAndContext(addresses: PublicKey[], options?: GetMultipleAccountsConfig) {
+      assert.deepEqual(addresses.map((address) => address.toBase58()), [SYSVAR_CLOCK_PUBKEY.toBase58(), receiptAddress]);
+      const { context, value } = await rpc.getAccountInfoAndContext(addresses[1]!, options);
+      const data = Buffer.alloc(40);
+      data.writeBigUInt64LE(BigInt(context.slot));
+      data.writeBigInt64LE(clockUnixTimestamp, 32);
+      const clock = {
+        owner: new PublicKey("Sysvar1111111111111111111111111111111111111"), executable: false, data, lamports: 1,
+      };
+      return { context, value: [clock, value] };
+    },
+  };
+}
 
 async function fixture(t: TestContext, sourceVersions = [1, 2, 6]) {
   const suffix = randomBytes(6).toString("hex");
@@ -397,4 +420,63 @@ test("custody schema upgrades preserve legacy rows without treating them as veri
       await checkLiabilities(sourceInitial, successorInitial);
     });
   }
+});
+
+test("receipt-only recovery uses the stored plan and requires finalized expiry evidence", async (t) => {
+  for (const present of [false, true]) {
+    await t.test(present ? "an outbound account retains the hold" : "an expired hold releases once", async (subtest) => {
+      const f = await fixture(subtest, resumableVersions);
+      const hold = await reserveSourceMigration(f.sourceDb, f.config, f.rpc, f.command, f.target);
+      const { rows } = await f.sourceDb.pool.query(
+        "SELECT reviewed_command, reviewed_target FROM source_migration_holds WHERE receipt_address=$1", [hold.receiptAddress],
+      );
+      assert.deepEqual(rows, [{ reviewed_command: encodeCommand(f.command), reviewed_target: encodeMigrationTarget(f.target) }]);
+      const resumed = new Database(DATABASE, f.sourceSchema, resumableVersions);
+      subtest.after(() => resumed.close());
+      const noRpc = {
+        async getGenesisHash(): Promise<never> { throw new Error("A stored result should not read RPC"); },
+        async getAccountInfoAndContext(): Promise<never> { throw new Error("Unexpected account read"); },
+        async getMultipleAccountsInfoAndContext(): Promise<never> { throw new Error("Unexpected finalized read"); },
+      };
+      assert.equal(await resumeSourceMigration(resumed, noRpc, key(25).toBase58()), null);
+      const deadline = BigInt(f.command.expiresAt);
+      f.observe(101, false);
+      const early = clockObserver(f.rpc, hold.receiptAddress, deadline - 1n);
+      assert.deepEqual(await resumeSourceMigration(resumed, early, hold.receiptAddress, 101), {
+        state: "reserved", hold, reason: "awaiting_submission",
+      });
+      f.observe(102, present);
+      const atExpiry = clockObserver(f.rpc, hold.receiptAddress, deadline);
+      const result = await resumeSourceMigration(resumed, atExpiry, hold.receiptAddress, 102);
+      if (present) {
+        assert.deepEqual(result, { state: "reserved", hold, reason: "receipt_needs_verification" });
+        assert.deepEqual(await f.source.balance(f.policy, f.asset), { privateAtoms: "5", reservedAtoms: hold.amount });
+        assert.equal(await readSettledSourceMigration(resumed, f.config, f.command, f.target), null);
+      } else {
+        assert.deepEqual(result, {
+          state: "expired", expiry: { receiptAddress: hold.receiptAddress, finalizedSlot: 102, clockUnixTimestamp: deadline.toString() },
+        });
+        assert.deepEqual(await resumeSourceMigration(resumed, noRpc, hold.receiptAddress), result);
+        assert.deepEqual(await f.source.balance(f.policy, f.asset), { privateAtoms: f.sourceInitial.toString(), reservedAtoms: "0" });
+      }
+    });
+  }
+});
+
+test("the version 11 upgrade preserves explicit recovery of an open version 10 hold", async (t) => {
+  const f = await fixture(t, resumableVersions.slice(0, -1));
+  const hold = await reserveSourceMigration(f.sourceDb, f.config, f.rpc, f.command, f.target);
+  const resumed = new Database(DATABASE, f.sourceSchema, resumableVersions);
+  t.after(() => resumed.close());
+  await resumed.migrate();
+  const deadline = BigInt(f.command.expiresAt);
+  f.observe(101, false);
+  const observer = clockObserver(f.rpc, hold.receiptAddress, deadline);
+  const before = f.reads.length;
+  await assert.rejects(resumeSourceMigration(resumed, observer, hold.receiptAddress), /legacy hold requires its original reviewed plan/);
+  assert.equal(f.reads.length, before);
+  assert.deepEqual(await releaseExpiredSourceMigration(resumed, f.config, observer, f.command, f.target), {
+    receiptAddress: hold.receiptAddress, finalizedSlot: 101, clockUnixTimestamp: deadline.toString(),
+  });
+  assert.deepEqual(await f.source.balance(f.policy, f.asset), { privateAtoms: f.sourceInitial.toString(), reservedAtoms: "0" });
 });
