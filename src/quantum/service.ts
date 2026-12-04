@@ -5,6 +5,7 @@ import { assertRecordedDeposit, Ledger } from "../ledger.js";
 import { Fault, amount, wallet, type Command, type Operation } from "../domain.js";
 import { decode58 } from "../encoding.js";
 import { assertSolanaGenesis } from "../network.js";
+import { encode58 } from "../vault.js";
 import { keyFingerprint, verifyQuantum } from "./crypto.js";
 import {
   REGISTER,
@@ -54,8 +55,35 @@ type PaymentStatus = { id: string; policy: string; wallet: string; epoch: string
   | { state: "open" | "expired" | "revoked" }
   | { state: "recorded"; operation: Omit<Operation, "signature" | "settlementSignature"> }
 );
+type DepositReference = {
+  signature: string;
+  policy: string;
+  receipt: string;
+  asset: string;
+  payer: string;
+  amountAtoms: string;
+};
+type RecordedDeposit = DepositReference & {
+  recordedEpoch: string;
+  recordedAt: Date;
+};
+type DepositAttempt = RecordedDeposit & { nonceHash: Buffer; messageHash: Buffer };
+
+const recordedDepositColumns = `signature,policy,receipt,mint AS asset,payer,amount AS "amountAtoms",
+                                recorded_epoch AS "recordedEpoch",recorded_at AS "recordedAt"`;
+const depositAttemptColumns = `${recordedDepositColumns},nonce_hash AS "nonceHash",message_hash AS "messageHash"`;
 
 export const QUANTUM_SCHEMA_VERSIONS = [1, 2, 3, 4, 21] as const;
+export const QUANTUM_DEPOSIT_HISTORY_SCHEMA_VERSIONS = [...QUANTUM_SCHEMA_VERSIONS, 23] as const;
+
+function depositHash(bytes: Uint8Array): Buffer {
+  return createHash("sha256").update(bytes).digest();
+}
+
+function publicRecordedDeposit(row: RecordedDeposit) {
+  const { signature, policy, receipt, asset, payer, amountAtoms, recordedEpoch, recordedAt } = row;
+  return { signature, policy, receipt, asset, payer, amountAtoms, recordedEpoch, recordedAt: recordedAt.toISOString() };
+}
 
 function paymentIntentId(id: unknown): string {
   if (typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))
@@ -218,6 +246,7 @@ export class QuantumService {
         ? { paymentStatusVersion: 1 as const, paymentHistoryVersion: 1 as const }
         : {}),
       depositStatusVersion: 1 as const,
+      ...(this.depositHistoryEnabled ? { depositHistoryVersion: 1 as const } : {}),
       signatureSuite: "ml-dsa-44" as const,
       algorithm: "ML-DSA-44",
       programId: this.vault.program.toBase58(),
@@ -1053,25 +1082,102 @@ export class QuantumService {
         "The deposit does not match the reviewed account and amount.",
       );
     const receipt = this.vault.receiptAddress(nonce, "in", payer).toBase58();
-    return { tx, payer: payer.toBase58(), nonce, amountAtoms, asset: candidates[0]!.mint, receipt };
+    const reference: DepositReference = {
+      signature: encode58(tx.signature!), policy, receipt, asset: candidates[0]!.mint,
+      payer: payer.toBase58(), amountAtoms,
+    };
+    return { tx, reference, nonceHash: depositHash(nonce), messageHash: depositHash(message) };
   }
   async submitDeposit(token: unknown, encoded: unknown) {
     const state = await this.session(token);
-    const { tx, receipt } = this.verifiedDeposit(state.policy, encoded);
+    const { tx, reference, nonceHash, messageHash } = this.verifiedDeposit(state.policy, encoded);
+    if (this.depositHistoryEnabled)
+      await this.recordDepositAttempt(token, state, reference, nonceHash, messageHash);
     const signature = await this.vault.connection.sendRawTransaction(
       tx.serialize(),
       { skipPreflight: false, preflightCommitment: "finalized" },
     );
-    return { signature, receipt };
+    if (this.depositHistoryEnabled && signature !== reference.signature)
+      throw new Error("Deposit RPC returned a different transaction signature.");
+    return { signature, receipt: reference.receipt };
   }
   async depositStatus(token: unknown, encoded: unknown, signature: unknown) {
     const state = await this.session(token);
-    const { tx, receipt, asset, payer, amountAtoms, nonce } = this.verifiedDeposit(state.policy, encoded);
-    try {
-      if (typeof signature !== "string" || !decode58(signature, 88).equals(tx.signature!)) throw new Error();
-    } catch {
+    const { reference, nonceHash } = this.verifiedDeposit(state.policy, encoded);
+    if (signature !== reference.signature)
       throw new Fault("invalid_signature", "The signature does not match the signed deposit.");
+    return { ...reference, ...await this.readDepositEvidence(token, state, reference, nonceHash) };
+  }
+  private get depositHistoryEnabled(): boolean {
+    return this.db.migrationVersions.includes(23);
+  }
+  private async recordDepositAttempt(
+    token: unknown, state: QuantumSession, reference: DepositReference, nonceHash: Buffer, messageHash: Buffer,
+  ) {
+    const { signature, policy, receipt, payer, asset, amountAtoms } = reference;
+    await this.db.atomic(async (db) => {
+      await this.requireCurrentSession(db, token, state);
+      const { rows: [settings] } = await db.query<{ fsync: string }>(
+        `SELECT pg_catalog.current_setting('fsync') AS fsync,
+                pg_catalog.set_config('synchronous_commit',
+                  CASE pg_catalog.current_setting('synchronous_commit') WHEN 'off' THEN 'on'
+                    ELSE pg_catalog.current_setting('synchronous_commit') END, true)`,
+      );
+      if (settings?.fsync !== "on") throw new Error("Deposit recording requires durable database commits.");
+      await db.query(
+        `INSERT INTO quantum_deposit_attempts(signature,policy,recorded_epoch,receipt,payer,mint,amount,nonce_hash,message_hash)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (signature) DO NOTHING`,
+        [signature, policy, state.epoch, receipt, payer, asset, amountAtoms, nonceHash, messageHash],
+      );
+    }, { requireCommitAcknowledgement: true });
+    // Read only committed evidence before releasing the signed transaction to RPC.
+    const { rows: [saved] } = await this.db.pool.query<DepositAttempt>(
+      `SELECT ${depositAttemptColumns} FROM quantum_deposit_attempts WHERE signature=$1`, [signature],
+    );
+    if (!saved || saved.policy !== policy || saved.receipt !== receipt || saved.payer !== payer ||
+        saved.asset !== asset || saved.amountAtoms !== amountAtoms || BigInt(saved.recordedEpoch) > BigInt(state.epoch) ||
+        !nonceHash.equals(saved.nonceHash) || !messageHash.equals(saved.messageHash))
+      throw new Error("The recorded deposit does not match the signed transaction.");
+  }
+  async recentDepositAttempts(token: unknown) {
+    if (!this.depositHistoryEnabled) throw new Fault("not_found", "Route not found.", 404);
+    const state = await this.session(token);
+    const { policy, wallet, epoch } = state;
+    return this.db.atomic(async (db) => {
+      await this.requireCurrentSession(db, token, state);
+      const { rows } = await db.query<RecordedDeposit>(
+        `SELECT ${recordedDepositColumns} FROM quantum_deposit_attempts
+         WHERE policy=$1 AND recorded_epoch<=$2
+         ORDER BY recorded_at DESC,signature DESC LIMIT 20`,
+        [policy, epoch],
+      );
+      return { policy, wallet, epoch, attempts: rows.map(publicRecordedDeposit) };
+    });
+  }
+  async recordedDepositStatus(token: unknown, signature: unknown) {
+    if (!this.depositHistoryEnabled) throw new Fault("not_found", "Route not found.", 404);
+    const state = await this.session(token);
+    try {
+      if (typeof signature !== "string" || decode58(signature, 88).length !== 64) throw new Error();
+    } catch {
+      throw new Fault("invalid_signature", "Invalid deposit transaction signature.");
     }
+    const attempt = await this.db.atomic(async (db) => {
+      await this.requireCurrentSession(db, token, state);
+      const { rows: [row] } = await db.query<RecordedDeposit & { nonceHash: Buffer }>(
+        `SELECT ${recordedDepositColumns},nonce_hash AS "nonceHash" FROM quantum_deposit_attempts
+         WHERE signature=$1 AND policy=$2 AND recorded_epoch<=$3`, [signature, state.policy, state.epoch],
+      );
+      return row;
+    });
+    if (!attempt) throw new Fault("deposit_not_found", "Deposit attempt not found.", 404);
+    return {
+      ...publicRecordedDeposit(attempt), wallet: state.wallet, epoch: state.epoch,
+      ...await this.readDepositEvidence(token, state, attempt, attempt.nonceHash),
+    };
+  }
+  private async readDepositEvidence(token: unknown, state: QuantumSession, reference: DepositReference, nonceHash: Buffer) {
+    const { signature, receipt, asset, payer, amountAtoms } = reference;
     const { context, value: [status] } = await this.vault.connection.getSignatureStatuses(
       [signature], { searchTransactionHistory: true },
     );
@@ -1086,7 +1192,7 @@ export class QuantumService {
     }
     const found = await this.vault.findReceipt(receipt, minContextSlot);
     if (found && (found.direction !== 0 || found.policy !== state.policy || found.asset !== asset ||
-        found.wallet !== payer || found.amount !== amountAtoms || !nonce.equals(found.nonce)))
+        found.wallet !== payer || found.amount !== amountAtoms || !nonceHash.equals(depositHash(found.nonce))))
       throw new Error("Finalized receipt does not match the reviewed deposit.");
 
     return this.db.atomic(async (db) => {
@@ -1100,7 +1206,7 @@ export class QuantumService {
         }, receipt);
       }
       return {
-        policy: state.policy, receipt, signature, asset, payer, amountAtoms, attemptState,
+        attemptState,
         receiptState: operation.rowCount ? "credited" : found ? "awaiting_credit" : "not_observed",
       };
     });
