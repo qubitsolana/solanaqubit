@@ -151,6 +151,27 @@ Emergency freeze closes new payment admissions on that receiver. Reconcile previ
 
 Use a PostgreSQL 16 or later service login with read access to the migration and activation records. Give ledger workers the usual payment-table grants and column-level `UPDATE (singleton)` on `deployment_state` for row locking. Keep ownership, schema creation and writes to migration and activation metadata with the migration role. Check grants inherited by the service login and roles it can assume. [PostgreSQL row locking](https://www.postgresql.org/docs/16/sql-select.html) · [Privilege inspection](https://www.postgresql.org/docs/16/functions-info.html)
 
+### Prepare observer signatures
+
+Run the witness command on each observer's independently captured input. It reads local JSON and emits the reviewed observer's exact `message` as JSON. Sign the decoded message string and store the detached signature with that observer name. Keep the account captures and evidence files in the private review workspace.
+
+```sh
+node build/src/legacy-migration-witness-cli.js STAGE --review review.json --input observation.json --observer OBSERVER
+```
+
+For stages that verify an earlier import, add `--evidence evidence.json --snapshot snapshot.json`.
+
+| Stage | Input | Earlier evidence |
+| --- | --- | --- |
+| `source-inventory` | Frozen source inventory | The exact source review |
+| `escrow-custody` | Opening and closing escrow banks | The reviewed opening checkpoints |
+| `receiving-custody` | Opening and closing receiving banks | Verified cutoff, inventory, escrow and transfer evidence |
+| `source-retirement` | Source fence observation | Complete import evidence |
+| `activation-custody` | Fresh closing bank and follow-up archives | Complete import evidence |
+| `activation-bank` | Fresh public observation with both custody signatures | Complete import evidence |
+
+Use the `activation-custody` signatures before preparing the `activation-bank` observation. The second message binds the capture time to the verified bank and recorded transfer. The receiving ledger applies the trusted clock window when checking activation.
+
 ## Local verification
 
 Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.

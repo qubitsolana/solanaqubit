@@ -684,13 +684,16 @@ test("legacy receiving CLI imports exact balances and activates or freezes the p
   t.after(() => rm(dir, { recursive: true, force: true }));
   const reviewPath = join(dir, "review.json");
   const evidencePath = join(dir, "evidence.json");
+  const preReceivingEvidencePath = join(dir, "pre-receiving-evidence.json");
   const snapshotPath = join(dir, "snapshot.json");
   const approvalPath = join(dir, "approval.txt");
   const activationPath = join(dir, "activation.json");
   const activationApprovalPath = join(dir, "activation-approval.txt");
+  const { receivingVault, ...preReceivingEvidence } = evidence;
   await Promise.all([
     writeFile(reviewPath, JSON.stringify(plan), { mode: 0o600 }),
     writeFile(evidencePath, JSON.stringify(evidence), { mode: 0o600 }),
+    writeFile(preReceivingEvidencePath, JSON.stringify(preReceivingEvidence), { mode: 0o600 }),
     writeFile(snapshotPath, JSON.stringify(f.snapshot), { mode: 0o600 }),
   ]);
   const args = ["--review", reviewPath, "--evidence", evidencePath, "--snapshot", snapshotPath];
@@ -701,6 +704,38 @@ test("legacy receiving CLI imports exact balances and activates or freezes the p
         TREASURY_WALLET: db.treasury.publicKey.toBase58(),
       },
     }));
+  type WitnessStage = "source-inventory" | "escrow-custody" | "receiving-custody" | "source-retirement" |
+    "activation-custody" | "activation-bank";
+  async function witness(stage: WitnessStage, capture: unknown, observer: string) {
+    const input = join(dir, "witness-" + stage + ".json");
+    await writeFile(input, JSON.stringify(capture), { mode: 0o600 });
+    const priorEvidence = stage === "receiving-custody" ? preReceivingEvidencePath : evidencePath;
+    const context = stage === "source-inventory" || stage === "escrow-custody"
+      ? [] : ["--evidence", priorEvidence, "--snapshot", snapshotPath];
+    return JSON.parse(execFileSync(process.execPath, [
+      "build/src/legacy-migration-witness-cli.js", stage, "--review", reviewPath, "--input", input,
+      "--observer", observer, ...context,
+    ], { encoding: "utf8", stdio: "pipe", env: {} }));
+  }
+  const sourceObserver = plan.source.observers[0].name;
+  const custodyObserver = plan.custody.observers[0].name;
+  assert.deepEqual(await witness("source-inventory", f.inventory, sourceObserver), {
+    observer: sourceObserver, message: legacySourceInventoryMessage(f.inventory, sourceObserver),
+  });
+  const escrowBanks = { opening: evidence.custody.opening, closing: evidence.custody.closing };
+  assert.deepEqual(await witness("escrow-custody", escrowBanks, custodyObserver), {
+    observer: custodyObserver,
+    message: legacyEscrowCustodyObservationMessage(plan.payment, plan.custody, escrowBanks, custodyObserver),
+  });
+  const initialBanks = { opening: receivingVault.opening, closing: receivingVault.closing };
+  assert.deepEqual(await witness("receiving-custody", initialBanks, custodyObserver), {
+    observer: custodyObserver, message: legacyReceivingCustodyObservationMessage(binding, initialBanks, custodyObserver),
+  });
+  await assert.rejects(witness("source-inventory", f.inventory, "unreviewed-observer"), (error: unknown) =>
+    error instanceof Error && "stderr" in error && /observer.*review/i.test(String(error.stderr)));
+  await assert.rejects(witness("source-inventory", { ...f.inventory, writerEpoch: "6" }, sourceObserver), (error: unknown) =>
+    error instanceof Error && "stderr" in error && /differs from the reviewed source fence/i.test(String(error.stderr)));
+
   const proof = verifyLegacyPaymentMigration(f.snapshot, plan, evidence);
   assert.throws(() => verifyLegacyPaymentMigration(f.snapshot, plan, {
     ...evidence, receivingVault: receivingEvidence(undefined, "2"),
@@ -794,6 +829,25 @@ test("legacy receiving CLI imports exact balances and activates or freezes the p
   }
   const activation = await observeActivation();
   const afterImport = activation.publicBank;
+  assert.deepEqual(await witness("source-retirement", activation.sourceFence.observation, sourceObserver), {
+    observer: sourceObserver,
+    message: legacyActivationSourceFenceObservationMessage(activationBinding, activation.sourceFence.observation, sourceObserver),
+  });
+  await assert.rejects(witness("source-retirement", {
+    ...activation.sourceFence.observation, tip: { ...activation.sourceFence.observation.tip, blockhash: key(91).toBase58() },
+  }, sourceObserver), (error: unknown) =>
+    error instanceof Error && "stderr" in error && /source observation differs from the imported fence/i.test(String(error.stderr)));
+  assert.deepEqual(await witness("activation-custody", { closing: afterImport.closing, archives: afterImport.archives }, custodyObserver), {
+    observer: custodyObserver,
+    message: legacyReceivingCustodyObservationMessage({ ...binding, through: latest }, pairedBanks, custodyObserver),
+  });
+  assert.deepEqual(await witness("activation-bank", {
+    closing: afterImport.closing, archives: afterImport.archives, custodyAttestations: afterImport.custodyAttestations,
+    observedAtMs: afterImport.observedAtMs,
+  }, custodyObserver), {
+    observer: custodyObserver,
+    message: legacyActivationPublicObservationMessage(activationBinding, afterImport, custodyObserver),
+  });
   const clock = { notBeforeMs: afterImport.observedAtMs, nowMs: afterImport.observedAtMs + 50, maxAgeMs: 100 };
   assert.equal(verifyLegacyActivationPublicBank(activationBinding, activation.publicBank, clock).through.slot, latest.slot);
   assert.throws(() => verifyLegacyActivationPublicBank(activationBinding, afterImport, {
