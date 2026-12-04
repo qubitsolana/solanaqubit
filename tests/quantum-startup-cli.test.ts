@@ -355,12 +355,50 @@ test("protected history activation requires a durable, exact v21 precursor and l
     assert.equal(f.rpcCalls.length, rpcCount);
     assert.equal(f.signerCalls.length, signerCount);
 
-    await db.query("ALTER TABLE zer0_quantum.quantum_deposit_attempts RENAME COLUMN message_hash TO altered_hash");
-    assert.notEqual((await run(["--verify-deposit-history"], verify)).status, 0);
-    await db.query("ALTER TABLE zer0_quantum.quantum_deposit_attempts RENAME COLUMN altered_hash TO message_hash");
-    await db.query("ALTER TABLE zer0_quantum.quantum_deposit_attempts DISABLE TRIGGER immutable_quantum_deposit_attempts");
-    assert.notEqual((await run(["--verify-deposit-history"], verify)).status, 0);
-    await db.query("ALTER TABLE zer0_quantum.quantum_deposit_attempts ENABLE TRIGGER immutable_quantum_deposit_attempts");
+    async function rejectsDrift(change: string, restore: string) {
+      await db.query(change);
+      try {
+        assert.notEqual((await run(["--verify-deposit-history"], verify)).status, 0, change);
+      } finally {
+        await db.query(restore);
+      }
+    }
+    await rejectsDrift(
+      "ALTER TABLE zer0_quantum.quantum_deposit_attempts ADD COLUMN extra_note text",
+      "ALTER TABLE zer0_quantum.quantum_deposit_attempts DROP COLUMN extra_note",
+    );
+    await rejectsDrift(
+      "ALTER TABLE zer0_quantum.quantum_deposit_attempts RENAME COLUMN message_hash TO altered_hash",
+      "ALTER TABLE zer0_quantum.quantum_deposit_attempts RENAME COLUMN altered_hash TO message_hash",
+    );
+    await rejectsDrift(
+      "ALTER TABLE zer0_quantum.quantum_deposit_attempts DISABLE TRIGGER immutable_quantum_deposit_attempts",
+      "ALTER TABLE zer0_quantum.quantum_deposit_attempts ENABLE TRIGGER immutable_quantum_deposit_attempts",
+    );
+    await rejectsDrift(
+      `DROP INDEX zer0_quantum.quantum_deposit_attempts_recent;
+       CREATE INDEX quantum_deposit_attempts_recent ON zer0_quantum.quantum_deposit_attempts(policy,recorded_at,signature DESC)`,
+      `DROP INDEX zer0_quantum.quantum_deposit_attempts_recent;
+       CREATE INDEX quantum_deposit_attempts_recent ON zer0_quantum.quantum_deposit_attempts(policy,recorded_at DESC,signature DESC)`,
+    );
+    await rejectsDrift(
+      `ALTER TABLE zer0_quantum.quantum_deposit_attempts DROP CONSTRAINT quantum_deposit_attempts_pkey,
+         ADD CONSTRAINT quantum_deposit_attempts_pkey PRIMARY KEY (policy,signature)`,
+      `ALTER TABLE zer0_quantum.quantum_deposit_attempts DROP CONSTRAINT quantum_deposit_attempts_pkey,
+         ADD CONSTRAINT quantum_deposit_attempts_pkey PRIMARY KEY (signature)`,
+    );
+    await rejectsDrift(
+      `ALTER TABLE zer0_quantum.quantum_deposit_attempts DROP CONSTRAINT quantum_deposit_attempts_policy_fkey,
+         ADD CONSTRAINT quantum_deposit_attempts_policy_fkey FOREIGN KEY (payer) REFERENCES zer0_quantum.quantum_accounts(policy)`,
+      `ALTER TABLE zer0_quantum.quantum_deposit_attempts DROP CONSTRAINT quantum_deposit_attempts_policy_fkey,
+         ADD CONSTRAINT quantum_deposit_attempts_policy_fkey FOREIGN KEY (policy) REFERENCES zer0_quantum.quantum_accounts(policy)`,
+    );
+    await rejectsDrift(
+      `CREATE OR REPLACE TRIGGER immutable_quantum_deposit_attempts BEFORE UPDATE ON zer0_quantum.quantum_deposit_attempts
+         FOR EACH ROW EXECUTE FUNCTION zer0_quantum.reject_journal_mutation()`,
+      `CREATE OR REPLACE TRIGGER immutable_quantum_deposit_attempts BEFORE UPDATE OR DELETE ON zer0_quantum.quantum_deposit_attempts
+         FOR EACH ROW EXECUTE FUNCTION zer0_quantum.reject_journal_mutation()`,
+    );
     const { rows: [{ checksum }] } = await db.query("SELECT checksum FROM zer0_quantum.schema_migrations WHERE version=23");
     await db.query("UPDATE zer0_quantum.schema_migrations SET checksum='fixture-changed' WHERE version=23");
     assert.notEqual((await run(["--verify-deposit-history"], verify)).status, 0);
