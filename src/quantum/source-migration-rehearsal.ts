@@ -7,10 +7,11 @@ import {
   captureMigrationCustodyBefore, migrationCustodyPlan, verifyMigrationCustodyTransfer,
   type MigrationCustodySnapshot,
 } from "./migration-custody.js";
-import { findFinalizedMigrationReceipt } from "./migration-receipt.js";
+import { findFinalizedMigrationReceipt, isMigrationReceiptAbsent } from "./migration-receipt.js";
 import {
-  assertRecordedMigrationTransactionCustody, verifyFinalizedMigrationTransaction,
-  type MigrationTransactionCustody, type MigrationTransactionRpc,
+  assertRecordedMigrationTransactionCustody, FinalizedMigrationAttemptFailed, migrationSubmissionSignature,
+  verifyFinalizedMigrationTransaction, verifyMigrationSubmission,
+  type MigrationSubmissionRpc, type MigrationTransactionCustody, type MigrationTransactionRpc,
 } from "./migration-transaction-custody.js";
 import { migrationTargetHash, type MigrationTarget } from "./migration.js";
 import { encodeCommand, MIGRATE, SOL_ASSET, type QuantumCommand } from "./messages.js";
@@ -56,7 +57,7 @@ function address(value: string): PublicKey {
 function bindingFor(db: Database, config: SuccessorReceiptRehearsal): Binding {
   const versions = db.migrationVersions.join(",");
   if (config.mode !== "rehearsal" || !/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(db.schema) ||
-      !["1,2,6", "1,2,6,7", "1,2,6,7,8", "1,2,6,7,8,9"].includes(versions)) {
+      !["1,2,6", "1,2,6,7", "1,2,6,7,8", "1,2,6,7,8,9", "1,2,6,7,8,9,10"].includes(versions)) {
     throw new Error("Source migration requires a dedicated rehearsal ledger.");
   }
   assertSolanaGenesis("localnet", config.genesisHash);
@@ -114,6 +115,10 @@ function requiresCustody(db: Database): boolean {
 
 function requiresTransactionCustody(db: Database): boolean {
   return db.migrationVersions.includes(9);
+}
+
+function requiresSubmissionRecord(db: Database): boolean {
+  return db.migrationVersions.includes(10);
 }
 
 function custodyRpc(connection: MigrationConnection): ExpiryConnection {
@@ -257,6 +262,13 @@ async function lockAsset(tx: Tx, asset: string): Promise<void> {
   await tx.query("SELECT mint FROM assets WHERE mint=$1 FOR UPDATE", [asset]);
 }
 
+function requirePendingHold(hold: StoredHold, plan: Plan): MigrationCustodySnapshot {
+  const pending = unexpiredHold(hold);
+  if (pending.finalizedSlot !== null)
+    throw new Error("The source migration has already been debited.");
+  return requireCustodyBaseline(hold, plan);
+}
+
 function assertExpiryObservation(prior: SourceMigrationExpiry, slot: number, timestamp: bigint): void {
   const priorTime = BigInt(prior.clockUnixTimestamp);
   if (slot < prior.finalizedSlot || timestamp < priorTime ||
@@ -348,6 +360,50 @@ export async function reserveSourceMigration(
   });
 }
 
+/** Persist an exact signed attempt before any submission. Retrying the same signature is idempotent. */
+export async function recordSourceMigrationSubmission(
+  db: Database,
+  config: SuccessorReceiptRehearsal,
+  connection: MigrationSubmissionRpc,
+  command: QuantumCommand,
+  target: MigrationTarget,
+  signedTransaction: Uint8Array,
+): Promise<string> {
+  const binding = bindingFor(db, config);
+  if (!requiresSubmissionRecord(db))
+    throw new Error("Recorded migration submissions require rehearsal schema version 10.");
+  const plan = migrationPlan(binding, command, target);
+  const bytes = Uint8Array.from(signedTransaction);
+  const signature = migrationSubmissionSignature(bytes);
+  const existing = await db.atomic(async (tx) => {
+    await lockAsset(tx, plan.command.asset);
+    const baseline = requirePendingHold(await requireHold(tx, db, binding, plan), plan);
+    const recorded = await tx.query(
+      "SELECT 1 FROM source_migration_submission_attempts WHERE receipt_address=$1 AND signature=$2",
+      [plan.receiptAddress, signature],
+    );
+    return { baseline, recorded: Boolean(recorded.rowCount) };
+  });
+  if (existing.recorded) return signature;
+
+  const verified = await verifyMigrationSubmission(connection, {
+    deployment: plan.deployment, command: plan.command, target: plan.target,
+    observedAbsentSlot: existing.baseline.finalizedSlot, signedTransaction: bytes,
+  });
+  if (verified !== signature) throw new Error("Verified migration submission signature changed.");
+
+  return db.atomic(async (tx) => {
+    await lockAsset(tx, plan.command.asset);
+    requirePendingHold(await requireHold(tx, db, binding, plan), plan);
+    await tx.query(
+      `INSERT INTO source_migration_submission_attempts (receipt_address, signature)
+       VALUES ($1, $2) ON CONFLICT (receipt_address, signature) DO NOTHING`,
+      [plan.receiptAddress, signature],
+    );
+    return signature;
+  });
+}
+
 /** Debit a held amount only after independently reading the matching finalized receipt. */
 export async function settleSourceMigration(
   db: Database,
@@ -363,9 +419,18 @@ export async function settleSourceMigration(
   const binding = bindingFor(db, config);
   const plan = migrationPlan(binding, command, target);
   const byTransaction = requiresTransactionCustody(db);
+  const bySubmission = requiresSubmissionRecord(db);
   if (!byTransaction && transactionSignature !== undefined)
     throw new Error("Transaction-scoped custody requires rehearsal schema version 9.");
-  const previousRecord = await db.atomic((tx) => requireHold(tx, db, binding, plan));
+  const { record: previousRecord, attempts } = await db.atomic(async (tx) => {
+    const record = await requireHold(tx, db, binding, plan);
+    if (!bySubmission || record.finalizedSlot !== null || record.expiry) return { record, attempts: [] };
+    const { rows } = await tx.query<{ signature: string }>(
+      `SELECT signature FROM source_migration_submission_attempts
+       WHERE receipt_address=$1 ORDER BY created_at, signature`, [plan.receiptAddress],
+    );
+    return { record, attempts: rows.map(({ signature }) => signature) };
+  });
   const previous = unexpiredHold(previousRecord);
   const strict = requiresCustody(db);
   if (strict && previous.finalizedSlot !== null)
@@ -377,15 +442,24 @@ export async function settleSourceMigration(
   if (strict && previous.finalizedSlot === null) {
     const baseline = requireCustodyBaseline(previousRecord, plan);
     if (byTransaction) {
-      if (!transactionSignature) throw new Error("A migration transaction signature is required.");
-      transaction = await verifyFinalizedMigrationTransaction(transactionRpc(connection), {
-        deployment: plan.deployment,
-        command: plan.command,
-        target: plan.target,
-        signature: transactionSignature,
-        observedAbsentSlot: baseline.finalizedSlot,
-        minContextSlot: floor,
-      });
+      if (!bySubmission && !transactionSignature) throw new Error("A migration transaction signature is required.");
+      if (bySubmission && transactionSignature !== undefined && !attempts.includes(transactionSignature))
+        throw new Error("The migration transaction signature has not been recorded for this hold.");
+      if (bySubmission && attempts.length === 0)
+        throw new Error("Record a signed migration transaction before settlement.");
+      const candidates = transactionSignature === undefined ? attempts : [transactionSignature];
+      const rpc = transactionRpc(connection);
+      for (const signature of candidates) {
+        try {
+          transaction = await verifyFinalizedMigrationTransaction(rpc, {
+            deployment: plan.deployment, command: plan.command, target: plan.target,
+            signature, observedAbsentSlot: baseline.finalizedSlot, minContextSlot: floor,
+          });
+        } catch (error) {
+          if (!bySubmission || !(error instanceof FinalizedMigrationAttemptFailed)) throw error;
+        }
+        if (transaction) break;
+      }
       finalizedSlot = transaction?.receiptSlot;
     } else {
       const proof = await verifyMigrationCustodyTransfer(
@@ -504,7 +578,7 @@ export async function releaseExpiredSourceMigration(
   }
   // Both migration instructions require expires_at > Clock::get()?.unix_timestamp.
   const timestamp = clock.data.readBigInt64LE(32);
-  if (receipt !== null)
+  if (!isMigrationReceiptAbsent(receipt))
     throw new Error("An outbound account exists for this migration. Reconcile the receipt before releasing funds.");
   if (previous.expiry) assertExpiryObservation(previous.expiry, slot, timestamp);
   if (timestamp < BigInt(plan.command.expiresAt)) return null;

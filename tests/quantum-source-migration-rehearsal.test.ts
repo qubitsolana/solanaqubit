@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test, type TestContext } from "node:test";
-import { PublicKey, SYSVAR_CLOCK_PUBKEY, type AccountInfo, type GetAccountInfoConfig } from "@solana/web3.js";
+import { PublicKey, SystemProgram, SYSVAR_CLOCK_PUBKEY, type AccountInfo, type GetAccountInfoConfig } from "@solana/web3.js";
 import { Database } from "../src/database.js";
 import { Fault } from "../src/domain.js";
 import { Ledger } from "../src/ledger.js";
@@ -249,7 +249,9 @@ test("release at the exact deadline restores only the migration reserve and perm
   assert.equal(await f.release(f.db, tooEarly), null);
   assert.deepEqual(await f.balance(), { privateAtoms: "5", reservedAtoms: "9007199254740994" });
 
-  const results = await Promise.all([f.release(), f.release(f.peer)]);
+  const placeholder = { owner: SystemProgram.programId, executable: false, data: Buffer.alloc(0), lamports: 1 };
+  const prefunded = f.expiryRpc(121, [clockAccount(121, f.expiresAt), placeholder]);
+  const results = await Promise.all([f.release(f.db, prefunded), f.release(f.peer)]);
   const expected = { receiptAddress: f.receiptAddress.toBase58(), finalizedSlot: 121, clockUnixTimestamp: f.command.expiresAt };
   assert.deepEqual(results, [expected, expected]);
   assert.deepEqual(await f.release(f.db, f.expiryRpc(123), 122), expected);

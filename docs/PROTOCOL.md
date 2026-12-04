@@ -64,6 +64,14 @@ Apply `[1, 2, 6, 7, 8, 9]` to require transaction evidence for new debits in a s
 
 The verifier matches the signed legacy or v0 message to the reviewed instruction and checks the exact receipt and both consumed proofs in one finalized observation. For classic SPL it requires the recorded checked token transfer and exact decimal-string amounts. SOL custody amounts must be exact integers in the RPC response. Version 9 saves the signature, transaction and receipt slots, and per-pool amounts with the debit. A retry uses the original result and rechecks the finalized receipt. Use a trusted archival RPC for transaction metadata, including the addresses resolved from any v0 lookup tables. [Solana transaction metadata reference](https://solana.com/developers/docs/rpc/json-structures)
 
+### Recover the submission after an interruption
+
+Schema version 10 adds a durable submission journal. After reserving the reviewed migration, pass its exact signed transaction bytes to `recordSourceMigrationSubmission`. Wait for the record to commit, then submit those same bytes. The journal binds the transaction signature to its hold and keeps earlier signatures when a fresh blockhash requires another signed attempt.
+
+After a timeout or restart, reopen the same reviewed plan and call `settleSourceMigration` without a signature. It searches the recorded attempts for the verified finalized transaction. The source stays reserved while its outcome is unknown. If the process stopped before submission, use the original signed bytes or record a fresh signed attempt for that same plan while it is valid. Expiry still requires a finalized Clock at or after the signed deadline and receipt absence. An empty, non-executable System Program account at the receipt address is still uninitialized, including when it was prefunded.
+
+Before upgrading an existing rehearsal schema to version 10, pause its workers and resolve its open holds with the previous version. Finalized legacy debits remain readable after the upgrade.
+
 ## Rehearse a withdrawal from a compatible successor
 
 The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. The source records version 9 transaction evidence even when a later transfer changes the successor pool. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.
