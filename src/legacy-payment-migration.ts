@@ -77,6 +77,23 @@ export function legacyPaymentMigrationPolicy(review: LegacyPaymentMigrationRevie
   };
 }
 
+export type LegacyPaymentImportDigests = {
+  paymentSha256: string;
+  inventorySha256: string;
+  custodySha256: string;
+  receivingTransferSha256: string;
+  snapshotSha256: string;
+};
+
+export function legacyPaymentImportApprovalMessage(
+  policy: ReturnType<typeof legacyPaymentMigrationPolicy>,
+  { paymentSha256, inventorySha256, custodySha256, receivingTransferSha256, snapshotSha256 }: LegacyPaymentImportDigests,
+): string {
+  return "Solana Qubit legacy receiving payment migration v1\n" + JSON.stringify({
+    policy, paymentSha256, inventorySha256, custodySha256, receivingTransferSha256, snapshotSha256,
+  });
+}
+
 export function verifyLegacyEscrowMigration(
   snapshot: Snapshot,
   review: LegacyPaymentMigrationReview,
@@ -108,22 +125,30 @@ export function assertSharedLegacyEscrowCutoffBank(
   }
 }
 
-export function verifyLegacyPaymentMigration(
+export function verifyLegacyPaymentReceivingCustody(
+  review: LegacyPaymentMigrationReview,
+  liabilities: LegacyReceivingCustodyBinding["liabilities"],
+  evidence: LegacyReceivingCustodyEvidence,
+) {
+  return verifyLegacyReceivingCustody({
+    payment: review.payment,
+    receiver: review.source.receiver,
+    through: review.transfer.through,
+    custodyReview: review.custody,
+    liabilities,
+    vaultReview: review.receivingVault,
+    sourceProgramReview: review.sourceProgram,
+  }, evidence);
+}
+
+export function verifyLegacyPaymentImportEvidence(
   snapshot: Snapshot,
   review: LegacyPaymentMigrationReview,
   evidence: LegacyPaymentMigrationEvidence,
 ) {
   const { policy, cutoff, inventory, custody, transfer } = verifyLegacyEscrowMigration(snapshot, review, evidence);
   assertSharedLegacyEscrowCutoffBank(evidence.custody.closing, evidence.receivingVault.opening);
-  const received = verifyLegacyReceivingCustody({
-    payment: review.payment,
-    receiver: review.source.receiver,
-    through: review.transfer.through,
-    custodyReview: review.custody,
-    liabilities: custody.mints,
-    vaultReview: review.receivingVault,
-    sourceProgramReview: review.sourceProgram,
-  }, evidence.receivingVault);
+  const received = verifyLegacyPaymentReceivingCustody(review, custody.mints, evidence.receivingVault);
   const proof = {
     paymentSha256: cutoff.evidenceSha256,
     inventorySha256: inventory.inventorySha256,
@@ -131,10 +156,19 @@ export function verifyLegacyPaymentMigration(
     receivingTransferSha256: digest([transfer.transferSha256, received.receivingCustodySha256]),
     snapshotSha256: createHash("sha256").update(snapshotMessage(snapshot)).digest("hex"),
   };
-  return {
+  const imported = {
     policy,
     ...proof,
-    approvalMessage: "Solana Qubit legacy receiving payment migration v1\n" + JSON.stringify({ policy, ...proof }),
+    approvalMessage: legacyPaymentImportApprovalMessage(policy, proof),
     mints: custody.mints.map(({ mint, closingAtoms }) => ({ mint, atoms: closingAtoms })),
   };
+  return { imported, transferSha256: transfer.transferSha256 };
+}
+
+export function verifyLegacyPaymentMigration(
+  snapshot: Snapshot,
+  review: LegacyPaymentMigrationReview,
+  evidence: LegacyPaymentMigrationEvidence,
+) {
+  return verifyLegacyPaymentImportEvidence(snapshot, review, evidence).imported;
 }

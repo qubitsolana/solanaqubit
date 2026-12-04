@@ -1,6 +1,10 @@
 import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import {
+  type LegacyActivationImportInput,
+  resolveLegacyActivationImport,
+} from "./legacy-activation-import.js";
+import {
   type LegacyActivationPublicEvidence,
   legacyActivationPublicObservationMessage,
 } from "./legacy-activation-public-bank.js";
@@ -18,7 +22,6 @@ import {
   type LegacyPaymentMigrationEvidence,
   type LegacyPaymentMigrationReview,
   verifyLegacyEscrowMigration,
-  verifyLegacyPaymentMigration,
 } from "./legacy-payment-migration.js";
 import {
   type LegacyReceivingCustodyBinding,
@@ -43,6 +46,7 @@ const usage = [
   "STAGE --review FILE --input FILE --observer NAME [--evidence FILE --snapshot FILE]",
   "source-inventory and escrow-custody require only the review and input.",
   "receiving-custody, source-retirement, activation-custody and activation-bank require the import evidence and snapshot.",
+  "source-retirement, activation-custody and activation-bank accept a prepared activation-import reference.",
 ].join("\n");
 
 async function json<T>(path: string): Promise<T> {
@@ -82,12 +86,11 @@ async function witness(stage: Stage, review: LegacyPaymentMigrationReview, input
     assertSharedLegacyEscrowCutoffBank(recorded.custody.closing, banks.opening);
     return legacyReceivingCustodyObservationMessage(receivingBinding(review, verified.custody.mints), banks, observer);
   }
-  const recorded = await json<LegacyPaymentMigrationEvidence>(evidence);
-  const imported = verifyLegacyPaymentMigration(frozen, review, recorded);
+  const recorded = await json<LegacyActivationImportInput>(evidence);
+  const { imported, opening } = resolveLegacyActivationImport(frozen, review, recorded);
   if (stage === "source-retirement")
     return legacyActivationSourceFenceObservationMessage({ review, imported },
       await json<LegacyActivationSourceFenceObservation>(input), observer);
-  const opening = recorded.receivingVault.opening;
   if (stage === "activation-custody") {
     const { closing, archives } = await json<ActivationBankCapture>(input);
     verifyLegacyCustodyQuietInterval(review.payment, review.source.receiver, review.transfer.through, closing.tip, archives);

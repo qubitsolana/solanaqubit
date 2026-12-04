@@ -4,6 +4,7 @@ import type { Database, Tx } from "./database.js";
 import { assertNoUnresolvedDeposits } from "./deposits.js";
 import { Fault } from "./domain.js";
 import { signatureBytes } from "./encoding.js";
+import { type LegacyActivationImportInput, resolveLegacyActivationImport } from "./legacy-activation-import.js";
 import {
   type LegacyActivationPublicEvidence,
   verifyLegacyActivationPublicBank,
@@ -12,12 +13,7 @@ import {
   type LegacyActivationSourceFenceEvidence,
   verifyLegacyActivationSourceFence,
 } from "./legacy-activation-source-fence.js";
-import {
-  legacyPaymentMigrationPolicy,
-  type LegacyPaymentMigrationEvidence,
-  type LegacyPaymentMigrationReview,
-  verifyLegacyPaymentMigration,
-} from "./legacy-payment-migration.js";
+import { legacyPaymentMigrationPolicy, type LegacyPaymentMigrationReview } from "./legacy-payment-migration.js";
 import { LEGACY_PAYMENT_MIGRATION_VERSIONS, type Snapshot } from "./migration.js";
 
 export const LEGACY_PAYMENT_ACTIVATION_VERSIONS = [...LEGACY_PAYMENT_MIGRATION_VERSIONS, 18] as const;
@@ -30,13 +26,15 @@ export type LegacyPaymentActivationEvidence = {
 };
 
 type Result = { migrationId: string; mode: "serving" | "frozen"; activatedAt: string };
-type Imported = ReturnType<typeof verifyLegacyPaymentMigration>;
+type ResolvedImport = ReturnType<typeof resolveLegacyActivationImport>;
+type Imported = ResolvedImport["imported"];
 type Policy = ReturnType<typeof legacyPaymentMigrationPolicy>;
 type Target = {
   mode: "serving" | "frozen";
   activated_at: Date | null;
   installed: boolean;
   import_approval: string;
+  import_signature: string;
   payment_sha256: string;
   inventory_sha256: string;
   custody_sha256: string;
@@ -49,7 +47,7 @@ async function exactTarget(tx: Tx, policy: Policy, migrationId: string): Promise
   if (!/^[a-f0-9]{64}$/.test(migrationId))
     throw new Fault("invalid_migration_id", "Provide the verified receiving migration ID.");
   const { rows: [target] } = await tx.query<Target>(
-    `SELECT d.mode, d.activated_at, r.approval_sha256 AS import_approval,
+    `SELECT d.mode, d.activated_at, r.approval_sha256 AS import_approval, r.approval_signature AS import_signature,
             r.payment_sha256, r.inventory_sha256, r.custody_sha256, r.receiving_transfer_sha256,
             ceil(extract(epoch FROM i.imported_at)*1000)::bigint AS imported_ms,
             floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS now_ms,
@@ -73,17 +71,19 @@ async function exactTarget(tx: Tx, policy: Policy, migrationId: string): Promise
   return target;
 }
 
-function assertImport(target: Target, imported: Imported) {
+function assertImport(target: Target, { imported, approvalSignature }: ResolvedImport) {
   if (target.import_approval !== sha256(imported.approvalMessage) ||
+      (approvalSignature !== undefined && target.import_signature !== approvalSignature) ||
       target.payment_sha256 !== imported.paymentSha256 || target.inventory_sha256 !== imported.inventorySha256 ||
       target.custody_sha256 !== imported.custodySha256 ||
       target.receiving_transfer_sha256 !== imported.receivingTransferSha256)
     throw new Fault("activation_import_mismatch", "The verified input differs from the recorded custody import.", 409);
 }
 
-function activationProof(snapshot: Snapshot, review: LegacyPaymentMigrationReview, importEvidence: LegacyPaymentMigrationEvidence,
-  activation: LegacyPaymentActivationEvidence, imported: Imported, target: Target) {
-  assertImport(target, imported);
+function activationProof(snapshot: Snapshot, review: LegacyPaymentMigrationReview,
+  activation: LegacyPaymentActivationEvidence, resolved: ResolvedImport, target: Target) {
+  assertImport(target, resolved);
+  const { imported, opening } = resolved;
   const sourceTime = activation.sourceFence.observation.observedAtMs;
   const publicTime = activation.publicBank.observedAtMs;
   const validFromMs = Math.max(sourceTime, publicTime);
@@ -95,7 +95,7 @@ function activationProof(snapshot: Snapshot, review: LegacyPaymentMigrationRevie
   const freshness = { notBeforeMs: Number(target.imported_ms), nowMs: validFromMs, maxAgeMs: maximumObservationAgeMs };
   const source = verifyLegacyActivationSourceFence({ review, imported }, activation.sourceFence, freshness);
   const bank = verifyLegacyActivationPublicBank(
-    { review, imported, opening: importEvidence.receivingVault.opening }, activation.publicBank, freshness,
+    { review, imported, opening }, activation.publicBank, freshness,
   );
   const statement = {
     migrationId: imported.snapshotSha256,
@@ -149,17 +149,18 @@ async function lockActivation(tx: Tx) {
 
 export async function prepareLegacyPaymentActivation(
   db: Database, snapshot: Snapshot, review: LegacyPaymentMigrationReview,
-  importEvidence: LegacyPaymentMigrationEvidence, activation: LegacyPaymentActivationEvidence,
+  importEvidence: LegacyActivationImportInput, activation: LegacyPaymentActivationEvidence,
 ) {
-  const imported = verifyLegacyPaymentMigration(snapshot, review, importEvidence);
+  const resolved = resolveLegacyActivationImport(snapshot, review, importEvidence);
+  const { imported } = resolved;
   const initial = await db.atomic((tx) => exactTarget(tx, imported.policy, imported.snapshotSha256));
-  const proof = activationProof(snapshot, review, importEvidence, activation, imported, initial);
+  const proof = activationProof(snapshot, review, activation, resolved, initial);
   return db.atomic(async (tx) => {
     await lockActivation(tx);
     const target = await exactTarget(tx, imported.policy, imported.snapshotSha256);
     if (target.mode !== "frozen" || target.activated_at)
       throw new Fault("activation_already_used", "This receiver already has an activation receipt.", 409);
-    assertImport(target, imported);
+    assertImport(target, resolved);
     requireFresh(target, proof);
     await assertFrozenInventory(tx, snapshot, imported);
     return proof;
@@ -181,12 +182,13 @@ async function recordedActivation(tx: Tx, migrationId: string) {
 
 export async function activateLegacyReceiver(
   db: Database, snapshot: Snapshot, review: LegacyPaymentMigrationReview,
-  importEvidence: LegacyPaymentMigrationEvidence, activation: LegacyPaymentActivationEvidence, signature: string,
+  importEvidence: LegacyActivationImportInput, activation: LegacyPaymentActivationEvidence, signature: string,
 ): Promise<Result> {
-  const imported = verifyLegacyPaymentMigration(snapshot, review, importEvidence);
+  const resolved = resolveLegacyActivationImport(snapshot, review, importEvidence);
+  const { imported } = resolved;
   const id = imported.snapshotSha256;
   const initial = await db.atomic((tx) => exactTarget(tx, imported.policy, id));
-  const proof = activationProof(snapshot, review, importEvidence, activation, imported, initial);
+  const proof = activationProof(snapshot, review, activation, resolved, initial);
   if (!verifyWallet(proof.approver, proof.approvalMessage, signature))
     throw new Fault("invalid_activation_approval", "The legacy activation approval signature is invalid.", 401);
   const canonicalSignature = signatureBytes(signature).toString("base64");
@@ -206,7 +208,7 @@ export async function activateLegacyReceiver(
   return db.atomic(async (tx) => {
     await lockActivation(tx);
     const target = await exactTarget(tx, imported.policy, id);
-    assertImport(target, imported);
+    assertImport(target, resolved);
     if (!target.installed)
       throw new Fault("activation_schema_required", "Use the guarded legacy receiving activation schema.");
     if (target.activated_at) {

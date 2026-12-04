@@ -15,6 +15,10 @@ import {
 } from "../src/legacy-deposit-cutover.js";
 import { legacyDepositEventId } from "../src/legacy-deposit-credit.js";
 import {
+  prepareLegacyActivationImportReference,
+  resolveLegacyActivationImport,
+} from "../src/legacy-activation-import.js";
+import {
   type LegacyActivationPublicEvidence,
   legacyActivationPublicObservationMessage,
   verifyLegacyActivationPublicBank,
@@ -694,6 +698,7 @@ test("legacy receiving CLI imports exact balances and activates or freezes the p
   t.after(() => rm(dir, { recursive: true, force: true }));
   const reviewPath = join(dir, "review.json");
   const evidencePath = join(dir, "evidence.json");
+  const compactEvidencePath = join(dir, "compact-activation-import.json");
   const preReceivingEvidencePath = join(dir, "pre-receiving-evidence.json");
   const snapshotPath = join(dir, "snapshot.json");
   const approvalPath = join(dir, "approval.txt");
@@ -707,19 +712,18 @@ test("legacy receiving CLI imports exact balances and activates or freezes the p
     writeFile(snapshotPath, JSON.stringify(f.snapshot), { mode: 0o600 }),
   ]);
   const args = ["--review", reviewPath, "--evidence", evidencePath, "--snapshot", snapshotPath];
-  const cli = (action: string, argv: string[]) => JSON.parse(execFileSync(process.execPath,
-    ["build/src/legacy-payment-migration-cli.js", action, ...argv], {
-      encoding: "utf8", stdio: "pipe", env: {
-        ...process.env, DATABASE_URL: db.db.pool.options.connectionString!,
-        TREASURY_WALLET: db.treasury.publicKey.toBase58(),
-      },
-    }));
+  const cli = (action: string, argv: string[], env: NodeJS.ProcessEnv = {
+    ...process.env, DATABASE_URL: db.db.pool.options.connectionString!,
+    TREASURY_WALLET: db.treasury.publicKey.toBase58(),
+  }) => JSON.parse(execFileSync(process.execPath, ["build/src/legacy-payment-migration-cli.js", action, ...argv], {
+    encoding: "utf8", stdio: "pipe", env,
+  }));
   type WitnessStage = "source-inventory" | "escrow-custody" | "receiving-custody" | "source-retirement" |
     "activation-custody" | "activation-bank";
-  async function witness(stage: WitnessStage, capture: unknown, observer: string) {
+  async function witness(stage: WitnessStage, capture: unknown, observer: string, importEvidencePath = evidencePath) {
     const input = join(dir, "witness-" + stage + ".json");
     await writeFile(input, JSON.stringify(capture), { mode: 0o600 });
-    const priorEvidence = stage === "receiving-custody" ? preReceivingEvidencePath : evidencePath;
+    const priorEvidence = stage === "receiving-custody" ? preReceivingEvidencePath : importEvidencePath;
     const context = stage === "source-inventory" || stage === "escrow-custody"
       ? [] : ["--evidence", priorEvidence, "--snapshot", snapshotPath];
     return JSON.parse(execFileSync(process.execPath, [
@@ -747,6 +751,23 @@ test("legacy receiving CLI imports exact balances and activates or freezes the p
     error instanceof Error && "stderr" in error && /differs from the reviewed source fence/i.test(String(error.stderr)));
 
   const proof = verifyLegacyPaymentMigration(f.snapshot, plan, evidence);
+  const originalApprovalMessage = "Solana Qubit legacy receiving payment migration v1\n" + JSON.stringify({
+    policy: {
+      receivingLedgerId: receiver.ledgerId,
+      sourceLedgerId: f.snapshot.source.ledgerId,
+      sourceCheckpoint: f.snapshot.source.checkpoint,
+      receiverManifestSha256: proof.policy.receiverManifestSha256,
+      sourceReviewSha256: proof.policy.sourceReviewSha256,
+      custodyReviewSha256: proof.policy.custodyReviewSha256,
+      approver: plan.approver,
+    },
+    paymentSha256: proof.paymentSha256,
+    inventorySha256: proof.inventorySha256,
+    custodySha256: proof.custodySha256,
+    receivingTransferSha256: proof.receivingTransferSha256,
+    snapshotSha256: proof.snapshotSha256,
+  });
+  assert.equal(proof.approvalMessage, originalApprovalMessage);
   assert.throws(() => verifyLegacyPaymentMigration(f.snapshot, plan, {
     ...evidence, receivingVault: receivingEvidence(undefined, "2"),
   }), /disagree on the exact escrow cutoff bank/);
@@ -765,8 +786,44 @@ test("legacy receiving CLI imports exact balances and activates or freezes the p
   await assert.rejects(assertLegacyPaymentRuntimeBinding(db.db, {
     ...plan, approver: f.custodyReview.observers[1].signer,
   }, runtime), { code: "legacy_policy_mismatch" });
-  const approved = f.approve(proof.approvalMessage);
+  const approved = f.approve(originalApprovalMessage);
   await writeFile(approvalPath, approved, { mode: 0o600 });
+  const compact = prepareLegacyActivationImportReference(f.snapshot, plan, evidence, approved);
+  assert.equal(compact.format, "qubit-legacy-activation-import-v1");
+  assert.deepEqual(cli("prepare-activation-import", [...args, "--approval", approvalPath], {
+    DATABASE_URL_FILE: join(dir, "unavailable-database-url"),
+  }), compact);
+  assert.deepEqual(prepareLegacyActivationImportReference(
+    f.snapshot, plan, evidence, encode58(Buffer.from(approved, "base64")),
+  ), compact);
+  await writeFile(compactEvidencePath, JSON.stringify(compact), { mode: 0o600 });
+  assert.equal(compact.approvalSignature, approved);
+  assert.deepEqual(compact.receivingVault, evidence.receivingVault);
+  const originalImport = resolveLegacyActivationImport(f.snapshot, plan, evidence);
+  assert.deepEqual(originalImport.imported, proof);
+  assert.deepEqual(resolveLegacyActivationImport(f.snapshot, plan, compact), {
+    ...originalImport, approvalSignature: approved,
+  });
+  for (const field of ["payment", "source", "custody", "transfer"])
+    assert.ok(!Object.hasOwn(compact, field));
+  const rejectedApproval = f.approve("different import approval");
+  assert.throws(() => prepareLegacyActivationImportReference(f.snapshot, plan, evidence, rejectedApproval), /approval/i);
+  for (const altered of [
+    { ...compact, approvalSignature: rejectedApproval },
+    { ...compact, transferSha256: "1".repeat(64) },
+    { ...compact, receivingVault: receivingEvidence(undefined, "2") },
+  ]) {
+    assert.throws(() => resolveLegacyActivationImport(f.snapshot, plan, altered), /approval/i);
+  }
+  const unsignedBankChange = structuredClone(compact);
+  unsignedBankChange.receivingVault.closing.accounts[0]!.lamports = "2";
+  assert.throws(() => resolveLegacyActivationImport(f.snapshot, plan, unsignedBankChange), /attestation|signature/i);
+  const wrongSnapshot = structuredClone(f.snapshot);
+  wrongSnapshot.balances[0]!.owner = db.bob.publicKey.toBase58();
+  assert.throws(() => resolveLegacyActivationImport(wrongSnapshot, plan, compact), /approval/i);
+  const unknownFormat: typeof compact = JSON.parse(JSON.stringify({ ...compact, format: "unknown-version" }));
+  assert.throws(() => resolveLegacyActivationImport(f.snapshot, plan, unknownFormat));
+
   const importOnce = () => importLegacyCustodyApproved(db.ledger, f.snapshot, plan, evidence, approved);
   await assert.rejects(importLegacyCustodyApproved(db.ledger, f.snapshot, plan, evidence,
     f.approve("a different approval")), { code: "invalid_approval" });
@@ -843,18 +900,29 @@ test("legacy receiving CLI imports exact balances and activates or freezes the p
     observer: sourceObserver,
     message: legacyActivationSourceFenceObservationMessage(activationBinding, activation.sourceFence.observation, sourceObserver),
   });
+  assert.deepEqual(await witness("source-retirement", activation.sourceFence.observation, sourceObserver, compactEvidencePath), {
+    observer: sourceObserver,
+    message: legacyActivationSourceFenceObservationMessage(activationBinding, activation.sourceFence.observation, sourceObserver),
+  });
   await assert.rejects(witness("source-retirement", {
     ...activation.sourceFence.observation, tip: { ...activation.sourceFence.observation.tip, blockhash: key(91).toBase58() },
   }, sourceObserver), (error: unknown) =>
     error instanceof Error && "stderr" in error && /source observation differs from the imported fence/i.test(String(error.stderr)));
-  assert.deepEqual(await witness("activation-custody", { closing: afterImport.closing, archives: afterImport.archives }, custodyObserver), {
+  const activationCustody = { closing: afterImport.closing, archives: afterImport.archives };
+  const activationCustodyWitness = {
     observer: custodyObserver,
     message: legacyReceivingCustodyObservationMessage({ ...binding, through: latest }, pairedBanks, custodyObserver),
-  });
+  };
+  assert.deepEqual(await witness("activation-custody", activationCustody, custodyObserver), activationCustodyWitness);
+  assert.deepEqual(await witness("activation-custody", activationCustody, custodyObserver, compactEvidencePath), activationCustodyWitness);
   assert.deepEqual(await witness("activation-bank", {
     closing: afterImport.closing, archives: afterImport.archives, custodyAttestations: afterImport.custodyAttestations,
     observedAtMs: afterImport.observedAtMs,
   }, custodyObserver), {
+    observer: custodyObserver,
+    message: legacyActivationPublicObservationMessage(activationBinding, afterImport, custodyObserver),
+  });
+  assert.deepEqual(await witness("activation-bank", afterImport, custodyObserver, compactEvidencePath), {
     observer: custodyObserver,
     message: legacyActivationPublicObservationMessage(activationBinding, afterImport, custodyObserver),
   });
@@ -879,9 +947,22 @@ test("legacy receiving CLI imports exact balances and activates or freezes the p
   t.after(() => activationDb.close());
   const activationArgs = [...args, "--activation", activationPath, "--schema", db.db.schema];
   const applyArgs = [...activationArgs, "--approval", activationApprovalPath];
+  const compactActivationArgs = [
+    "--review", reviewPath, "--evidence", compactEvidencePath, "--snapshot", snapshotPath,
+    "--activation", activationPath, "--schema", db.db.schema,
+  ];
+  const compactApplyArgs = [...compactActivationArgs, "--approval", activationApprovalPath];
   await writeFile(activationPath, JSON.stringify(activation), { mode: 0o600 });
   const prepared = await prepareLegacyPaymentActivation(activationDb, f.snapshot, plan, evidence, activation);
   assert.deepEqual(cli("activation-check", activationArgs), prepared);
+  assert.deepEqual(await prepareLegacyPaymentActivation(activationDb, f.snapshot, plan, compact, activation), prepared);
+  assert.deepEqual(cli("activation-check", compactActivationArgs), prepared);
+  const differentlyApproved = prepareLegacyActivationImportReference(
+    f.snapshot, plan, alternate, f.approve(alternateProof.approvalMessage),
+  );
+  await assert.rejects(prepareLegacyPaymentActivation(
+    activationDb, f.snapshot, plan, differentlyApproved, activation,
+  ), { code: "activation_import_mismatch" });
   const alternateActivation = await observeActivation();
   const alternateActivationProof = await prepareLegacyPaymentActivation(
     activationDb, f.snapshot, plan, evidence, alternateActivation,
@@ -891,7 +972,7 @@ test("legacy receiving CLI imports exact balances and activates or freezes the p
   const activationApproval = f.approve(prepared.approvalMessage);
   await writeFile(activationApprovalPath, approved, { mode: 0o600 });
   function cliActivationRejects(stderr: RegExp) {
-    assert.throws(() => cli("activate", applyArgs), (error: unknown) =>
+    assert.throws(() => cli("activate", compactApplyArgs), (error: unknown) =>
       error instanceof Error && "stderr" in error && stderr.test(String(error.stderr)));
   }
   cliActivationRejects(/activation.*approval/i);
@@ -910,7 +991,7 @@ test("legacy receiving CLI imports exact balances and activates or freezes the p
     await db.db.pool.query("UPDATE balances SET owner=$1 WHERE owner=$2 AND mint=$3", [originalOwner, otherOwner, mintId]);
   }
 
-  const active = cli("activate", applyArgs) as Awaited<ReturnType<typeof activateLegacyReceiver>>;
+  const active = cli("activate", compactApplyArgs) as Awaited<ReturnType<typeof activateLegacyReceiver>>;
   assert.equal(active.mode, "serving");
   assert.equal(active.migrationId, proof.snapshotSha256);
   assert.equal(new Date(active.activatedAt).toISOString(), active.activatedAt);
@@ -918,8 +999,10 @@ test("legacy receiving CLI imports exact balances and activates or freezes the p
   await db.ledger.transfer({
     id: "fixture:post-activation-transfer", mint: mintId, owner: originalOwner, recipient: otherOwner, amount: "3",
   });
-  const retry = () => activateLegacyReceiver(activationDb, f.snapshot, plan, evidence, activation, activationApproval);
-  assert.deepEqual(await Promise.all([retry(), retry()]), [active, active]);
+  const retry = () => activateLegacyReceiver(activationDb, f.snapshot, plan, compact, activation, activationApproval);
+  const retryFull = () => activateLegacyReceiver(activationDb, f.snapshot, plan, evidence, activation, activationApproval);
+  assert.deepEqual(await Promise.all([retry(), retryFull()]), [active, active]);
+  assert.deepEqual(cli("activate", applyArgs), active);
   await assert.rejects(activateLegacyReceiver(
     activationDb, f.snapshot, plan, evidence, alternateActivation, alternateApproval,
   ), /activation/i);
@@ -928,7 +1011,7 @@ test("legacy receiving CLI imports exact balances and activates or freezes the p
   assert.deepEqual(cli("freeze", freezeArgs), frozen);
   assert.equal(await assertLegacyPaymentRuntimeBinding(db.db, plan, runtime), "frozen");
   assert.deepEqual(await freezeLegacyReceiver(activationDb, plan, proof.snapshotSha256), frozen);
-  assert.deepEqual(await retry(), frozen);
+  assert.deepEqual(await Promise.all([retry(), retryFull()]), [frozen, frozen]);
   await assert.rejects(activateLegacyReceiver(
     activationDb, f.snapshot, plan, evidence, alternateActivation, alternateApproval,
   ), /activation/i);

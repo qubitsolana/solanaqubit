@@ -4,6 +4,10 @@ import { Database } from "./database.js";
 import { Fault } from "./domain.js";
 import { Ledger } from "./ledger.js";
 import {
+  type LegacyActivationImportInput,
+  prepareLegacyActivationImportReference,
+} from "./legacy-activation-import.js";
+import {
   activateLegacyReceiver,
   freezeLegacyReceiver,
   LEGACY_PAYMENT_ACTIVATION_VERSIONS,
@@ -28,9 +32,11 @@ const usage = [
   "check --review FILE --evidence FILE --snapshot FILE",
   "pin --review FILE --schema NAME",
   "apply --review FILE --evidence FILE --snapshot FILE --approval FILE --schema NAME",
+  "prepare-activation-import --review FILE --snapshot FILE --evidence FILE --approval FILE",
   "activation-check --review FILE --evidence FILE --snapshot FILE --activation FILE --schema NAME",
   "activate --review FILE --evidence FILE --snapshot FILE --activation FILE --approval FILE --schema NAME",
   "freeze --review FILE --migration-id HASH --schema NAME",
+  "activation-check and activate accept full evidence or a prepared activation-import reference.",
 ].join("\n");
 
 async function input(path: string) {
@@ -76,6 +82,7 @@ async function main() {
     check: ["review", "evidence", "snapshot"],
     pin: ["review", "schema"],
     apply: ["review", "evidence", "snapshot", "approval", "schema"],
+    "prepare-activation-import": ["review", "evidence", "snapshot", "approval"],
     "activation-check": ["review", "evidence", "snapshot", "activation", "schema"],
     activate: ["review", "evidence", "snapshot", "activation", "approval", "schema"],
     freeze: ["review", "migration-id", "schema"],
@@ -86,11 +93,15 @@ async function main() {
       required.some((key) => !values[key as keyof typeof values]))
     throw new Fault("invalid_usage", usage);
   const plan = await json<LegacyPaymentMigrationReview>(review);
-  if (action === "check" && evidence && snapshot) {
-    const frozen = await json<Snapshot>(snapshot);
-    const observations = await json<LegacyPaymentMigrationEvidence>(evidence);
+  if ((action === "check" || action === "prepare-activation-import") && evidence && snapshot) {
+    const [frozen, observations, signature] = await Promise.all([
+      json<Snapshot>(snapshot), json<LegacyPaymentMigrationEvidence>(evidence), approval ? input(approval) : undefined,
+    ]);
     try {
-      console.log(JSON.stringify(verifyLegacyPaymentMigration(frozen, plan, observations)));
+      const result = signature === undefined
+        ? verifyLegacyPaymentMigration(frozen, plan, observations)
+        : prepareLegacyActivationImportReference(frozen, plan, observations, signature.trim());
+      console.log(JSON.stringify(result));
     } catch (error) {
       throw new Fault("invalid_evidence", error instanceof Error ? error.message : "Legacy evidence verification failed.");
     }
@@ -116,7 +127,7 @@ async function main() {
       console.log(JSON.stringify(await freezeLegacyReceiver(db, plan, values["migration-id"]!)));
     } else if (activation && evidence && snapshot) {
       const [frozen, imported, observations] = await Promise.all([
-        json<Snapshot>(snapshot), json<LegacyPaymentMigrationEvidence>(evidence), json<LegacyPaymentActivationEvidence>(activation),
+        json<Snapshot>(snapshot), json<LegacyActivationImportInput>(evidence), json<LegacyPaymentActivationEvidence>(activation),
       ]);
       const result = action === "activation-check"
         ? await prepareLegacyPaymentActivation(db, frozen, plan, imported, observations)
