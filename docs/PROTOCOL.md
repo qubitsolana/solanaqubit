@@ -33,6 +33,8 @@ When `/v3/config` reports `paymentStatusVersion: 1`, keep the reviewed intent ID
 
 The status response identifies the current protected account and epoch. A recovery key for the same protected account can still check a recorded payment. A missing result or service error leaves the payment unverified. Keep the original intent ID until its outcome is known.
 
+When configuration advertises `paymentHistoryVersion: 1`, authenticated `GET /v3/intents/recent` lists up to 20 of the account's latest prepared approvals, including approvals from earlier epochs. It returns the review details and intent ID without signing material. Use the exact status endpoint to check whether an approval executed.
+
 Migration 21 adds the expiry seal to the protected schema. Status checks and execution use the database clock and the same account lock. The seal commits before expiry is reported and prevents a delayed or older runtime from recording that intent later.
 
 ## Verify a vault migration receipt

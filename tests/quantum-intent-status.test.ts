@@ -24,19 +24,21 @@ async function fixture(t: TestContext) {
   });
   const root = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v3/intents`;
   assert.equal(f.service.configuration().paymentStatusVersion, 1);
-  async function post(path: string, data: object, token?: string) {
+  async function request(path: string, data?: object, token?: string) {
     const response = await fetch(root + path, {
-      method: "POST",
+      method: data === undefined ? "GET" : "POST",
       headers: {
         Origin: origin,
         "Content-Type": "application/json",
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
-      body: JSON.stringify(data),
+      ...(data === undefined ? {} : { body: JSON.stringify(data) }),
     });
     assert.equal(response.headers.get("cache-control"), "no-store");
     return { status: response.status, body: await response.json() as any };
   }
+  const post = (path: string, data: object, token?: string) => request(path, data, token);
+  const recent = (token?: string) => request("/recent", undefined, token);
   const sender = await f.enroll();
   const recipient = await f.enroll();
   t.after(() => {
@@ -49,7 +51,7 @@ async function fixture(t: TestContext) {
     const plan = await f.service.prepareIntent(sender.token, {
       action, recipient: to, asset: SOL_ASSET, amountAtoms: "100",
     });
-    return { id: plan.id, signature: signed(sender.key, plan.message), to, action };
+    return { id: plan.id, signature: signed(sender.key, plan.message), to, action, expiresAt: plan.expiresAt };
   }
   const status = (id: string, token = sender.token) => post("/status", { id }, token);
   const execute = ({ id, signature }: Awaited<ReturnType<typeof approve>>) =>
@@ -60,8 +62,50 @@ async function fixture(t: TestContext) {
   const readClosure = async (id: string) => (await f.db.pool.query(
     "SELECT closed_at,consumed_at,operation_id FROM quantum_intents WHERE id=$1", [id],
   )).rows[0];
-  return { ...f, server, sender, recipient, approve, post, status, execute, makeExpired, readClosure };
+  return { ...f, server, sender, recipient, approve, request, recent, post, status, execute, makeExpired, readClosure };
 }
+
+test("recent approvals are scoped, bounded, and do not execute or seal the listed intents", async (t) => {
+  const f = await fixture(t);
+  assert.equal(f.service.configuration().paymentHistoryVersion, 1);
+  assert.equal((await f.recent()).status, 401);
+  const approvals = [];
+  for (let index = 0; index < 24; index++) {
+    const approval = await f.approve(index % 2 === 0 ? "send" : "withdraw");
+    // Equal timestamps exercise the deterministic tie-breaker.
+    const expiresAt = new Date(Date.UTC(2020, 0, 1, 0, 0, Math.floor(index / 2))).toISOString();
+    await f.db.pool.query("UPDATE quantum_intents SET expires_at=$2 WHERE id=$1", [approval.id, expiresAt]);
+    approvals.push({
+      id: approval.id, type: approval.action, recipient: approval.to,
+      amountAtoms: "100", mint: SOL_ASSET, expiresAt,
+    });
+  }
+  approvals.sort((a, b) => b.expiresAt.localeCompare(a.expiresAt) || b.id.localeCompare(a.id));
+  const expected = {
+    policy: f.sender.policy, wallet: f.sender.wallet, epoch: "0", approvals: approvals.slice(0, 20),
+  };
+  const first = await f.recent(f.sender.token);
+  assert.deepEqual(first, { status: 200, body: expected });
+  assert.deepEqual(await f.recent(f.sender.token), first);
+  const foreign = await f.request(`/recent?policy=${f.sender.policy}`, undefined, f.recipient.token);
+  assert.deepEqual(foreign, {
+    status: 200,
+    body: { policy: f.recipient.policy, wallet: f.recipient.wallet, epoch: "0", approvals: [] },
+  });
+  assert.equal((await f.db.pool.query(
+    "SELECT 1 FROM quantum_intents WHERE consumed_at IS NOT NULL OR operation_id IS NOT NULL OR closed_at IS NOT NULL",
+  )).rowCount, 0);
+  assert.deepEqual(await f.service.ledger.balance(f.sender.policy, SOL_ASSET), { privateAtoms: "1000", reservedAtoms: "0" });
+
+  const session = f.service.session.bind(f.service);
+  let calls = 0;
+  t.mock.method(f.service, "session", async (token: unknown) => {
+    const result = await session(token);
+    if (++calls === 2) await f.service.logout(f.sender.token);
+    return result;
+  });
+  assert.equal((await f.recent(f.sender.token)).status, 401);
+});
 
 test("protected intent status verifies ownership, payee, and the original recorded operation", async (t) => {
   const f = await fixture(t);
@@ -166,6 +210,17 @@ test("the replacement key can see recorded approvals but cannot revive an earlie
   const current = await f.service.login(challenge.id, signed(replacement, challenge.message));
   assert.equal((await f.status(recorded.id)).status, 401);
   assert.equal((await f.execute(unconsumed)).status, 401);
+  assert.equal((await f.recent(f.sender.token)).status, 401);
+  const recent = await f.recent(current.token);
+  assert.deepEqual(recent, {
+    status: 200,
+    body: {
+      policy: f.sender.policy, wallet: newWallet, epoch: "1",
+      approvals: [recorded, unconsumed].map(({ id, action, to, expiresAt }) => ({
+        id, type: action, recipient: to, amountAtoms: "100", mint: SOL_ASSET, expiresAt,
+      })).sort((a, b) => b.expiresAt.localeCompare(a.expiresAt) || b.id.localeCompare(a.id)),
+    },
+  });
   const after = await f.status(recorded.id, current.token);
   assert.equal(after.status, 200);
   assert.equal(after.body.state, "recorded");
@@ -191,6 +246,7 @@ test("the additive expiry migration preserves existing approvals and recorded tr
   });
   await f.credit(sender.policy);
   assert.equal(f.service.configuration().paymentStatusVersion, undefined);
+  assert.equal(f.service.configuration().paymentHistoryVersion, undefined);
 
   const command = {
     action: "send" as const, recipient: recipient.policy, asset: SOL_ASSET, amountAtoms: "100",

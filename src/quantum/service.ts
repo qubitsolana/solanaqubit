@@ -32,19 +32,21 @@ type StoredPlanCommand = StoredCommand | {
   command: StoredCommand;
   destinationProofRequired: true;
 };
-type PaymentIntent = {
+type PaymentIntentDetails = {
   id: string;
   policy: string;
+} & (
+  | { action: "send"; payload: { recipient: string; asset: string; amountAtoms: string } }
+  | { action: "withdraw"; payload: StoredCommand }
+);
+type PaymentIntent = PaymentIntentDetails & {
   epoch: string;
   message: Buffer;
   consumed_at: Date | null;
   operation_id: string | null;
   has_operation: boolean;
   closed_at: Date | null;
-} & (
-  | { action: "send"; payload: { recipient: string; asset: string; amountAtoms: string } }
-  | { action: "withdraw"; payload: StoredCommand }
-);
+};
 type PaymentStatus = { id: string; policy: string; wallet: string; epoch: string } & (
   | { state: "open" | "expired" | "revoked" }
   | { state: "recorded"; operation: Omit<Operation, "signature" | "settlementSignature"> }
@@ -58,7 +60,7 @@ function paymentIntentId(id: unknown): string {
   return id;
 }
 
-function intentCommand(intent: PaymentIntent): Command {
+function intentCommand(intent: PaymentIntentDetails): Command {
   return {
     id: intent.id,
     owner: intent.policy,
@@ -192,7 +194,9 @@ export class QuantumService {
       enabled: true,
       stage: this.network === "mainnet-beta" ? "live" : "candidate",
       protocolVersion: 1 as const,
-      ...(this.db.migrationVersions.includes(21) ? { paymentStatusVersion: 1 as const } : {}),
+      ...(this.db.migrationVersions.includes(21)
+        ? { paymentStatusVersion: 1 as const, paymentHistoryVersion: 1 as const }
+        : {}),
       signatureSuite: "ml-dsa-44" as const,
       algorithm: "ML-DSA-44",
       programId: this.vault.program.toBase58(),
@@ -655,6 +659,37 @@ export class QuantumService {
         epoch: state.epoch,
         balances,
         operations: await this.ledger.operations(state.policy, tx),
+      };
+    });
+  }
+  async recentPaymentApprovals(token: unknown) {
+    const state = await this.session(token);
+    return this.db.atomic(async (tx) => {
+      await this.requireCurrentSession(tx, token, state);
+      // Prepared intents use a fixed lifetime, so expiry also gives issuance order.
+      const { rows } = await tx.query<PaymentIntentDetails & { expires_at: Date }>(
+        `SELECT id,policy,action,payload,expires_at
+           FROM quantum_intents
+          WHERE policy=$1 AND epoch<=$2
+          ORDER BY expires_at DESC,id DESC
+          LIMIT 20`,
+        [state.policy, state.epoch],
+      );
+      return {
+        policy: state.policy,
+        wallet: state.wallet,
+        epoch: state.epoch,
+        approvals: rows.map((row) => {
+          const command = intentCommand(row);
+          return {
+            id: row.id,
+            type: row.action,
+            recipient: command.recipient,
+            amountAtoms: command.amount,
+            mint: command.mint,
+            expiresAt: row.expires_at.toISOString(),
+          };
+        }),
       };
     });
   }
