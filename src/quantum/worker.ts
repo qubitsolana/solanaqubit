@@ -1,7 +1,17 @@
 import { PublicKey } from "@solana/web3.js";
+import { Fault } from "../domain.js";
 import { QuantumService, loadCommand } from "./service.js";
-import { quantumMessage, type QuantumCommand } from "./messages.js";
+import { quantumMessage, SOL_ASSET, type QuantumCommand } from "./messages.js";
 import { verifyQuantum } from "./crypto.js";
+import { assertProtectedSplPayoutDestination } from "./payout-destination.js";
+
+const receivingAccountReasons = new Map([
+  ["receiving_account_missing", "The recipient needs a Solana token account for this asset. The same payout stays reserved while Qubit rechecks it."],
+  ["receiving_account_frozen", "The recipient’s Solana token account is frozen. The same payout stays reserved while Qubit rechecks it."],
+  ["invalid_receiving_account", "The recipient’s token account could not receive this asset. The same payout stays reserved while Qubit rechecks it."],
+  ["invalid_destination", "The destination cannot currently receive this payout. The same payout stays reserved while Qubit rechecks it."],
+  ["receiving_account_unverified", "Qubit could not verify the recipient’s token account. The same payout stays reserved while Qubit rechecks it."],
+]);
 
 export interface QuantumOperator {
   readonly publicKey: Uint8Array;
@@ -50,9 +60,16 @@ export class QuantumWorker {
         }
         if (job.public_signature !== null)
           throw new Error("A finalized payout is recorded while its receipt is unavailable.");
-        const stillAuthorized = (checkExpiry = false) => this.checkPayoutAuthorization(
-          row.id, command, row.owner_key_record, address, checkExpiry,
-        );
+        const splPayout = command.asset !== SOL_ASSET;
+        const stillAuthorized = async (checkExpiry = false) => {
+          const slot = await this.authorizedPayoutSlot(
+            row.id, command, row.owner_key_record, address, checkExpiry || splPayout,
+          );
+          if (slot === null) return false;
+          if (splPayout)
+            await assertProtectedSplPayoutDestination(vault.connection, command.destination, command.asset, slot);
+          return true;
+        };
         if (!(await stillAuthorized(true))) return true;
         const config = await vault.configuration(),
           operatorKey = await vault.publicKey(config.operatorKey);
@@ -106,13 +123,15 @@ export class QuantumWorker {
         if (!observed)
           throw new Error("A finalized payout is recorded while its receipt is unavailable.");
         await this.settle(row.id, command, observed, publicSignature);
-      } catch {
+      } catch (error) {
         // Partial proof uploads, transport failures and unknown submission
         // results never release reserved balances. The nonce stays unchanged.
+        const recipientReason = error instanceof Fault ? receivingAccountReasons.get(error.code) : undefined;
+        const reason = recipientReason ?? "Payout confirmation is unavailable. Your funds remain reserved while the same authorization is reconciled.";
         await db.atomic(async (tx) => {
           await tx.query(
-            "UPDATE operations SET reason='Payout confirmation is unavailable. Your funds remain reserved while the same authorization is reconciled.',updated_at=now() WHERE id=$1 AND state='pending'",
-            [row.id],
+            "UPDATE operations SET reason=$2,updated_at=now() WHERE id=$1 AND state='pending'",
+            [row.id, reason],
           );
           await tx.query(
             "UPDATE payout_jobs SET updated_at=now() WHERE id=$1",
@@ -123,13 +142,13 @@ export class QuantumWorker {
       return true;
     }, "payout");
   }
-  private async checkPayoutAuthorization(
+  private async authorizedPayoutSlot(
     id: string,
     command: QuantumCommand,
     ownerKeyRecord: string,
     address: string,
     checkExpiry: boolean,
-  ): Promise<boolean> {
+  ): Promise<number | null> {
     const { vault, ledger } = this.service;
     const { policy, slot } = await vault.policyWithContext(command.policy);
     const observedEpoch = BigInt(policy.epoch);
@@ -140,12 +159,13 @@ export class QuantumWorker {
     if (!recovered && policy.keyRecord !== ownerKeyRecord)
       throw new Error("Owner key changed without an epoch transition.");
     const clock = !recovered && checkExpiry ? await vault.clockWithContext() : undefined;
+    const observationSlot = Math.max(slot, clock?.slot ?? slot);
     if (!recovered && (!clock || BigInt(clock.unixTimestamp) < BigInt(command.expiresAt)))
-      return true;
+      return observationSlot;
 
     // A finalized newer epoch alone invalidates the payout. Receipt absence
     // must be observed at or after the invalidating epoch or expiry evidence.
-    const settled = await vault.findReceipt(address, Math.max(slot, clock?.slot ?? slot));
+    const settled = await vault.findReceipt(address, observationSlot);
     if (settled) await this.settle(id, command, settled, address);
     else await ledger.refundUnsubmitted(
       id,
@@ -153,7 +173,7 @@ export class QuantumWorker {
         ? "This withdrawal was cancelled by account recovery. Funds remain in your quantum balance."
         : "This withdrawal expired before settlement. Funds remain in your quantum balance.",
     );
-    return false;
+    return null;
   }
   private async settle(
     id: string,
