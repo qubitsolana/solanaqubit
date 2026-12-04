@@ -21,6 +21,8 @@ The service checks the stored epoch, linked wallet, key record, and active sessi
 
 Recovery can proceed while a payout worker waits for a signer or Solana. The worker checks the finalized policy again before staging proofs and before submitting the payout. If recovery advanced the epoch, the worker checks for a receipt at or after that finalized slot. A matching receipt settles the withdrawal. Verified absence releases the reservation back to the protected balance.
 
+For a queued protected SPL payout, the worker verifies the receiving account against finalized state at or after its authorization check. It checks before asking the operator to sign, before staging proofs, and before relaying. A receiving-account problem leaves the same payout pending with its reservation and a specific reason. A finalized transfer receipt can still settle it. Expiry or recovery follows the existing receipt and reservation rules.
+
 Protected accounts are opt-in. A separate deposit funds the new balance. The application can continue to offer ordinary wallet-based payments alongside protected accounts.
 
 Legacy wire labels inside message, backup, and program formats are compatibility identifiers. Comparisons use exact bytes so old clients and backups keep their meaning.

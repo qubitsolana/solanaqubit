@@ -15,15 +15,16 @@ export async function assertProtectedSplPayoutDestination(
   connection: Pick<Connection, "getMultipleAccountsInfoAndContext">,
   recipient: string,
   mint: string,
+  minContextSlot?: number,
 ): Promise<void> {
   const owner = new PublicKey(wallet(recipient));
   const asset = new PublicKey(mint);
   const address = tokenAddress(owner, asset);
   const result = await connection.getMultipleAccountsInfoAndContext(
-    [owner, address], { commitment: "finalized" },
+    [owner, address], { commitment: "finalized", ...(minContextSlot === undefined ? {} : { minContextSlot }) },
   ).catch(() => { throw unverifiedSplPayoutDestination(); });
   const [account, token] = result.value;
-  if (!Number.isSafeInteger(result.context.slot) || result.context.slot < 0 ||
+  if (!Number.isSafeInteger(result.context?.slot) || result.context.slot < (minContextSlot ?? 0) ||
       result.value.length !== 2 || account === undefined || token === undefined)
     throw unverifiedSplPayoutDestination();
   if (account && (account.executable || !account.owner.equals(SystemProgram.programId) || account.data.length !== 0))
