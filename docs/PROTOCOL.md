@@ -38,7 +38,9 @@ Use a fresh PostgreSQL schema named `qubit_source_rehearsal_<name>` with migrati
 
 A hold verifies that the receipt is absent at a finalized slot and moves the amount from available to reserved. The same ledger lock covers ordinary spending. `settleSourceMigration` verifies a matching finalized receipt observed at a later slot, then debits reserved funds and book backing in one database transaction. Repeating settlement returns the existing debit. Missing, stale or conflicting evidence leaves the hold in place. The source hold and the successor credit use separate schemas and transactions.
 
-The rehearsal uses no payout job or automatic refund path. Production integration still requires custody reconciliation and a tested policy for resolving holds when the chain outcome remains unknown. Run the [source hold tests](../tests/quantum-source-migration-rehearsal.test.ts) with `npm run build && node --test build/tests/quantum-source-migration-rehearsal.test.js`.
+To rehearse an expiry release, apply migration 7 and use `[1, 2, 6, 7]`. This preserves existing hold and debit records. Call `releaseExpiredSourceMigration` with the approved command and the trusted local RPC. It checks the Clock sysvar and the exact receipt address at the same finalized slot. At or past the deadline, an empty receipt address allows the held amount to return to the available balance. An existing receipt goes through settlement. Missing or conflicting evidence keeps the hold in place.
+
+Release and debit share one durable terminal record. A released nonce is retired from the rehearsal workflow. Any later migration requires a fresh nonce and fresh authorization. This assumes the source program and its Clock rules have been verified and all rehearsal signers submit the exact reviewed command. Run the [source hold tests](../tests/quantum-source-migration-rehearsal.test.ts) with `npm run build && node --test build/tests/quantum-source-migration-rehearsal.test.js`.
 
 ## Reconcile custody during a migration rehearsal
 
@@ -47,3 +49,25 @@ After reserving the source amount and before submission, use `captureMigrationCu
 Use a controlled fixture with no independent activity between snapshots. The account readings represent net balance changes in that interval. The slot records the observation context. Classic SPL amounts are read as exact unsigned 64-bit integers, and native SOL readings outside the RPC client's safe integer range are rejected.
 
 The [cross-ledger rehearsal](../tests/quantum-migration-ledger-replay.test.ts) uses synthetic account observations and independent PostgreSQL schemas. It verifies that source settlement can survive a successor journal failure and a restart, and that both ledgers reconcile with the observed test vaults after replay. Production use requires a trustworthy custody observation and integrated controls for any unrelated vault activity.
+
+The [source program rehearsal](../tests/quantum-agility-migration.test.ts) runs the compiled vault in LiteSVM. It verifies custody changes and receipts emitted by the source program for SOL and classic SPL migrations. The successor program metadata in this fixture is synthetic. This checks source execution and custody reconciliation in simulation.
+
+## Rehearse a withdrawal from a compatible successor
+
+The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.
+
+Before signing, `verifyReviewedMigrationSuccessor` checks the reviewed executable, domain, canonical vault, and both sealed key records in one finalized account read. Pin the owner fingerprint from the intended recovery key and the operator fingerprint from the separate operator review. A classic SPL vault must have no delegate or custom close authority.
+
+`creditReviewedMigrationSuccessor` requires the exact committed debit from the pinned source ledger. It reads the successor accounts and source receipt together at or after the debit's recorded finalized slot. Fresh database connections can resume from the debit and claim the receipt once. A missing debit, released hold, or changed successor policy, key, or vault prevents a new credit. If the successor changes after an earlier successful credit, use the ledger's recorded operation to reconcile that credit.
+
+Both executables use ML-DSA-44. The fixture requests an explicit compute budget because checking the full successor executable uses more than the default single-instruction budget. CI builds the successor at the test-only program address. To reproduce locally with the ordinary vault artifacts and the test PostgreSQL instance on port 55439:
+
+```sh
+ZER0_QUANTUM_BUILD_PROGRAM_ID=7DYCAhqwQSKqqL1h8V1XmY1BTcMWxrASQYKNMy87jeg3 \
+  cargo build-sbf --tools-version v1.54 --arch v3 \
+  --manifest-path programs/zer0-quantum-vault/Cargo.toml \
+  --sbf-out-dir target/rehearsal-successor -- --locked
+npm run build
+QUANTUM_REHEARSAL_SUCCESSOR_ELF=target/rehearsal-successor/zer0_quantum_vault.so \
+  node --test build/tests/quantum-compatible-successor.test.js
+```
