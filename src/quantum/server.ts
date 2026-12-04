@@ -133,6 +133,8 @@ export function createQuantumApplication(
       sessions.consume(session.policy);
       if (req.method === "GET" && path === "/v3/account")
         return send(res, 200, await service.account(token));
+      if (req.method === "GET" && path === "/v3/intents/recent")
+        return send(res, 200, await service.recentPaymentApprovals(token));
       if (req.method !== "POST")
         throw new Fault("not_found", "Route not found.", 404);
       const b = await body(req);
