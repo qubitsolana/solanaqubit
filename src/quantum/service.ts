@@ -17,6 +17,7 @@ import {
   verifyDestinationRecoverySignature,
   type QuantumCommand,
 } from "./messages.js";
+import { assertProtectedSplPayoutDestination, unverifiedSplPayoutDestination } from "./payout-destination.js";
 import { UnverifiedQuantumPolicyError, type QuantumPolicy, type QuantumVault } from "./vault.js";
 import type { QuantumSponsorship } from "./sponsor.js";
 import {
@@ -771,6 +772,8 @@ export class QuantumService {
           "Enter an active Qubit protected account address. For a regular Solana wallet, choose Payout to Solana.",
         );
       }
+    } else if (asset.mint !== SOL_ASSET) {
+      await assertProtectedSplPayoutDestination(this.vault.connection, recipient, asset.mint);
     }
     const id = randomUUID(),
       expiresAt = new Date(Date.now() + 300000).toISOString();
@@ -883,12 +886,32 @@ export class QuantumService {
       });
     });
   }
+  private async preflightNewSplPayout(current: QuantumSession, id: string, signature: Buffer) {
+    const { rows: [intent] } = await this.db.pool.query<{
+      payload: Pick<StoredCommand, "asset" | "destination">;
+      message: Buffer;
+    }>(
+      `SELECT payload,message FROM quantum_intents
+        WHERE id=$1 AND policy=$2 AND epoch=$3 AND action='withdraw' AND payload->>'asset'<>$4
+          AND consumed_at IS NULL AND operation_id IS NULL AND closed_at IS NULL
+          AND expires_at>clock_timestamp()
+          AND NOT EXISTS (SELECT 1 FROM operations WHERE operations.id=quantum_intents.id::text)`,
+      [id, current.policy, current.epoch, SOL_ASSET],
+    );
+    if (!intent || !verifyQuantum(current.publicKey, intent.message, signature)) return undefined;
+    const { asset, destination } = intent.payload;
+    await assertProtectedSplPayoutDestination(this.vault.connection, destination, asset);
+    return { asset, destination };
+  }
   async executeIntent(token: unknown, intentId: unknown, signature: unknown) {
     const state = await this.session(token);
     const id = paymentIntentId(intentId);
     const sig = bytes(signature, 2420, "signature");
     const result = await this.lock(state.policy, async () => {
       const current = await this.session(token);
+      // Check mutable chain state outside the ledger transaction. The exact
+      // approval and session are still checked again before reserving funds.
+      const preflight = await this.preflightNewSplPayout(current, id, sig);
       return this.db.atomic(async (tx) => {
         await this.requireCurrentSession(tx, token, current);
         const row = await this.lockedIntent(tx, id, state.policy);
@@ -902,8 +925,12 @@ export class QuantumService {
             "This payment needs authorization from the current zer0 key.",
             401,
           );
-        if (!intentWasRecorded(row) && await this.sealExpiredIntent(tx, row)) return null;
+        const recorded = intentWasRecorded(row);
+        if (!recorded && await this.sealExpiredIntent(tx, row)) return null;
         const c = intentCommand(row);
+        if (!recorded && row.action === "withdraw" && c.mint !== SOL_ASSET &&
+            (preflight?.asset !== c.mint || preflight.destination !== c.recipient))
+          throw unverifiedSplPayoutDestination();
         const operation =
           row.action === "send"
             ? await this.ledger.transfer(c, tx)
