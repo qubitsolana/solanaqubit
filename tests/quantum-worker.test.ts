@@ -1,13 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-import { Keypair } from "@solana/web3.js";
+import {
+  Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY, SystemProgram, type Connection, type GetAccountInfoConfig,
+} from "@solana/web3.js";
 import { serviceFixture } from "./quantum-service-support.js";
 import { RecoveryKey } from "../src/quantum/crypto.js";
 import { SOL_ASSET, WITHDRAW } from "../src/quantum/messages.js";
 import { QuantumWorker } from "../src/quantum/worker.js";
+import { QuantumVault } from "../src/quantum/vault.js";
 import { loadCommand, storeCommand } from "../src/quantum/service.js";
 import { quantumMessage } from "../src/quantum/messages.js";
+import { encode58 } from "../src/vault.js";
 
 function gate() {
   let open!: () => void;
@@ -150,6 +154,201 @@ test("an otherwise valid signed payout cannot exceed its ledger reservation", as
     privateAtoms: "900",
     reservedAtoms: "100",
   });
+});
+
+test("an expired payout refunds once when the finalized receipt PDA is uninitialized", async (t) => {
+  const f = await serviceFixture();
+  t.after(() => f.close());
+  const account = await f.enroll();
+  t.after(() => account.key.destroy());
+  await f.credit(account.policy, "1000");
+  const payout = await f.service.prepareIntent(account.token, {
+    action: "withdraw", recipient: account.wallet, asset: SOL_ASSET, amountAtoms: "100",
+  });
+  await f.service.executeIntent(
+    account.token, payout.id, Buffer.from(account.key.sign(Buffer.from(payout.message, "base64"))).toString("base64"),
+  );
+  const command = loadCommand(payout.command);
+  const { slot: policySlot } = await f.rail.policyWithContext(account.policy);
+  const clockSlot = policySlot + 4;
+  const clockData = Buffer.alloc(40);
+  clockData.writeBigUInt64LE(BigInt(clockSlot));
+  clockData.writeBigInt64LE(BigInt(command.expiresAt), 32);
+  const uninitialized = {
+    owner: SystemProgram.programId, data: Buffer.alloc(0), executable: false, lamports: 10_000, rentEpoch: 0,
+  };
+  let finalObservation = { slot: clockSlot - 1, value: uninitialized };
+  const receiptReads: (number | undefined)[] = [];
+  let receiptAddress: PublicKey;
+  const connection = {
+    async getAccountInfoAndContext(address: PublicKey, options?: GetAccountInfoConfig | string) {
+      if (address.equals(SYSVAR_CLOCK_PUBKEY)) {
+        assert.equal(options, "finalized");
+        return { context: { slot: clockSlot }, value: {
+          ...uninitialized, owner: new PublicKey("Sysvar1111111111111111111111111111111111111"), data: clockData,
+        } };
+      }
+      assert.ok(address.equals(receiptAddress));
+      assert.ok(typeof options === "object" && options.commitment === "finalized");
+      const { minContextSlot } = options;
+      receiptReads.push(minContextSlot);
+      if (minContextSlot === undefined) return { context: { slot: policySlot }, value: uninitialized };
+      assert.equal(minContextSlot, clockSlot);
+      return { context: { slot: finalObservation.slot }, value: finalObservation.value };
+    },
+  } as Connection;
+  const reader = new QuantumVault(
+    connection, f.rail.program.toBase58(), f.rail.config.toBase58(), f.rail.payer.toBase58(),
+    async () => { throw new Error("The finalized receipt reader cannot submit transactions."); },
+  );
+  receiptAddress = reader.receiptAddress(command.nonce, "out");
+  t.mock.method(f.rail, "receiptAddress", reader.receiptAddress.bind(reader));
+  t.mock.method(f.rail, "findReceipt", reader.findReceipt.bind(reader));
+  t.mock.method(f.rail, "clockWithContext", reader.clockWithContext.bind(reader));
+  const proofs = t.mock.method(f.rail, "proof");
+  const submissions = t.mock.method(f.rail, "submit");
+  const signer = t.mock.fn(async (message: Uint8Array) => f.operator.sign(message));
+  const worker = new QuantumWorker(f.service, { publicKey: f.operator.publicKey, sign: signer });
+  const readState = async () => {
+    const { rows: journal } = await f.db.pool.query(
+      "SELECT event_type FROM journal WHERE operation_id=$1 ORDER BY sequence", [payout.id],
+    );
+    const { rows: [job] } = await f.db.pool.query(
+      "SELECT phase,reason,public_signature FROM payout_jobs JOIN operations USING(id) JOIN quantum_payouts USING(id) WHERE id=$1",
+      [payout.id],
+    );
+    return { job, journal, balance: await f.service.ledger.balance(account.policy, SOL_ASSET) };
+  };
+  const assertReserved = async () => {
+    const pending = await readState();
+    assert.equal(pending.job.phase, "reserved");
+    assert.equal(pending.job.public_signature, null);
+    assert.deepEqual(pending.journal, [{ event_type: "reserve" }]);
+    assert.deepEqual(pending.balance, { privateAtoms: "900", reservedAtoms: "100" });
+  };
+
+  clockData.writeBigUInt64LE(BigInt(clockSlot - 1));
+  assert.equal(await worker.tick(), true);
+  await assertReserved();
+  assert.deepEqual(receiptReads, [undefined]);
+  clockData.writeBigUInt64LE(BigInt(clockSlot));
+  for (const observation of [
+    { slot: clockSlot - 1, value: uninitialized },
+    { slot: clockSlot, value: { ...uninitialized, data: Buffer.of(1) } },
+    { slot: clockSlot, value: { ...uninitialized, owner: f.rail.program } },
+  ]) {
+    finalObservation = observation;
+    assert.equal(await worker.tick(), true);
+    await assertReserved();
+  }
+
+  finalObservation = { slot: clockSlot, value: uninitialized };
+  assert.equal(await worker.tick(), true);
+  const terminal = await readState();
+  assert.deepEqual(terminal, {
+    job: {
+      phase: "refunded", public_signature: null,
+      reason: "This withdrawal expired before settlement. Funds remain in your quantum balance.",
+    },
+    journal: [{ event_type: "reserve" }, { event_type: "refund" }],
+    balance: { privateAtoms: "1000", reservedAtoms: "0" },
+  });
+  assert.equal(await worker.tick(), false);
+  assert.deepEqual(await readState(), terminal);
+  assert.deepEqual(receiptReads, [
+    undefined, undefined, clockSlot, undefined, clockSlot, undefined, clockSlot, undefined, clockSlot,
+  ]);
+  assert.equal(signer.mock.callCount(), 0);
+  assert.equal(proofs.mock.callCount(), 0);
+  assert.equal(submissions.mock.callCount(), 0);
+});
+
+test("a recorded payout submission stays reserved until its matching receipt settles with the recorded signature", async (t) => {
+  const f = await serviceFixture();
+  t.after(() => f.close());
+  const account = await f.enroll();
+  t.after(() => account.key.destroy());
+  await f.credit(account.policy, "1000");
+  const payout = await f.service.prepareIntent(account.token, {
+    action: "withdraw", recipient: account.wallet, asset: SOL_ASSET, amountAtoms: "100",
+  });
+  await f.service.executeIntent(
+    account.token, payout.id, Buffer.from(account.key.sign(Buffer.from(payout.message, "base64"))).toString("base64"),
+  );
+  const command = loadCommand(payout.command);
+  const receipt = f.rail.receiptAddress(command.nonce, "out").toBase58();
+  const publicSignature = encode58(Buffer.alloc(64, 56));
+  const policySlot = (await f.rail.policyWithContext(account.policy)).slot;
+  let unixTimestamp = Number(command.expiresAt) - 1;
+  t.mock.method(f.rail, "clockWithContext", async () => ({ unixTimestamp, slot: policySlot + 1 }));
+
+  const submit = f.rail.submit.bind(f.rail);
+  const submissions = t.mock.method(f.rail, "submit", async (...args: Parameters<typeof submit>) => {
+    await submit(...args);
+    return publicSignature;
+  });
+  const proofs = t.mock.method(f.rail, "proof");
+  const signer = t.mock.fn(async (message: Uint8Array) => f.operator.sign(message));
+  const worker = () => new QuantumWorker(f.service, { publicKey: f.operator.publicKey, sign: signer });
+  const findReceipt = f.rail.findReceipt.bind(f.rail);
+  let receiptResponse: "unavailable" | "absent" | "visible" = "unavailable";
+  let postSubmitReadFailed = false;
+  t.mock.method(f.rail, "findReceipt", async (address: string, minContextSlot?: number) => {
+    assert.equal(address, receipt);
+    if (receiptResponse === "visible") return findReceipt(address, minContextSlot);
+    if (receiptResponse === "unavailable" && f.receipts.has(address)) {
+      postSubmitReadFailed = true;
+      throw new Error("The finalized receipt response was temporarily unavailable.");
+    }
+    return null;
+  });
+  const readState = async () => {
+    const { rows: journal } = await f.db.pool.query(
+      "SELECT event_type FROM journal WHERE operation_id=$1 ORDER BY sequence", [payout.id],
+    );
+    const { rows: [job] } = await f.db.pool.query(
+      "SELECT phase,state,public_signature,settlement_signature FROM payout_jobs JOIN operations USING(id) JOIN quantum_payouts USING(id) WHERE id=$1",
+      [payout.id],
+    );
+    return { job, journal, balance: await f.service.ledger.balance(account.policy, SOL_ASSET) };
+  };
+
+  assert.equal(await worker().tick(), true);
+  assert.equal(postSubmitReadFailed, true);
+  assert.ok(f.receipts.has(receipt));
+  const pending = await readState();
+  assert.equal(pending.job.state, "pending");
+  assert.equal(pending.job.public_signature, publicSignature);
+  assert.equal(pending.job.settlement_signature, null);
+  assert.deepEqual(pending.journal, [{ event_type: "reserve" }]);
+  assert.deepEqual(pending.balance, { privateAtoms: "900", reservedAtoms: "100" });
+  assert.equal(signer.mock.callCount(), 1);
+  assert.equal(proofs.mock.callCount(), 2);
+  assert.equal(submissions.mock.callCount(), 1);
+
+  // A new worker sees a finalized time beyond expiry, but no receipt yet.
+  unixTimestamp += 2;
+  receiptResponse = "absent";
+  const restarted = worker();
+  assert.equal(await restarted.tick(), true);
+  assert.deepEqual(await readState(), pending);
+  assert.equal(signer.mock.callCount(), 1);
+  assert.equal(proofs.mock.callCount(), 2);
+  assert.equal(submissions.mock.callCount(), 1);
+
+  receiptResponse = "visible";
+  assert.equal(await restarted.tick(), true);
+  const settled = await readState();
+  assert.deepEqual(settled, {
+    job: { phase: "released", state: "released", public_signature: publicSignature, settlement_signature: publicSignature },
+    journal: [{ event_type: "reserve" }, { event_type: "settle" }],
+    balance: { privateAtoms: "900", reservedAtoms: "0" },
+  });
+  assert.equal(await restarted.tick(), false);
+  assert.deepEqual(await readState(), settled);
+  assert.equal(signer.mock.callCount(), 1);
+  assert.equal(proofs.mock.callCount(), 2);
+  assert.equal(submissions.mock.callCount(), 1);
 });
 
 test("recovery completes during an operator wait and reconciles the invalidated payout once", async (t) => {
