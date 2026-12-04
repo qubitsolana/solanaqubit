@@ -137,11 +137,19 @@ The activation evidence extends the same finalized public archive after the cust
 
 ### Activate or freeze the receiving ledger
 
+Before starting the observation clock, prepare a signed import reference from the full historical evidence, the original snapshot and the detached import approval. Keep these files in the private review workspace.
+
+```sh
+node build/src/legacy-payment-migration-cli.js prepare-activation-import --review review.json --evidence evidence.json --snapshot snapshot.json --approval approval.txt > activation-import.json
+```
+
+Use the resulting reference as `--evidence` for activation and the post-import witness commands. The reference retains the historical receiving banks and their observer signatures. The offline witness reconstructs the original import approval and checks its signature and both banks. `activation-check` and `activate` also check the recorded receiver receipt and the database clock. Keep the full historical evidence for audit and for callers using the full `--evidence` path.
+
 Collect the activation evidence after import. Have both pinned source observers sign the retired source's unchanged checkpoint and the operational fence. Have both pinned custody observers sign the fresh finalized receiving bank and its observation time. The activation file combines those records as `sourceFence` and `publicBank`. The receiving vault is paused during this review. The public archives must extend its recorded transfer without any intervening writes to the custody accounts.
 
 ```sh
-node build/src/legacy-payment-migration-cli.js activation-check --review review.json --evidence evidence.json --snapshot snapshot.json --activation activation.json --schema receiving_schema
-node build/src/legacy-payment-migration-cli.js activate --review review.json --evidence evidence.json --snapshot snapshot.json --activation activation.json --approval activate.txt --schema receiving_schema
+node build/src/legacy-payment-migration-cli.js activation-check --review review.json --evidence activation-import.json --snapshot snapshot.json --activation activation.json --schema receiving_schema
+node build/src/legacy-payment-migration-cli.js activate --review review.json --evidence activation-import.json --snapshot snapshot.json --activation activation.json --approval activate.txt --schema receiving_schema
 node build/src/legacy-payment-migration-cli.js freeze --review review.json --migration-id MIGRATION_ID --schema receiving_schema
 ```
 
@@ -211,15 +219,16 @@ node build/src/legacy-migration-witness-cli.js STAGE --review review.json --inpu
 ```
 
 For stages that verify an earlier import, add `--evidence evidence.json --snapshot snapshot.json`.
+For `source-retirement`, `activation-custody`, and `activation-bank`, you can pass the signed activation import reference as `--evidence` instead.
 
 | Stage | Input | Earlier evidence |
 | --- | --- | --- |
 | `source-inventory` | Frozen source inventory | The exact source review |
 | `escrow-custody` | Opening and closing escrow banks | The reviewed opening checkpoints |
 | `receiving-custody` | Opening and closing receiving banks | Verified cutoff, inventory, escrow and transfer evidence |
-| `source-retirement` | Source fence observation | Complete import evidence |
-| `activation-custody` | Fresh closing bank and follow-up archives | Complete import evidence |
-| `activation-bank` | Fresh public observation with both custody signatures | Complete import evidence |
+| `source-retirement` | Source fence observation | Signed import reference or full import evidence |
+| `activation-custody` | Fresh closing bank and follow-up archives | Signed import reference or full import evidence |
+| `activation-bank` | Fresh public observation with both custody signatures | Signed import reference or full import evidence |
 
 Use the `activation-custody` signatures before preparing the `activation-bank` observation. The second message binds the capture time to the verified bank and recorded transfer. The receiving ledger applies the trusted clock window when checking activation.
 

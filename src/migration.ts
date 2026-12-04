@@ -134,6 +134,41 @@ export function validateReceiver(receiver: MigrationReceiver): void {
     throw new Fault("invalid_migration_receiver", "Provide a receiving ledger identity.");
 }
 
+export function validateMigrationSnapshot(snapshot: Snapshot | LegacySnapshot): asserts snapshot is Snapshot {
+  if (snapshot?.format === "zer0-snapshot-v1")
+    throw new Fault("legacy_snapshot_approval", "Export and approve a new snapshot for the intended receiving ledger.");
+  if (
+    snapshot?.format !== "qubit-balance-snapshot-v2" ||
+    typeof snapshot.createdAt !== "string" ||
+    !Number.isFinite(Date.parse(snapshot.createdAt)) ||
+    !Array.isArray(snapshot.balances) ||
+    snapshot.balances.length > 100000 ||
+    snapshot.balances.some((row) => !row || typeof row !== "object")
+  )
+    throw new Fault("invalid_snapshot", "Invalid migration snapshot.");
+}
+
+export function summarizeMigrationSnapshotBalances(snapshot: Snapshot) {
+  const balances = canonicalBalances(snapshot.balances);
+  const totals = new Map(canonicalReceiver(snapshot.receiver).assets.map(({ mint }) => [mint, 0n]));
+  const seen = new Set<string>();
+  for (const row of balances) {
+    wallet(row.owner);
+    const total = totals.get(row.mint);
+    if (total === undefined)
+      throw new Fault("migration_asset_mismatch", "A snapshot asset is outside the approved list.");
+    const key = `${row.mint}:${row.owner}`;
+    if (seen.has(key))
+      throw new Fault("duplicate_balance", "Duplicate wallet/asset in snapshot.");
+    seen.add(key);
+    const updated = total + amount(row.available);
+    if (updated > MAX_AMOUNT)
+      throw new Fault("invalid_amount", "Snapshot liabilities exceed the supported range.");
+    totals.set(row.mint, updated);
+  }
+  return { balances, totals };
+}
+
 export function migrationReceiverSha256(receiver: MigrationReceiver): string {
   validateReceiver(receiver);
   return digest(canonicalReceiver(receiver));
@@ -388,17 +423,7 @@ async function importPaymentSnapshot(
   approval: MigrationApproval,
   authorization: ImportAuthorization,
 ): Promise<string> {
-  if (snapshot?.format === "zer0-snapshot-v1")
-    throw new Fault("legacy_snapshot_approval", "Export and approve a new snapshot for the intended receiving ledger.");
-  if (
-    snapshot?.format !== "qubit-balance-snapshot-v2" ||
-    typeof snapshot.createdAt !== "string" ||
-    !Number.isFinite(Date.parse(snapshot.createdAt)) ||
-    !Array.isArray(snapshot.balances) ||
-    snapshot.balances.length > 100000 ||
-    snapshot.balances.some((row) => !row || typeof row !== "object")
-  )
-    throw new Fault("invalid_snapshot", "Invalid migration snapshot.");
+  validateMigrationSnapshot(snapshot);
   requireMigrationSchema(ledger.db);
   validateSource(snapshot.source);
   validateSource(approval.source);
@@ -420,23 +445,7 @@ async function importPaymentSnapshot(
   const id = createHash("sha256").update(message).digest("hex");
   if (authorization.kind === "legacy" && authorization.proof.snapshotSha256 !== id)
     throw new Fault("invalid_approval", "The approved legacy snapshot changed during verification.", 409);
-  const balances = canonicalBalances(snapshot.balances);
-  const totals = new Map(receiver.assets.map(({ mint }) => [mint, 0n]));
-  const seen = new Set<string>();
-  for (const row of balances) {
-    wallet(row.owner);
-    const total = totals.get(row.mint);
-    if (total === undefined)
-      throw new Fault("migration_asset_mismatch", "A snapshot asset is outside the approved list.");
-    const key = `${row.mint}:${row.owner}`;
-    if (seen.has(key))
-      throw new Fault("duplicate_balance", "Duplicate wallet/asset in snapshot.");
-    seen.add(key);
-    const updated = total + amount(row.available);
-    if (updated > MAX_AMOUNT)
-      throw new Fault("invalid_amount", "Snapshot liabilities exceed the supported range.");
-    totals.set(row.mint, updated);
-  }
+  const { balances, totals } = summarizeMigrationSnapshotBalances(snapshot);
 
   async function checkReceiver(tx: Tx): Promise<boolean> {
     const state = await lockState(tx);
