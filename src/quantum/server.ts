@@ -157,6 +157,8 @@ export function createQuantumApplication(
           200,
           await service.executeIntent(token, b.id, b.signature),
         );
+      if (path === "/v3/intents/status")
+        return send(res, 200, await service.paymentStatus(token, b.id));
       if (path === "/v3/deposits/build")
         return send(
           res,

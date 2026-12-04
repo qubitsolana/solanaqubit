@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import { Database, type AdvisoryLockScope, type Tx } from "../database.js";
 import { Ledger } from "../ledger.js";
-import { Fault, amount, wallet } from "../domain.js";
+import { Fault, amount, wallet, type Command, type Operation } from "../domain.js";
 import { assertSolanaGenesis } from "../network.js";
 import { keyFingerprint, verifyQuantum } from "./crypto.js";
 import {
@@ -32,6 +32,49 @@ type StoredPlanCommand = StoredCommand | {
   command: StoredCommand;
   destinationProofRequired: true;
 };
+type PaymentIntent = {
+  id: string;
+  policy: string;
+  epoch: string;
+  message: Buffer;
+  consumed_at: Date | null;
+  operation_id: string | null;
+  has_operation: boolean;
+  closed_at: Date | null;
+} & (
+  | { action: "send"; payload: { recipient: string; asset: string; amountAtoms: string } }
+  | { action: "withdraw"; payload: StoredCommand }
+);
+type PaymentStatus = { id: string; policy: string; wallet: string; epoch: string } & (
+  | { state: "open" | "expired" | "revoked" }
+  | { state: "recorded"; operation: Omit<Operation, "signature" | "settlementSignature"> }
+);
+
+export const QUANTUM_SCHEMA_VERSIONS = [1, 2, 3, 4, 21] as const;
+
+function paymentIntentId(id: unknown): string {
+  if (typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))
+    throw new Fault("invalid_intent", "Invalid payment request.");
+  return id;
+}
+
+function intentCommand(intent: PaymentIntent): Command {
+  return {
+    id: intent.id,
+    owner: intent.policy,
+    mint: intent.payload.asset,
+    recipient: intent.action === "send" ? intent.payload.recipient : intent.payload.destination,
+    amount: intent.action === "send" ? intent.payload.amountAtoms : intent.payload.amount,
+  };
+}
+
+function intentWasRecorded(intent: PaymentIntent): boolean {
+  if (intent.consumed_at === null && intent.operation_id === null && !intent.has_operation)
+    return false;
+  if (intent.consumed_at === null || intent.operation_id !== intent.id || !intent.has_operation)
+    throw new Error("Protected payment intent and operation do not match.");
+  return true;
+}
 
 function readPlanCommand(stored: StoredPlanCommand) {
   return "command" in stored
@@ -149,6 +192,7 @@ export class QuantumService {
       enabled: true,
       stage: this.network === "mainnet-beta" ? "live" : "candidate",
       protocolVersion: 1 as const,
+      ...(this.db.migrationVersions.includes(21) ? { paymentStatusVersion: 1 as const } : {}),
       signatureSuite: "ml-dsa-44" as const,
       algorithm: "ML-DSA-44",
       programId: this.vault.program.toBase58(),
@@ -724,21 +768,58 @@ export class QuantumService {
       expiresAt,
     };
   }
-  async executeIntent(token: unknown, id: unknown, signature: unknown) {
-    const state = await this.session(token);
-    if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id))
-      throw new Fault("invalid_intent", "Invalid payment request.");
-    const sig = bytes(signature, 2420, "signature");
-    return this.lock(state.policy, async () => {
+  private async lockedIntent(tx: Tx, id: string, policy: string): Promise<PaymentIntent | undefined> {
+    const { rows: [intent] } = await tx.query<PaymentIntent>(
+      `SELECT i.id,i.policy,i.epoch,i.action,i.payload,i.message,i.consumed_at,i.operation_id,i.closed_at,
+              EXISTS (SELECT 1 FROM operations o WHERE o.id=i.id::text) AS has_operation
+         FROM quantum_intents i WHERE i.id=$1 AND i.policy=$2 FOR UPDATE`,
+      [id, policy],
+    );
+    return intent;
+  }
+  private async sealExpiredIntent(tx: Tx, intent: PaymentIntent): Promise<boolean> {
+    if (intent.closed_at !== null) return true;
+    const closed = await tx.query(
+      `WITH observation AS MATERIALIZED (SELECT clock_timestamp() AS observed_at)
+       UPDATE quantum_intents AS i SET closed_at=observation.observed_at FROM observation
+        WHERE i.id=$1 AND i.closed_at IS NULL AND i.consumed_at IS NULL
+          AND i.operation_id IS NULL AND i.expires_at <= observation.observed_at`,
+      [intent.id],
+    );
+    return closed.rowCount === 1;
+  }
+  async paymentStatus(token: unknown, intentId: unknown): Promise<PaymentStatus> {
+    const id = paymentIntentId(intentId);
+    const { policy } = await this.session(token);
+    return this.lock(policy, async () => {
       const current = await this.session(token);
       return this.db.atomic(async (tx) => {
         await this.requireCurrentSession(tx, token, current);
-        const row = (
-          await tx.query(
-            "SELECT * FROM quantum_intents WHERE id=$1 AND policy=$2 FOR UPDATE",
-            [id, state.policy],
-          )
-        ).rows[0];
+        const intent = await this.lockedIntent(tx, id, policy);
+        if (!intent) throw new Fault("unknown_intent", "This payment request was not found.", 404);
+        const status = { id, policy, wallet: current.wallet, epoch: current.epoch };
+        if (intentWasRecorded(intent)) {
+          const operation = await this.ledger.matchingOperation(tx, intentCommand(intent), intent.action);
+          if (!operation) throw new Error("Protected payment intent and operation do not match.");
+          return { ...status, state: "recorded", operation };
+        }
+        if (BigInt(intent.epoch) > BigInt(current.epoch))
+          throw new Error("Protected payment intent is newer than its observed account.");
+        if (intent.epoch !== current.epoch) return { ...status, state: "revoked" };
+        const expired = await this.sealExpiredIntent(tx, intent);
+        return { ...status, state: expired ? "expired" : "open" };
+      });
+    });
+  }
+  async executeIntent(token: unknown, intentId: unknown, signature: unknown) {
+    const state = await this.session(token);
+    const id = paymentIntentId(intentId);
+    const sig = bytes(signature, 2420, "signature");
+    const result = await this.lock(state.policy, async () => {
+      const current = await this.session(token);
+      return this.db.atomic(async (tx) => {
+        await this.requireCurrentSession(tx, token, current);
+        const row = await this.lockedIntent(tx, id, state.policy);
         if (
           !row ||
           row.epoch !== current.epoch ||
@@ -749,19 +830,8 @@ export class QuantumService {
             "This payment needs authorization from the current zer0 key.",
             401,
           );
-        if (
-          !row.consumed_at &&
-          new Date(row.expires_at).getTime() <= Date.now()
-        )
-          throw new Fault("expired_intent", "Review this payment again.");
-        const p = row.payload,
-          c = {
-            id,
-            owner: state.policy,
-            recipient: row.action === "send" ? p.recipient : p.destination,
-            mint: row.action === "send" ? p.asset : p.asset,
-            amount: row.action === "send" ? p.amountAtoms : p.amount,
-          };
+        if (!intentWasRecorded(row) && await this.sealExpiredIntent(tx, row)) return null;
+        const c = intentCommand(row);
         const operation =
           row.action === "send"
             ? await this.ledger.transfer(c, tx)
@@ -769,7 +839,7 @@ export class QuantumService {
         if (row.action === "withdraw")
           await tx.query(
             "INSERT INTO quantum_payouts(id,command,owner_key_record,owner_signature) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
-            [id, p, current.keyRecord, sig],
+            [id, row.payload, current.keyRecord, sig],
           );
         await tx.query(
           "UPDATE quantum_intents SET consumed_at=COALESCE(consumed_at,now()),operation_id=$2 WHERE id=$1",
@@ -778,6 +848,9 @@ export class QuantumService {
         return { operation };
       });
     });
+    // Let the expiry seal commit before reporting it as terminal to the client.
+    if (!result) throw new Fault("expired_intent", "Review this payment again.");
+    return result;
   }
   async observeDeposit(receipt: unknown, expectedPolicy?: string) {
     if (typeof receipt !== "string")

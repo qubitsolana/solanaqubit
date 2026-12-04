@@ -149,6 +149,20 @@ export class Ledger {
       (await tx.query("SELECT * FROM operations WHERE id=$1", [id])).rows[0],
     );
   }
+  async matchingOperation(
+    tx: Tx,
+    command: Command,
+    type: "send" | "withdraw",
+  ): Promise<Omit<Operation, "signature" | "settlementSignature"> | null> {
+    const { rows: [row] } = await tx.query(
+      `SELECT * FROM operations
+        WHERE id=$1 AND kind=$2 AND mint=$3 AND owner=$4 AND recipient=$5 AND amount=$6 AND fee=$7`,
+      [command.id, type, command.mint, command.owner, command.recipient, command.amount, command.fee ?? "0"],
+    );
+    if (!row) return null;
+    const { signature: _signature, settlementSignature: _settlementSignature, ...operation } = view(row);
+    return operation;
+  }
   async deposit(
     c: Command,
     receipt: string,
