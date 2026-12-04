@@ -3,6 +3,10 @@ import { type Database, type Tx } from "../database.js";
 import { amount, digest, Fault } from "../domain.js";
 import { assertSolanaGenesis } from "../network.js";
 import { tokenAddress } from "../vault.js";
+import {
+  captureMigrationCustodyBefore, migrationCustodyPlan, verifyMigrationCustodyTransfer,
+  type MigrationCustodySnapshot,
+} from "./migration-custody.js";
 import { findFinalizedMigrationReceipt } from "./migration-receipt.js";
 import { migrationTargetHash, type MigrationTarget } from "./migration.js";
 import { encodeCommand, MIGRATE, SOL_ASSET, type QuantumCommand } from "./messages.js";
@@ -11,6 +15,7 @@ import { outboundReceiptAddress } from "./vault.js";
 
 type ReceiptConnection = Pick<Connection, "getGenesisHash" | "getAccountInfoAndContext">;
 type ExpiryConnection = Pick<Connection, "getGenesisHash" | "getMultipleAccountsInfoAndContext">;
+type MigrationConnection = ReceiptConnection & Partial<ExpiryConnection>;
 type Binding = [string, string, string, string, string];
 const SYSVAR_OWNER = new PublicKey("Sysvar1111111111111111111111111111111111111");
 
@@ -31,7 +36,11 @@ export type SourceMigrationExpiry = {
   clockUnixTimestamp: string;
 };
 
-type StoredHold = SourceMigrationHold & { expiry?: SourceMigrationExpiry };
+type StoredHold = SourceMigrationHold & {
+  expiry?: SourceMigrationExpiry;
+  custodyBaseline?: MigrationCustodySnapshot;
+  custodyResult?: MigrationCustodySnapshot;
+};
 
 function address(value: string): PublicKey {
   const key = new PublicKey(value);
@@ -42,7 +51,7 @@ function address(value: string): PublicKey {
 function bindingFor(db: Database, config: SuccessorReceiptRehearsal): Binding {
   const versions = db.migrationVersions.join(",");
   if (config.mode !== "rehearsal" || !/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(db.schema) ||
-      (versions !== "1,2,6" && versions !== "1,2,6,7")) {
+      !["1,2,6", "1,2,6,7", "1,2,6,7,8"].includes(versions)) {
     throw new Error("Source migration requires a dedicated rehearsal ledger.");
   }
   assertSolanaGenesis("localnet", config.genesisHash);
@@ -78,8 +87,12 @@ function migrationPlan(binding: Binding, input: QuantumCommand, reviewedTarget: 
   }
   const commandBytes = encodeCommand(command);
   const receiptAddress = outboundReceiptAddress(address(programId), address(configId), command.nonce).toBase58();
+  const deployment: SuccessorReceiptRehearsal = {
+    mode: "rehearsal", genesisHash, sourceProgramId: programId, sourceConfigId: configId,
+    successorProgramId: successorProgram, successorConfigId: successorConfig,
+  };
   return {
-    source: { genesisHash, programId, configId }, command, target, receiptAddress,
+    source: { genesisHash, programId, configId }, deployment, command, target, receiptAddress,
     hash: digest(["qubit-source-migration-v1", ...binding, commandBytes.toString("hex")]),
   };
 }
@@ -87,7 +100,21 @@ function migrationPlan(binding: Binding, input: QuantumCommand, reviewedTarget: 
 type Plan = ReturnType<typeof migrationPlan>;
 
 function supportsExpiry(db: Database): boolean {
-  return db.migrationVersions.join(",") === "1,2,6,7";
+  return db.migrationVersions.includes(7);
+}
+
+function requiresCustody(db: Database): boolean {
+  return db.migrationVersions.includes(8);
+}
+
+function custodyRpc(connection: MigrationConnection): ExpiryConnection {
+  const read = connection.getMultipleAccountsInfoAndContext;
+  if (typeof read !== "function")
+    throw new Error("This rehearsal requires one finalized observation of both custody accounts and the receipt.");
+  return {
+    getGenesisHash: () => connection.getGenesisHash(),
+    getMultipleAccountsInfoAndContext: read.bind(connection),
+  };
 }
 
 async function assertIsolated(tx: Tx, db: Database): Promise<void> {
@@ -112,12 +139,15 @@ async function assertPinned(tx: Tx, db: Database, binding: Binding): Promise<voi
 }
 
 async function storedHold(tx: Tx, db: Database, plan: Plan): Promise<StoredHold | null> {
+  const baseline = requiresCustody(db) ? "h.custody_baseline" : "NULL::jsonb";
+  const result = requiresCustody(db) ? "custody_result" : "NULL::jsonb AS custody_result";
   const outcomes = supportsExpiry(db)
-    ? "SELECT receipt_address, finalized_slot, outcome, clock_unix_timestamp FROM source_migration_outcomes"
-    : "SELECT receipt_address, finalized_slot, 'debited' AS outcome, NULL::bigint AS clock_unix_timestamp FROM source_migration_debits";
+    ? `SELECT receipt_address, finalized_slot, outcome, clock_unix_timestamp, ${result} FROM source_migration_outcomes`
+    : `SELECT receipt_address, finalized_slot, 'debited' AS outcome, NULL::bigint AS clock_unix_timestamp, ${result} FROM source_migration_debits`;
   const { rows: [row] } = await tx.query(
     `SELECT h.plan_hash, h.policy, h.asset, h.amount, h.observed_absent_slot,
-            o.finalized_slot, o.outcome, o.clock_unix_timestamp
+            o.finalized_slot, o.outcome, o.clock_unix_timestamp,
+            ${baseline} AS custody_baseline, o.custody_result
      FROM source_migration_holds h LEFT JOIN (${outcomes}) o USING (receipt_address)
      WHERE h.receipt_address=$1`, [plan.receiptAddress],
   );
@@ -132,6 +162,8 @@ async function storedHold(tx: Tx, db: Database, plan: Plan): Promise<StoredHold 
     amount: row.amount, observedAbsentSlot: Number(row.observed_absent_slot),
     finalizedSlot: row.outcome === "debited" ? Number(row.finalized_slot) : null,
   };
+  if (row.custody_baseline !== null) hold.custodyBaseline = row.custody_baseline;
+  if (row.custody_result !== null) hold.custodyResult = row.custody_result;
   if (row.outcome === "expired") {
     hold.expiry = {
       receiptAddress: hold.receiptAddress,
@@ -144,7 +176,35 @@ async function storedHold(tx: Tx, db: Database, plan: Plan): Promise<StoredHold 
 
 function unexpiredHold(hold: StoredHold): SourceMigrationHold {
   if (hold.expiry) throw new Error("The source migration expired and its nonce cannot be reused.");
-  return hold;
+  const { expiry, custodyBaseline, custodyResult, ...summary } = hold;
+  return summary;
+}
+
+function requireCustodyBaseline(hold: StoredHold, plan: Plan): MigrationCustodySnapshot {
+  const snapshot = hold.custodyBaseline;
+  const expected = migrationCustodyPlan(plan.deployment, plan.command, plan.target);
+  if (!snapshot || snapshot.finalizedSlot !== hold.observedAbsentSlot ||
+      snapshot.genesisHash !== expected.genesisHash || snapshot.planHash !== expected.planHash ||
+      snapshot.receiptAddress !== hold.receiptAddress || snapshot.asset !== hold.asset ||
+      snapshot.source.address !== expected.sourceVault.toBase58() ||
+      snapshot.successor.address !== expected.successorVault.toBase58()) {
+    throw new Error("The source hold has no verified custody baseline.");
+  }
+  return snapshot;
+}
+
+function requireCustodyResult(hold: StoredHold, plan: Plan): void {
+  const before = requireCustodyBaseline(hold, plan);
+  const after = hold.custodyResult;
+  if (!after || after.finalizedSlot !== hold.finalizedSlot ||
+      !Number.isSafeInteger(after.finalizedSlot) || after.finalizedSlot <= before.finalizedSlot ||
+      after.planHash !== before.planHash || after.genesisHash !== before.genesisHash ||
+      after.receiptAddress !== before.receiptAddress || after.asset !== before.asset ||
+      after.source.address !== before.source.address || after.successor.address !== before.successor.address ||
+      BigInt(before.source.atoms) - BigInt(after.source.atoms) !== BigInt(hold.amount) ||
+      BigInt(after.successor.atoms) - BigInt(before.successor.atoms) !== BigInt(hold.amount)) {
+    throw new Error("The source debit has no verified custody result.");
+  }
 }
 
 async function requireHold(tx: Tx, db: Database, binding: Binding, plan: Plan): Promise<StoredHold> {
@@ -167,7 +227,7 @@ function assertExpiryObservation(prior: SourceMigrationExpiry, slot: number, tim
   }
 }
 
-/** Bind a local test schema with migrations [1, 2, 6], optionally including 7 for expiry. */
+/** Bind a local test schema. Version 7 adds expiry and version 8 requires durable custody. */
 export async function pinSourceMigrationRehearsal(
   db: Database,
   config: SuccessorReceiptRehearsal,
@@ -188,20 +248,30 @@ export async function pinSourceMigrationRehearsal(
 export async function reserveSourceMigration(
   db: Database,
   config: SuccessorReceiptRehearsal,
-  connection: ReceiptConnection,
+  connection: MigrationConnection,
   command: QuantumCommand,
   target: MigrationTarget,
 ): Promise<SourceMigrationHold> {
   const binding = bindingFor(db, config);
   const plan = migrationPlan(binding, command, target);
+  const strict = requiresCustody(db);
+  const resume = (row: StoredHold) => {
+    const hold = unexpiredHold(row);
+    if (strict && hold.finalizedSlot === null) requireCustodyBaseline(row, plan);
+    if (strict && hold.finalizedSlot !== null) requireCustodyResult(row, plan);
+    return hold;
+  };
   const previous = await db.atomic(async (tx) => {
     await assertPinned(tx, db, binding);
     return storedHold(tx, db, plan);
   });
-  if (previous) return unexpiredHold(previous);
+  if (previous) return resume(previous);
 
-  let absentSlot = -1;
-  const receipt = await findFinalizedMigrationReceipt({
+  const baseline = strict
+    ? await captureMigrationCustodyBefore(custodyRpc(connection), plan.deployment, plan.command, plan.target)
+    : null;
+  let absentSlot = baseline?.finalizedSlot ?? -1;
+  const receipt = baseline ? null : await findFinalizedMigrationReceipt({
     getGenesisHash: () => connection.getGenesisHash(),
     async getAccountInfoAndContext(key, options) {
       const result = await connection.getAccountInfoAndContext(key, options);
@@ -213,7 +283,7 @@ export async function reserveSourceMigration(
   return db.atomic(async (tx) => {
     await assertPinned(tx, db, binding);
     const existing = await storedHold(tx, db, plan);
-    if (existing) return unexpiredHold(existing);
+    if (existing) return resume(existing);
     if (receipt) throw new Error("A finalized migration already exists without a source hold.");
     if (absentSlot < 0 || absentSlot === Number.MAX_SAFE_INTEGER)
       throw new Error("Invalid finalized absence slot.");
@@ -227,9 +297,14 @@ export async function reserveSourceMigration(
        WHERE mint=$1 AND owner=$2 AND available >= $3`, [asset, policy, amount],
     );
     if (!reserve.rowCount) throw new Fault("insufficient_funds", "Insufficient private balance.");
+    const params = [plan.receiptAddress, plan.hash, policy, asset, amount, absentSlot];
     await tx.query(
-      `INSERT INTO source_migration_holds (receipt_address, plan_hash, policy, asset, amount, observed_absent_slot)
-       VALUES ($1, $2, $3, $4, $5, $6)`, [plan.receiptAddress, plan.hash, policy, asset, amount, absentSlot],
+      baseline
+        ? `INSERT INTO source_migration_holds (receipt_address, plan_hash, policy, asset, amount, observed_absent_slot, custody_baseline)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`
+        : `INSERT INTO source_migration_holds (receipt_address, plan_hash, policy, asset, amount, observed_absent_slot)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+      baseline ? [...params, baseline] : params,
     );
     return { receiptAddress: plan.receiptAddress, policy, asset, amount, observedAbsentSlot: absentSlot, finalizedSlot: null };
   });
@@ -239,7 +314,7 @@ export async function reserveSourceMigration(
 export async function settleSourceMigration(
   db: Database,
   config: SuccessorReceiptRehearsal,
-  connection: ReceiptConnection,
+  connection: MigrationConnection,
   command: QuantumCommand,
   target: MigrationTarget,
   minContextSlot = 0,
@@ -248,10 +323,19 @@ export async function settleSourceMigration(
     throw new Error("Invalid minimum finalized slot.");
   const binding = bindingFor(db, config);
   const plan = migrationPlan(binding, command, target);
-  const previous = unexpiredHold(await db.atomic((tx) => requireHold(tx, db, binding, plan)));
-  const receipt = await findFinalizedMigrationReceipt(
-    connection, plan.source, plan.command, plan.target,
-    Math.max(previous.observedAbsentSlot + 1, previous.finalizedSlot ?? 0, minContextSlot),
+  const previousRecord = await db.atomic((tx) => requireHold(tx, db, binding, plan));
+  const previous = unexpiredHold(previousRecord);
+  const strict = requiresCustody(db);
+  if (strict && previous.finalizedSlot !== null) requireCustodyResult(previousRecord, plan);
+  const floor = Math.max(previous.observedAbsentSlot + 1, previous.finalizedSlot ?? 0, minContextSlot);
+  const verifyCustody = strict && previous.finalizedSlot === null;
+  const proof = verifyCustody
+    ? await verifyMigrationCustodyTransfer(
+        custodyRpc(connection), plan.deployment, plan.command, plan.target, requireCustodyBaseline(previousRecord, plan), floor,
+      )
+    : null;
+  const receipt = verifyCustody ? proof?.receipt : await findFinalizedMigrationReceipt(
+    connection, plan.source, plan.command, plan.target, floor,
   );
   if (!receipt) {
     if (previous.finalizedSlot !== null)
@@ -261,8 +345,12 @@ export async function settleSourceMigration(
 
   return db.atomic(async (tx) => {
     await lockAsset(tx, plan.command.asset);
-    const hold = unexpiredHold(await requireHold(tx, db, binding, plan));
-    if (hold.finalizedSlot !== null) return hold;
+    const record = await requireHold(tx, db, binding, plan);
+    const hold = unexpiredHold(record);
+    if (hold.finalizedSlot !== null) {
+      if (strict) requireCustodyResult(record, plan);
+      return hold;
+    }
     const { asset, policy, amount } = hold;
     const backing = await tx.query(
       "UPDATE assets SET backing=backing-$2 WHERE mint=$1 AND backing >= $2", [asset, amount],
@@ -273,11 +361,15 @@ export async function settleSourceMigration(
       [asset, policy, amount],
     );
     if (!reserved.rowCount) throw new Error("Source migration reservation invariant violated.");
+    const outcome = supportsExpiry(db)
+      ? `INSERT INTO source_migration_outcomes (receipt_address, finalized_slot, outcome) VALUES ($1, $2, 'debited')`
+      : "INSERT INTO source_migration_debits (receipt_address, finalized_slot) VALUES ($1, $2)";
     await tx.query(
-      supportsExpiry(db)
-        ? `INSERT INTO source_migration_outcomes (receipt_address, finalized_slot, outcome) VALUES ($1, $2, 'debited')`
-        : "INSERT INTO source_migration_debits (receipt_address, finalized_slot) VALUES ($1, $2)",
-      [hold.receiptAddress, receipt.finalizedSlot],
+      proof
+        ? `INSERT INTO source_migration_outcomes (receipt_address, finalized_slot, outcome, custody_result)
+           VALUES ($1, $2, 'debited', $3)`
+        : outcome,
+      proof ? [hold.receiptAddress, receipt.finalizedSlot, proof.after] : [hold.receiptAddress, receipt.finalizedSlot],
     );
     return { ...hold, finalizedSlot: receipt.finalizedSlot };
   });
@@ -298,6 +390,7 @@ export async function readSettledSourceMigration(
     if (!record) return null;
     const hold = unexpiredHold(record);
     if (hold.finalizedSlot === null) return null;
+    if (requiresCustody(db)) requireCustodyResult(record, plan);
     if (!Number.isSafeInteger(hold.finalizedSlot) ||
         hold.finalizedSlot <= hold.observedAbsentSlot)
       throw new Error("The stored migration debit has an invalid finalized slot.");

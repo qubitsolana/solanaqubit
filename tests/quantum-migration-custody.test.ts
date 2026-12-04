@@ -176,6 +176,17 @@ test("rejects classic SPL pools with the wrong program, mint, authority or activ
   await assert.rejects(f.before(), /Invalid classic SPL custody/);
 });
 
+test("rejects delegated or closeable SPL custody in either pool", async () => {
+  const f = fixture(false);
+  for (const pool of [f.source, f.successor]) {
+    for (const offset of [72, 121, 129]) {
+      pool.data[offset] = 1;
+      await assert.rejects(f.before(), /delegate or close authority/);
+      pool.data[offset] = 0;
+    }
+  }
+});
+
 test("rejects a public or mismatched cluster and an unpinned destination", async () => {
   const f = fixture();
   f.rpc.getGenesisHash = async () => "different-local";
