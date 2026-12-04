@@ -53,6 +53,7 @@ export type Command = {
 export type Operation = {
   id: string;
   type: "deposit" | "send" | "withdraw";
+  mint: string;
   signature: string;
   owner: string;
   recipient: string;
