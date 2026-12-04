@@ -3,7 +3,6 @@ import { PublicKey, type Connection } from "@solana/web3.js";
 import { type Database, type Tx } from "../database.js";
 import { digest } from "../domain.js";
 import { Ledger } from "../ledger.js";
-import { assertSolanaGenesis } from "../network.js";
 import { requireIndependentMigrationWitness } from "./migration-corroboration.js";
 import { findFinalizedMigrationReceipt, type VerifiedMigrationReceipt } from "./migration-receipt.js";
 import {
@@ -13,21 +12,21 @@ import {
 import { migrationTargetHash, type MigrationTarget } from "./migration.js";
 import { type QuantumCommand } from "./messages.js";
 import {
-  readSettledSourceMigrationEvidence, readSourceMigrationHandoff, sourceSuccessorCreditPermit,
+  checkSourceMigrationReceivingReadiness, readSettledSourceMigrationEvidence,
+  readSourceMigrationHandoff, sourceSuccessorCreditPermit,
   type SettledSourceMigrationEvidence,
 } from "./source-migration-rehearsal.js";
 import {
-  readSuccessorWriter, requireDurableSuccessorCommit, type SuccessorWriter,
-} from "./successor-writer-authority.js";
+  assertIsolated, assertLocalWriter, assertPinned, assertReceivingLedger, canonicalAddress, rehearsalBinding,
+  readSuccessorMigrationWriter, requireResumableSuccessorLedger, type SuccessorReceiptRehearsal,
+} from "./successor-rehearsal-ledger.js";
+import { requireDurableSuccessorCommit, type SuccessorWriter } from "./successor-writer-authority.js";
 
-export type SuccessorReceiptRehearsal = {
-  mode: "rehearsal";
-  genesisHash: string;
-  sourceProgramId: string;
-  sourceConfigId: string;
-  successorProgramId: string;
-  successorConfigId: string;
-};
+export {
+  SUCCESSOR_CORROBORATION_VERSIONS, SUCCESSOR_PINNED_LEDGER_VERSIONS, SUCCESSOR_FENCED_WRITER_VERSIONS,
+  pinSuccessorReceiptRehearsal, readSuccessorMigrationLedgerId, readSuccessorMigrationWriter,
+  type SuccessorReceiptRehearsal,
+} from "./successor-rehearsal-ledger.js";
 
 export type SuccessorReceiptCredit = {
   operationId: string;
@@ -61,136 +60,11 @@ type ResumedSuccessorCredit =
   | { state: "not_found" | "awaiting_source" | "source_expired" | "awaiting_successor" }
   | { state: "credited"; credit: SuccessorReceiptCredit };
 
-const REHEARSAL_SCHEMA = /^qubit_successor_rehearsal_[a-z0-9_]{1,31}$/;
-export const SUCCESSOR_CORROBORATION_VERSIONS = [1, 2, 5, 13] as const;
-export const SUCCESSOR_PINNED_LEDGER_VERSIONS = [...SUCCESSOR_CORROBORATION_VERSIONS, 15] as const;
-export const SUCCESSOR_FENCED_WRITER_VERSIONS = [...SUCCESSOR_PINNED_LEDGER_VERSIONS, 20] as const;
-
-function canonicalAddress(value: unknown): string {
-  if (typeof value !== "string" || new PublicKey(value).toBase58() !== value)
-    throw new Error("Noncanonical rehearsal address.");
-  return value;
-}
-
-function rehearsalBinding(
-  db: Database,
-  config: SuccessorReceiptRehearsal,
-): [string, string, string, string, string] {
-  if (config.mode !== "rehearsal" || !REHEARSAL_SCHEMA.test(db.schema) ||
-      !["1,2,5", SUCCESSOR_CORROBORATION_VERSIONS.join(","), SUCCESSOR_PINNED_LEDGER_VERSIONS.join(","),
-        SUCCESSOR_FENCED_WRITER_VERSIONS.join(",")].includes(db.migrationVersions.join(","))) {
-    throw new Error("Successor receipt credit requires a dedicated rehearsal ledger.");
-  }
-  assertSolanaGenesis("localnet", config.genesisHash);
-  if (config.sourceProgramId === config.successorProgramId)
-    throw new Error("Successor program must differ from the source program.");
-  return [
-    config.genesisHash,
-    canonicalAddress(config.sourceProgramId),
-    canonicalAddress(config.sourceConfigId),
-    canonicalAddress(config.successorProgramId),
-    canonicalAddress(config.successorConfigId),
-  ];
-}
-
-async function assertIsolated(tx: Tx, db: Database) {
-  const state = await tx.query(
-    `SELECT mode, current_schemas(false) = ARRAY[$1]::name[] AS exact_scope,
-            (SELECT string_agg(version::text, ',' ORDER BY version) FROM schema_migrations) AS versions
-     FROM deployment_state WHERE singleton FOR UPDATE`, [db.schema],
-  );
-  if (state.rows[0]?.mode !== "isolated" || !state.rows[0].exact_scope)
-    throw new Error("Successor receipt credit requires an isolated ledger.");
-  if (state.rows[0].versions !== db.migrationVersions.join(","))
-    throw new Error("Successor rehearsal schema versions do not match the database.");
-}
-
-async function assertPinned(tx: Tx, expected: ReturnType<typeof rehearsalBinding>) {
-  const { rows } = await tx.query(
-    `SELECT genesis_hash, source_program_id, source_config_id,
-            successor_program_id, successor_config_id
-     FROM successor_rehearsal_binding WHERE singleton FOR UPDATE`,
-  );
-  const actual = rows[0];
-  const [genesis, sourceProgram, sourceConfig, successorProgram, successorConfig] = expected;
-  if (
-    !actual ||
-    actual.genesis_hash !== genesis ||
-    actual.source_program_id !== sourceProgram ||
-    actual.source_config_id !== sourceConfig ||
-    actual.successor_program_id !== successorProgram ||
-    actual.successor_config_id !== successorConfig
-  )
-    throw new Error("The ledger is not pinned to this source and successor.");
-}
-
-async function storedReceivingLedgerId(tx: Tx): Promise<string> {
-  const { rows: [identity] } = await tx.query<{ ledger_id: string }>(
-    "SELECT ledger_id FROM successor_migration_ledger_identity WHERE singleton AND schema_name = current_schema()",
-  );
-  if (!identity) throw new Error("The receiving ledger has no identity for this schema.");
-  return identity.ledger_id;
-}
-
-async function assertReceivingLedger(tx: Tx, expectedId?: string): Promise<void> {
-  if (expectedId !== undefined && (await storedReceivingLedgerId(tx)) !== expectedId)
-    throw new Error("The source migration is pinned to a different receiving ledger.");
-}
-
 function requireMatchingLedgerPair(sourceDb: Database, successorDb: Database): void {
   if (sourceDb.migrationVersions.includes(14) !== successorDb.migrationVersions.includes(15))
     throw new Error("Source and successor rehearsal schemas must both use receiving-ledger pinning.");
   if (sourceDb.migrationVersions.includes(19) !== successorDb.migrationVersions.includes(20))
     throw new Error("Source and successor rehearsal schemas must both use receiving-writer fencing.");
-}
-
-/**
- * Bind a dedicated local schema once. Callers explicitly apply the rehearsal
- * migrations and register isolated ledger assets before testing an import.
- */
-export async function pinSuccessorReceiptRehearsal(
-  db: Database,
-  config: SuccessorReceiptRehearsal,
-): Promise<void> {
-  const binding = rehearsalBinding(db, config);
-  await db.atomic(async (tx) => {
-    await assertIsolated(tx, db);
-    await tx.query(
-      `INSERT INTO successor_rehearsal_binding
-         (genesis_hash,source_program_id,source_config_id,successor_program_id,successor_config_id)
-       VALUES ($1,$2,$3,$4,$5) ON CONFLICT (singleton) DO NOTHING`,
-      binding,
-    );
-    await assertPinned(tx, binding);
-  });
-}
-
-/** Read the identity of the isolated, reviewed receiving ledger before pinning its source. */
-export async function readSuccessorMigrationLedgerId(
-  db: Database, config: SuccessorReceiptRehearsal,
-): Promise<string> {
-  const binding = rehearsalBinding(db, config);
-  if (!db.migrationVersions.includes(15))
-    throw new Error("Reading a receiving ledger identity requires successor rehearsal schema version 15.");
-  return db.atomic(async (tx) => {
-    await assertIsolated(tx, db);
-    await assertPinned(tx, binding);
-    return storedReceivingLedgerId(tx);
-  });
-}
-
-/** Record the reviewed receiver's database identity outside that receiver's backups. */
-export async function readSuccessorMigrationWriter(
-  db: Database, config: SuccessorReceiptRehearsal,
-): Promise<SuccessorWriter> {
-  const binding = rehearsalBinding(db, config);
-  if (!db.migrationVersions.includes(20))
-    throw new Error("Reading a receiving writer requires successor rehearsal schema version 20.");
-  return db.atomic(async (tx) => {
-    await assertIsolated(tx, db);
-    await assertPinned(tx, binding);
-    return readSuccessorWriter(tx, await storedReceivingLedgerId(tx));
-  });
 }
 
 /**
@@ -256,12 +130,6 @@ async function readCredit(tx: Tx, credit: CreditPlan, permitId?: string): Promis
   if (!Number.isSafeInteger(finalizedSlot) || finalizedSlot < 0)
     throw new Error("The successor credit has an invalid finalized slot.");
   return { operationId, receiptAddress: receipt.address, successorPolicy, asset: receipt.asset, amount: receipt.amount, finalizedSlot };
-}
-
-async function assertLocalWriter(tx: Tx, writer: SuccessorWriter): Promise<void> {
-  const actual = await readSuccessorWriter(tx, writer.ledgerId);
-  if (!isDeepStrictEqual(actual, writer))
-    throw new Error("The source migration is pinned to a different receiving writer.");
 }
 
 async function persistCredit(
@@ -361,11 +229,7 @@ export async function resumeReviewedSuccessorByReceipt(
   if (!Number.isSafeInteger(minContextSlot) || minContextSlot < 0)
     throw new Error("Invalid minimum finalized slot.");
   requireMatchingLedgerPair(sourceDb, successorDb);
-  if (!REHEARSAL_SCHEMA.test(successorDb.schema) ||
-      ![SUCCESSOR_CORROBORATION_VERSIONS.join(","), SUCCESSOR_PINNED_LEDGER_VERSIONS.join(","),
-        SUCCESSOR_FENCED_WRITER_VERSIONS.join(",")]
-        .includes(successorDb.migrationVersions.join(",")))
-    throw new Error("Resuming successor credit requires successor rehearsal schema version 13, 15, or 20.");
+  requireResumableSuccessorLedger(successorDb);
 
   const pinned = structuredClone(reviewed);
   const handoff = await readSourceMigrationHandoff(sourceDb, receiptAddress);
@@ -471,6 +335,11 @@ async function creditCommittedSuccessor(
   const slot = Math.min(primary.finalizedSlot, secondary.finalizedSlot);
   let writerAuthorization: { writer: SuccessorWriter; permitId: string } | undefined;
   if (writer) {
+    const readyWriter = await checkSourceMigrationReceivingReadiness(
+      sourceDb, successorDb, pinned.deployment, pinned.command, pinned.target,
+    );
+    if (!isDeepStrictEqual(readyWriter, writer))
+      throw new Error("The source migration is pinned to a different receiving writer.");
     const permit = await sourceSuccessorCreditPermit(
       sourceDb, pinned.deployment, writer, debit.receiptAddress, credit.evidenceHash, true,
     );

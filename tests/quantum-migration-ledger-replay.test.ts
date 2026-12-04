@@ -10,6 +10,7 @@ import { encodeMigrationTarget, migrationTargetHash, type MigrationTarget } from
 import { captureMigrationCustodyBefore, verifyMigrationCustodyTransfer } from "../src/quantum/migration-custody.js";
 import { creditReviewedSlhMigrationSuccessor } from "../src/quantum/migration-successor-binding.js";
 import {
+  checkSourceMigrationReceivingReadiness,
   pinSourceMigrationRehearsal,
   readSettledSourceMigration,
   readSourceMigrationHandoff,
@@ -645,16 +646,10 @@ test("the source writer permit fences a copied successor and an interrupted cred
   const source = new Ledger(sourceDb, deployment.sourceConfigId, canonical);
   const successor = receiverLedger(originalDb);
   await Promise.all([source.addAsset(SOL_ASSET, "SOL", 9), successor.addAsset(SOL_ASSET, "SOL", 9)]);
-  await Promise.all([
-    source.deposit({
-      id: "fixture:writer-source", owner: command.policy, recipient: command.policy,
-      mint: SOL_ASSET, amount: String(f.sourceInitial),
-    }, "fixture:writer-source"),
-    successor.deposit({
-      id: "fixture:writer-successor", owner: target.policy, recipient: target.policy,
-      mint: SOL_ASSET, amount: String(f.successorInitial),
-    }, "fixture:writer-successor"),
-  ]);
+  await source.deposit({
+    id: "fixture:writer-source", owner: command.policy, recipient: command.policy,
+    mint: SOL_ASSET, amount: String(f.sourceInitial),
+  }, "fixture:writer-source");
   // TEMPLATE copies the actual receiver schema, data and logical ledger identity.
   await originalDb.close();
   originalDb = undefined;
@@ -671,7 +666,7 @@ test("the source writer permit fences a copied successor and an interrupted cred
     "SELECT oid::text FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database()",
   )).rows[0]!.oid;
   assert.notEqual(await databaseOid(original), await databaseOid(clone));
-  for (const [db, table] of [[sourceDb, "source_migration_successor_credit_permits"], [original, "journal"]] as const) {
+  async function requireDurableWrites(db: Database, tables: string[]) {
     assert.equal((await db.pool.query<{ synchronous_commit: string }>("SHOW synchronous_commit"))
       .rows[0]!.synchronous_commit, "off");
     await db.pool.query(`
@@ -682,16 +677,24 @@ test("the source writer permit fences a copied successor and an interrupted cred
         END IF;
         RETURN NEW;
       END; $$;
-      CREATE TRIGGER require_durable_fixture_credit BEFORE INSERT ON ${table}
-      FOR EACH ROW EXECUTE FUNCTION require_durable_fixture_credit();
     `);
+    for (const table of tables) {
+      await db.pool.query(`
+        CREATE TRIGGER require_durable_fixture_credit BEFORE INSERT ON ${table}
+        FOR EACH ROW EXECUTE FUNCTION require_durable_fixture_credit();
+      `);
+    }
   }
+  await requireDurableWrites(sourceDb, [
+    "source_migration_holds", "source_migration_submission_attempts", "source_migration_outcomes",
+    "source_migration_successor_credit_permits",
+  ]);
 
   async function settle(receipt: typeof f) {
     const { rpc, witness, command, target, transaction, signature } = receipt;
-    const hold = await reserveSourceMigration(sourceDb, deployment, rpc, command, target);
+    const hold = await reserveSourceMigration(sourceDb, deployment, rpc, command, target, original);
     assert.equal(hold.receiptAddress, receipt.receipt);
-    assert.equal(await recordSourceMigrationSubmission(sourceDb, deployment, rpc, command, target, transaction), signature);
+    assert.equal(await recordSourceMigrationSubmission(sourceDb, deployment, rpc, command, target, transaction, original), signature);
     receipt.finalize();
     assert.ok(await settleSourceMigration(sourceDb, deployment, rpc, command, target, 0, signature, witness));
   }
@@ -708,7 +711,167 @@ test("the source writer permit fences a copied successor and an interrupted cred
     "SELECT receipt_address, source_writer_claim_id FROM successor_receipt_credits ORDER BY receipt_address",
   )).rows;
 
-  await settle(f);
+  const ready = (db: Database) => checkSourceMigrationReceivingReadiness(sourceDb, db, deployment, command, target);
+  const reserve = (db?: Database, rpc = f.rpc) => reserveSourceMigration(sourceDb, deployment, rpc, command, target, db);
+  const stage = (db?: Database, rpc = f.rpc) =>
+    recordSourceMigrationSubmission(sourceDb, deployment, rpc, command, target, f.transaction, db);
+  const missingWriter = /Connect the reviewed receiving writer before starting or staging a source migration/i;
+  const wrongWriter = /different receiving writer/i;
+  const offlineWriter = /pool.*end|could not connect|receiving writer/i;
+  const ineligibleAsset = /asset is not enabled|receiving (?:ledger|asset)|registered|decimals/i;
+  const unavailable = reopenOriginal();
+  await unavailable.close();
+
+  async function sourceAdmissionState() {
+    const { rows: [counts] } = await sourceDb.pool.query(`
+      SELECT (SELECT count(*)::int FROM source_migration_holds) AS holds,
+             (SELECT count(*)::int FROM source_migration_submission_attempts) AS attempts,
+             (SELECT count(*)::int FROM source_migration_outcomes) AS outcomes
+    `);
+    return { balance: await source.balance(command.policy, SOL_ASSET), counts };
+  }
+  async function rejectUnchanged(run: () => Promise<unknown>, reason: RegExp, mayRead = false) {
+    const before = await sourceAdmissionState();
+    const reads = f.reads.length;
+    await assert.rejects(run, reason);
+    assert.deepEqual(await sourceAdmissionState(), before);
+    if (mayRead) assert.ok(f.reads.length > reads);
+    else assert.equal(f.reads.length, reads);
+  }
+  async function disconnectDuringObservation(run: (db: Database, rpc: typeof f.rpc) => Promise<unknown>) {
+    const disconnecting = reopenOriginal();
+    const atomic = disconnecting.atomic.bind(disconnecting);
+    let disconnected = false;
+    disconnecting.atomic = async (work) => {
+      if (disconnected) throw new Error("fixture could not connect to the receiving writer after observation");
+      return atomic(work);
+    };
+    const rpc = {
+      ...f.rpc,
+      async getMultipleAccountsInfoAndContext(...args: Parameters<typeof f.rpc.getMultipleAccountsInfoAndContext>) {
+        const observed = await f.rpc.getMultipleAccountsInfoAndContext(...args);
+        disconnected = true;
+        return observed;
+      },
+    };
+    try {
+      await rejectUnchanged(() => run(disconnecting, rpc), /could not connect/i, true);
+    } finally {
+      await disconnecting.close();
+    }
+  }
+
+  const initial = await sourceAdmissionState();
+  assert.deepEqual(await ready(original), writer);
+  assert.deepEqual(await sourceAdmissionState(), initial);
+  assert.deepEqual(f.reads, []);
+  await rejectUnchanged(() => reserve(), missingWriter);
+  for (const [db, reason] of [[clone, wrongWriter], [unavailable, offlineWriter]] as const) {
+    await rejectUnchanged(() => ready(db), reason);
+    await rejectUnchanged(() => reserve(db), reason);
+  }
+  await original.pool.query("DELETE FROM assets WHERE mint=$1", [SOL_ASSET]);
+  await rejectUnchanged(() => ready(original), ineligibleAsset);
+  await rejectUnchanged(() => reserve(original), ineligibleAsset);
+  await receiverLedger(original).addAsset(SOL_ASSET, "SOL", 9);
+  await original.pool.query("UPDATE assets SET decimals=8 WHERE mint=$1", [SOL_ASSET]);
+  await rejectUnchanged(() => ready(original), ineligibleAsset);
+  await original.pool.query("UPDATE assets SET decimals=9 WHERE mint=$1", [SOL_ASSET]);
+
+  const nearMaximum = "18446744073709551600";
+  await original.atomic(async (tx) => {
+    await tx.query("UPDATE assets SET backing=$2 WHERE mint=$1", [SOL_ASSET, nearMaximum]);
+    await tx.query("INSERT INTO balances(mint,owner,available,reserved) VALUES($1,$2,10,$3)",
+      [SOL_ASSET, target.policy, (BigInt(nearMaximum) - 10n).toString()]);
+  });
+  try {
+    await rejectUnchanged(() => ready(original), /receiving asset|capacity|backing|range/i);
+    await rejectUnchanged(() => reserve(original), /receiving asset|capacity|backing|range/i);
+  } finally {
+    await original.atomic(async (tx) => {
+      await tx.query("DELETE FROM balances WHERE mint=$1 AND owner=$2", [SOL_ASSET, target.policy]);
+      await tx.query("UPDATE assets SET backing=0 WHERE mint=$1", [SOL_ASSET]);
+    });
+  }
+  await disconnectDuringObservation((db, rpc) => reserve(db, rpc));
+  const reserved = await reserve(original);
+  assert.equal(reserved.receiptAddress, f.receipt);
+  const held = await sourceAdmissionState();
+  assert.deepEqual(held, {
+    balance: { privateAtoms: String(f.sourceInitial - f.amount), reservedAtoms: String(f.amount) },
+    counts: { holds: 1, attempts: 0, outcomes: 0 },
+  });
+
+  await rejectUnchanged(() => stage(), missingWriter);
+  await rejectUnchanged(() => stage(clone), wrongWriter);
+  await rejectUnchanged(() => stage(unavailable), offlineWriter);
+  await original.pool.query("DELETE FROM assets WHERE mint=$1", [SOL_ASSET]);
+  await rejectUnchanged(() => stage(original), ineligibleAsset);
+  await receiverLedger(original).addAsset(SOL_ASSET, "SOL", 9);
+  await disconnectDuringObservation((db, rpc) => stage(db, rpc));
+  assert.equal(await stage(original), f.signature);
+  assert.equal(await stage(original), f.signature);
+  assert.deepEqual((await sourceDb.pool.query("SELECT signature FROM source_migration_submission_attempts")).rows,
+    [{ signature: f.signature }]);
+  await original.close();
+  const readsAfterStage = f.reads.length;
+  assert.deepEqual(await reserve(), reserved);
+  assert.equal(f.reads.length, readsAfterStage);
+  await rejectUnchanged(() => stage(original), offlineWriter);
+
+  f.finalize();
+  const resolved = await resumeSourceMigration(sourceDb, f.rpc, f.receipt, 0, f.witness);
+  assert.ok(resolved?.state === "debited");
+  assert.equal(resolved.hold.receiptAddress, f.receipt);
+  assert.deepEqual(await source.balance(command.policy, SOL_ASSET), {
+    privateAtoms: String(f.sourceInitial - f.amount), reservedAtoms: "0",
+  });
+  original = originalDb = reopenOriginal();
+  await original.pool.query("DELETE FROM assets WHERE mint=$1", [SOL_ASSET]);
+  await rejectUnchanged(() => credit(original), ineligibleAsset, true);
+  assert.deepEqual(await permits(), []);
+  await receiverLedger(original).addAsset(SOL_ASSET, "SOL", 9);
+  await Promise.all([original, clone].map((db) => receiverLedger(db).deposit({
+    id: "fixture:writer-successor", owner: target.policy, recipient: target.policy,
+    mint: SOL_ASSET, amount: String(f.successorInitial),
+  }, "fixture:writer-successor")));
+  await requireDurableWrites(original, ["journal"]);
+
+  const restrictedRole = `qubit_credit_reader_${suffix}`;
+  await original.pool.query(`CREATE ROLE ${restrictedRole} NOLOGIN`);
+  const restricted = reopenOriginal();
+  const unrestrictedAtomic = restricted.atomic.bind(restricted);
+  restricted.atomic = (work) => unrestrictedAtomic(async (tx) => {
+    await tx.query(`SET LOCAL ROLE ${restrictedRole}`);
+    return work(tx);
+  });
+  try {
+    await original.pool.query(`
+      GRANT USAGE ON SCHEMA ${receiverSchema} TO ${restrictedRole};
+      GRANT SELECT ON ALL TABLES IN SCHEMA ${receiverSchema} TO ${restrictedRole};
+      GRANT USAGE ON ALL SEQUENCES IN SCHEMA ${receiverSchema} TO ${restrictedRole};
+      GRANT UPDATE (singleton) ON deployment_state, successor_rehearsal_binding TO ${restrictedRole};
+      GRANT UPDATE ON assets TO ${restrictedRole};
+      GRANT INSERT, UPDATE ON balances, operations TO ${restrictedRole};
+      GRANT INSERT ON journal, successor_receipt_credits TO ${restrictedRole};
+      GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO ${restrictedRole};
+      REVOKE INSERT ON successor_receipt_credits FROM ${restrictedRole};
+    `);
+    assert.deepEqual(await readSuccessorMigrationWriter(restricted, deployment), writer);
+    await rejectUnchanged(() => credit(restricted), /receiving writer lacks required credit permissions/i, true);
+    assert.deepEqual(await permits(), []);
+    assert.deepEqual(await credits(original), []);
+    await original.pool.query(`GRANT INSERT ON successor_receipt_credits TO ${restrictedRole}`);
+    assert.deepEqual(await ready(restricted), writer);
+  } finally {
+    try {
+      await restricted.close();
+    } finally {
+      await original.pool.query(`DROP OWNED BY ${restrictedRole}`);
+      await original.pool.query(`DROP ROLE ${restrictedRole}`);
+    }
+  }
+
   const readsAfterSettlement = f.reads.length;
   await assert.rejects(credit(clone), /different receiving writer/i);
   await assert.rejects(resume(clone), /different receiving writer/i);
