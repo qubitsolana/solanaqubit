@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -49,7 +51,8 @@ import {
 } from "../src/quantum/source-migration-rehearsal.js";
 import {
   creditSuccessorReceipt, pinSuccessorReceiptRehearsal,
-  SUCCESSOR_CORROBORATION_VERSIONS, type SuccessorReceiptRehearsal,
+  resumeReviewedSuccessorByReceipt, SUCCESSOR_CORROBORATION_VERSIONS, type SuccessorReceiptRehearsal,
+  type SuccessorReceiptCredit,
 } from "../src/quantum/successor-receipt-credit.js";
 import { QuantumVault } from "../src/quantum/vault.js";
 import { encode58 } from "../src/vault.js";
@@ -66,6 +69,7 @@ const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest();
 const DATABASE = "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate";
 const runChild = promisify(execFile);
 const recoveryCli = fileURLToPath(new URL("../src/quantum/resume-migration-cli.js", import.meta.url));
+const successorCli = fileURLToPath(new URL("../src/quantum/resume-successor-cli.js", import.meta.url));
 
 type RecordedTransaction = TransactionResponse & { version: "legacy" };
 
@@ -508,6 +512,15 @@ for (const handoff of [false, true]) test(
     await assert.rejects(creditReviewedMigrationSuccessor(
       sourceDb, successorDb, deployment, creditRpc, command, target, review, 0, successorWitness,
     ), /source migration debit must be committed/);
+    if (handoff) {
+      assert.deepEqual(await resumeReviewedSuccessorByReceipt(
+        sourceDb, successorDb, creditRpc, successorWitnessRpc, hold.receiptAddress, { suite: 1, review },
+      ), { state: "awaiting_source" });
+      assert.deepEqual(await resumeReviewedSuccessorByReceipt(
+        sourceDb, successorDb, creditRpc, successorWitnessRpc, Keypair.generate().publicKey.toBase58(),
+        { suite: 1, review },
+      ), { state: "not_found" });
+    }
     assert.equal(creditReads, 0);
     assert.equal(witnessCreditReads, 0);
     assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
@@ -657,6 +670,9 @@ for (const handoff of [false, true]) test(
       await assert.rejects(creditReviewedMigrationSuccessor(
         resumedSource, resumedSuccessor, deployment, creditRpc, command, target, review,
       ), /witness|independent RPC/i);
+      await assert.rejects(resumeReviewedSuccessorByReceipt(
+        resumedSource, resumedSuccessor, creditRpc, successorWitnessRpc, hold.receiptAddress, { suite: 2, review },
+      ), /suite differs from the stored target/);
       assert.equal(creditReads, 0);
       assert.equal(witnessCreditReads, 0);
       assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
@@ -666,6 +682,17 @@ for (const handoff of [false, true]) test(
       primaryCreditObservation = await f.bank.getMultipleAccountsInfoAndContext(creditAccounts);
       assert.equal(primaryCreditObservation.context.slot, receiptSlot);
       f.bank.svm.warpToSlot(BigInt(receiptSlot + 1));
+      const hideReceipt = (rpc: typeof successorWitnessRpc) => ({
+        ...rpc,
+        async getMultipleAccountsInfoAndContext(keys: PublicKey[], options?: GetMultipleAccountsConfig | string) {
+          const observed = await rpc.getMultipleAccountsInfoAndContext(keys, options);
+          return { context: observed.context, value: [...observed.value.slice(0, -1), null] };
+        },
+      });
+      assert.deepEqual(await resumeReviewedSuccessorByReceipt(
+        resumedSource, resumedSuccessor, hideReceipt(creditRpc), hideReceipt(successorWitnessRpc),
+        hold.receiptAddress, { suite: 1, review },
+      ), { state: "awaiting_successor" });
       for (const receiptPresent of [false, true]) {
         await assert.rejects(creditReviewedMigrationSuccessor(
           resumedSource, resumedSuccessor, deployment, creditRpc, command, target, review, 0, {
@@ -697,7 +724,57 @@ for (const handoff of [false, true]) test(
     });
     const beforeCreditReads = creditReads;
     const beforeWitnessReads = witnessCreditReads;
-    const [credit, retriedCredit] = await Promise.all([creditSuccessor(), creditSuccessor()]);
+    let credit: SuccessorReceiptCredit | null;
+    let retriedCredit: SuccessorReceiptCredit | null;
+    if (handoff) {
+      const accounts = creditAccounts.map((key) => key.toBase58());
+      const serveReceivingBank = (rpc: typeof creditRpc) => serveMigrationEvidence(t, {
+        getGenesisHash: rpc.getGenesisHash,
+        getMultipleAccountsInfoAndContext: (keys) => rpc.getMultipleAccountsInfoAndContext(
+          keys, { commitment: "finalized", minContextSlot: receiptSlot },
+        ),
+      }, new Map(), accounts, receiptSlot);
+      const [firstProvider, secondProvider] = await Promise.all([
+        serveReceivingBank(creditRpc), serveReceivingBank(successorWitnessRpc),
+      ]);
+      const directory = await mkdtemp(join(tmpdir(), "qubit-successor-review-"));
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      const reviewFile = join(directory, "review.json");
+      await writeFile(reviewFile, JSON.stringify({
+        version: 1,
+        suite: "ml-dsa-44",
+        review: {
+          ...review,
+          domain: Buffer.from(review.domain).toString("hex"),
+          operatorFingerprint: Buffer.from(review.operatorFingerprint).toString("hex"),
+        },
+      }), { mode: 0o600 });
+      const creditFromOperator = async (receipt = hold.receiptAddress) => {
+        const { stdout, stderr } = await runChild(process.execPath, [
+          successorCli, "--source-schema", sourceDb.schema, "--successor-schema", successorDb.schema,
+          "--receipt", receipt, "--review-file", reviewFile, "--min-context-slot", String(receiptSlot),
+        ], { env: {
+          DATABASE_URL: DATABASE, MIGRATION_RPC_URL: firstProvider.url, MIGRATION_WITNESS_RPC_URL: secondProvider.url,
+        }, timeout: 20_000 });
+        assert.equal(stderr, "");
+        return JSON.parse(stdout) as { state: string; credit?: SuccessorReceiptCredit };
+      };
+      assert.deepEqual(await creditFromOperator(programDataAddress.toBase58()), { state: "not_found" });
+      assert.equal(firstProvider.requests.length + secondProvider.requests.length, 0);
+      const results = await Promise.all([creditFromOperator(), creditFromOperator()]);
+      const [first, retry] = results.map((result) => {
+        assert.ok(result.state === "credited" && result.credit);
+        return result.credit;
+      });
+      credit = first!;
+      retriedCredit = retry!;
+      const observed = [firstProvider.requests.slice(), secondProvider.requests.slice()];
+      for (const requests of observed) assert.ok(requests.includes("getMultipleAccounts"));
+      assert.deepEqual(await creditFromOperator(), { state: "credited", credit });
+      assert.deepEqual([firstProvider.requests, secondProvider.requests], observed);
+    } else {
+      [credit, retriedCredit] = await Promise.all([creditSuccessor(), creditSuccessor()]);
+    }
     assert.equal(debit?.receiptAddress, hold.receiptAddress);
     assert.equal(credit?.receiptAddress, hold.receiptAddress);
     assert.equal(credit?.successorPolicy, policy);
@@ -706,6 +783,13 @@ for (const handoff of [false, true]) test(
     if (handoff) {
       assert.ok(creditReads > beforeCreditReads);
       assert.ok(witnessCreditReads > beforeWitnessReads);
+      const offline = {
+        async getGenesisHash() { assert.fail("Replayed credit must be read from the ledger"); },
+        async getMultipleAccountsInfoAndContext() { assert.fail("Replayed credit must be read from the ledger"); },
+      };
+      assert.deepEqual(await resumeReviewedSuccessorByReceipt(
+        resumedSource, resumedSuccessor, offline, { ...offline }, hold.receiptAddress, { suite: 1, review },
+      ), { state: "credited", credit });
       const { rows } = await resumedSuccessor.pool.query(
         `SELECT finalized_slot, corroborated_slot, source_debit_slot
          FROM successor_receipt_credits WHERE receipt_address=$1`, [hold.receiptAddress],

@@ -12,7 +12,9 @@ import {
 } from "./migration-successor-observation.js";
 import { migrationTargetHash, type MigrationTarget } from "./migration.js";
 import { type QuantumCommand } from "./messages.js";
-import { readSettledSourceMigrationEvidence } from "./source-migration-rehearsal.js";
+import {
+  readSettledSourceMigrationEvidence, readSourceMigrationHandoff, type SettledSourceMigrationEvidence,
+} from "./source-migration-rehearsal.js";
 
 export type SuccessorReceiptRehearsal = {
   mode: "rehearsal";
@@ -31,6 +33,29 @@ export type SuccessorReceiptCredit = {
   amount: string;
   finalizedSlot: number;
 };
+
+export type SuccessorCreditReview =
+  | { suite: 1; review: CompatibleSuccessorReview }
+  | {
+    suite: 2;
+    review: CompatibleSuccessorReview;
+    continuation?:
+      | { kind: "recovery"; recovery: SlhRecoveryContinuation }
+      | { kind: "rotation"; rotation: SlhOperatorRotationContinuation };
+  };
+
+type ReviewedCreditPlan = {
+  deployment: SuccessorReceiptRehearsal;
+  command: QuantumCommand;
+  target: MigrationTarget;
+  review: CompatibleSuccessorReview;
+  continuation?: SlhRecoveryContinuation;
+  rotation?: Omit<SlhOperatorRotationContinuation, "recovery">;
+};
+
+type ResumedSuccessorCredit =
+  | { state: "not_found" | "awaiting_source" | "source_expired" | "awaiting_successor" }
+  | { state: "credited"; credit: SuccessorReceiptCredit };
 
 const REHEARSAL_SCHEMA = /^qubit_successor_rehearsal_[a-z0-9_]{1,31}$/;
 export const SUCCESSOR_CORROBORATION_VERSIONS = [1, 2, 5, 13] as const;
@@ -239,6 +264,54 @@ export async function creditReviewedSuccessor(
   const pinned = structuredClone({ deployment, command, target, review, continuation, rotation });
   const source = await readSettledSourceMigrationEvidence(sourceDb, pinned.deployment, pinned.command, pinned.target);
   if (!source) throw new Error("The source migration debit must be committed before successor credit.");
+  return creditCommittedSuccessor(suite, successorDb, connection, pinned, source, minContextSlot, witness);
+}
+
+/** Resume an isolated successor credit using the immutable source review and debit. */
+export async function resumeReviewedSuccessorByReceipt(
+  sourceDb: Database,
+  successorDb: Database,
+  connection: BindingRpc,
+  witness: BindingRpc,
+  receiptAddress: string,
+  reviewed: SuccessorCreditReview,
+  minContextSlot = 0,
+): Promise<ResumedSuccessorCredit> {
+  if (!Number.isSafeInteger(minContextSlot) || minContextSlot < 0)
+    throw new Error("Invalid minimum finalized slot.");
+  if (!REHEARSAL_SCHEMA.test(successorDb.schema) ||
+      successorDb.migrationVersions.join(",") !== SUCCESSOR_CORROBORATION_VERSIONS.join(","))
+    throw new Error("Resuming successor credit requires successor rehearsal schema version 13.");
+
+  const pinned = structuredClone(reviewed);
+  const handoff = await readSourceMigrationHandoff(sourceDb, receiptAddress);
+  if (!handoff) return { state: "not_found" };
+  if (handoff.state === "reserved") return { state: "awaiting_source" };
+  if (handoff.state === "expired") return { state: "source_expired" };
+  const { deployment, command, target, evidence } = handoff;
+  if (target.suiteId !== pinned.suite)
+    throw new Error("The successor review suite differs from the stored target.");
+
+  const followup = pinned.suite === 2 ? pinned.continuation : undefined;
+  const rotation = followup?.kind === "rotation" ? followup.rotation : undefined;
+  const continuation = followup?.kind === "recovery" ? followup.recovery : rotation?.recovery;
+  const credit = await creditCommittedSuccessor(
+    pinned.suite, successorDb, connection,
+    { deployment, command, target, review: pinned.review, continuation, rotation },
+    evidence, minContextSlot, witness,
+  );
+  return credit ? { state: "credited", credit } : { state: "awaiting_successor" };
+}
+
+async function creditCommittedSuccessor(
+  suite: RehearsalSuite,
+  successorDb: Database,
+  connection: BindingRpc,
+  pinned: ReviewedCreditPlan,
+  source: SettledSourceMigrationEvidence,
+  minContextSlot: number,
+  witness?: BindingRpc,
+): Promise<SuccessorReceiptCredit | null> {
   const { debit, corroboratedSlot } = source;
   const binding = rehearsalBinding(successorDb, pinned.deployment);
   const [genesisHash, sourceProgramId, sourceConfigId] = binding;

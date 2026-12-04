@@ -11,6 +11,7 @@ import { creditReviewedSlhMigrationSuccessor } from "../src/quantum/migration-su
 import {
   pinSourceMigrationRehearsal,
   readSettledSourceMigration,
+  readSourceMigrationHandoff,
   releaseExpiredSourceMigration,
   reserveSourceMigration,
   resumeSourceMigration,
@@ -532,6 +533,7 @@ test("the witness must independently confirm expiry before the rehearsal release
   // The order of connections does not change the common observation floor.
   const result = await resumeSourceMigration(db, witness, hold.receiptAddress, 0, primary);
   assert.deepEqual(result, { state: "expired", expiry });
+  assert.deepEqual(await readSourceMigrationHandoff(db, hold.receiptAddress), { state: "expired" });
   const { rows: after } = await db.pool.query(
     `SELECT finalized_slot, corroborated_slot, clock_unix_timestamp, corroborated_clock_unix_timestamp
      FROM source_migration_outcomes WHERE receipt_address=$1`, [hold.receiptAddress],

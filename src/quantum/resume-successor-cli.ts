@@ -1,0 +1,219 @@
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
+import { parseArgs } from "node:util";
+import { PublicKey } from "@solana/web3.js";
+import { Database } from "../database.js";
+import { requireIndependentMigrationWitness } from "./migration-corroboration.js";
+import type { SlhRecoveryContinuation } from "./migration-successor-observation.js";
+import { createSignerConnection } from "./signer-rpc.js";
+import { SOURCE_MIGRATION_CORROBORATION_VERSIONS } from "./source-migration-rehearsal.js";
+import {
+  resumeReviewedSuccessorByReceipt, SUCCESSOR_CORROBORATION_VERSIONS, type SuccessorCreditReview,
+} from "./successor-receipt-credit.js";
+
+const usage = `Usage: npm run --silent quantum:resume-successor -- --source-schema SCHEMA --successor-schema SCHEMA --receipt ADDRESS --review-file FILE [--min-context-slot SLOT]
+Resume credit for a stored migration receipt in an isolated successor rehearsal.
+Use the reviewed successor's version 1 JSON file with public key records and fingerprints.
+Set DATABASE_URL and set MIGRATION_RPC_URL and MIGRATION_WITNESS_RPC_URL to independently operated RPC origins.
+Output is one JSON result with state not_found, awaiting_source, source_expired, awaiting_successor, or credited.`;
+
+const maxReviewBytes = 8192;
+const reviewError = "Supply a valid version 1 successor review JSON file with the documented public fields.";
+
+class InputError extends Error {}
+
+function address(value: unknown): string {
+  if (typeof value !== "string" || new PublicKey(value).toBase58() !== value) throw new Error();
+  return value;
+}
+
+function options() {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      strict: true, allowPositionals: false, tokens: true,
+      options: {
+        help: { type: "boolean" },
+        "source-schema": { type: "string" },
+        "successor-schema": { type: "string" },
+        receipt: { type: "string" },
+        "review-file": { type: "string" },
+        "min-context-slot": { type: "string", default: "0" },
+      },
+    });
+  } catch {
+    throw new InputError("Use the documented successor recovery options.");
+  }
+  const names = parsed.tokens.filter((token) => token.kind === "option").map(({ name }) => name);
+  if (new Set(names).size !== names.length) throw new InputError("Supply each successor recovery option once.");
+  const {
+    help, "source-schema": sourceSchema, "successor-schema": successorSchema,
+    receipt, "review-file": reviewFile, "min-context-slot": slot,
+  } = parsed.values;
+  if (help) return null;
+  if (!sourceSchema || !/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(sourceSchema))
+    throw new InputError("Supply the name of a dedicated source rehearsal schema.");
+  if (!successorSchema || !/^qubit_successor_rehearsal_[a-z0-9_]{1,31}$/.test(successorSchema))
+    throw new InputError("Supply the name of a dedicated successor rehearsal schema.");
+  let receiptAddress: string;
+  try {
+    receiptAddress = address(receipt);
+  } catch {
+    throw new InputError("Supply a canonical migration receipt address.");
+  }
+  if (!reviewFile) throw new InputError("Supply the reviewed successor JSON file.");
+  const minContextSlot = Number(slot);
+  if (!/^(0|[1-9][0-9]*)$/.test(slot ?? "") || !Number.isSafeInteger(minContextSlot))
+    throw new InputError("Supply a nonnegative, safe integer for the minimum finalized slot.");
+  return { sourceSchema, successorSchema, receiptAddress, reviewFile, minContextSlot };
+}
+
+function exactObject(value: unknown, required: string[], optional: string[] = []): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
+  const keys = Object.keys(value);
+  if (required.some((field) => !keys.includes(field)) || keys.some((field) =>
+    !required.includes(field) && !optional.includes(field))) throw new Error();
+  return value as Record<string, unknown>;
+}
+
+function hex32(value: unknown): Buffer {
+  if (typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value)) throw new Error();
+  return Buffer.from(value, "hex");
+}
+
+function epoch(value: unknown): string {
+  if (typeof value !== "string" || !/^(0|[1-9][0-9]{0,19})$/.test(value) ||
+      BigInt(value) > 0xffff_ffff_ffff_ffffn) throw new Error();
+  return value;
+}
+
+function recovery(value: unknown): SlhRecoveryContinuation {
+  const data = exactObject(value, ["fromEpoch", "toEpoch", "activeOwnerKeyRecord", "activeOwnerFingerprint"]);
+  const fromEpoch = epoch(data.fromEpoch);
+  const toEpoch = epoch(data.toEpoch);
+  if (BigInt(toEpoch) <= BigInt(fromEpoch)) throw new Error();
+  return {
+    fromEpoch, toEpoch,
+    activeOwnerKeyRecord: address(data.activeOwnerKeyRecord),
+    activeOwnerFingerprint: hex32(data.activeOwnerFingerprint),
+  };
+}
+
+function parseReview(input: string): SuccessorCreditReview {
+  const json: unknown = JSON.parse(input);
+  // The descriptor has literal ASCII values. A round trip rejects ambiguous
+  // duplicate fields even when both copies contain otherwise valid values.
+  const compact = input.replace(/"(?:[^"\\]|\\.)*"|[\t\n\r ]+/g, (text) => text.startsWith('"') ? text : "");
+  if (JSON.stringify(json) !== compact) throw new Error();
+  const data = exactObject(json, ["version", "suite", "review"], ["continuation"]);
+  if (data.version !== 1) throw new Error();
+  const record = exactObject(data.review, ["domain", "ownerKeyRecord", "operatorKeyRecord", "operatorFingerprint"]);
+  const review = {
+    domain: hex32(record.domain),
+    ownerKeyRecord: address(record.ownerKeyRecord),
+    operatorKeyRecord: address(record.operatorKeyRecord),
+    operatorFingerprint: hex32(record.operatorFingerprint),
+  };
+  if (data.suite === "ml-dsa-44" && data.continuation === undefined) return { suite: 1, review };
+  if (data.suite !== "slh-dsa-sha2-128s") throw new Error();
+  if (data.continuation === undefined) return { suite: 2, review };
+  const continuation = exactObject(data.continuation, ["kind"], ["recovery", "rotation"]);
+  if (continuation.kind === "recovery" && continuation.rotation === undefined) {
+    return { suite: 2, review, continuation: { kind: "recovery", recovery: recovery(continuation.recovery) } };
+  }
+  if (continuation.kind === "rotation" && continuation.recovery === undefined) {
+    const data = exactObject(continuation.rotation, ["activeOperatorKeyRecord", "activeOperatorFingerprint"], ["recovery"]);
+    const rotation = {
+      activeOperatorKeyRecord: address(data.activeOperatorKeyRecord),
+      activeOperatorFingerprint: hex32(data.activeOperatorFingerprint),
+      ...(data.recovery === undefined ? {} : { recovery: recovery(data.recovery) }),
+    };
+    return { suite: 2, review, continuation: { kind: "rotation", rotation } };
+  }
+  throw new Error();
+}
+
+async function readReview(path: string): Promise<SuccessorCreditReview> {
+  try {
+    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size > maxReviewBytes) throw new Error();
+      const bytes = Buffer.alloc(maxReviewBytes + 1);
+      let length = 0;
+      while (length < bytes.length) {
+        const { bytesRead } = await file.read(bytes, length, bytes.length - length);
+        if (bytesRead === 0) break;
+        length += bytesRead;
+      }
+      if (length > maxReviewBytes) throw new Error();
+      return parseReview(bytes.toString("utf8", 0, length));
+    } finally {
+      await file.close();
+    }
+  } catch {
+    throw new InputError(reviewError);
+  }
+}
+
+function databaseUrl(): string {
+  const url = process.env.DATABASE_URL;
+  try {
+    if (!url || !["postgres:", "postgresql:"].includes(new URL(url).protocol)) throw new Error();
+    return url;
+  } catch {
+    throw new InputError("Set DATABASE_URL to a PostgreSQL rehearsal connection.");
+  }
+}
+
+function rpcConnection(setting: "MIGRATION_RPC_URL" | "MIGRATION_WITNESS_RPC_URL") {
+  try {
+    return createSignerConnection(process.env[setting] ?? "");
+  } catch {
+    throw new InputError(`Set ${setting} to an HTTPS or loopback HTTP rehearsal endpoint.`);
+  }
+}
+
+async function main(): Promise<void> {
+  const args = options();
+  if (!args) {
+    console.log(usage);
+    return;
+  }
+  const review = await readReview(args.reviewFile);
+  const url = databaseUrl();
+  const primary = rpcConnection("MIGRATION_RPC_URL");
+  const witness = rpcConnection("MIGRATION_WITNESS_RPC_URL");
+  try {
+    requireIndependentMigrationWitness(primary, witness);
+  } catch {
+    throw new InputError("Use distinct primary and witness RPC origins.");
+  }
+  const source = new Database(url, args.sourceSchema, SOURCE_MIGRATION_CORROBORATION_VERSIONS);
+  const successor = new Database(url, args.successorSchema, SUCCESSOR_CORROBORATION_VERSIONS);
+  let result;
+  try {
+    result = await resumeReviewedSuccessorByReceipt(
+      source, successor, primary, witness, args.receiptAddress, review, args.minContextSlot,
+    );
+  } finally {
+    await Promise.all([source.close(), successor.close()]);
+  }
+  console.log(JSON.stringify(result));
+}
+
+const successorMessages = new Set([
+  "Successor credit requires a corroborated source debit.",
+  "The successor review suite differs from the stored target.",
+]);
+
+main().catch((error: unknown) => {
+  if (error instanceof InputError) {
+    console.error(error.message);
+    process.exitCode = 2;
+  } else {
+    if (error instanceof Error && successorMessages.has(error.message)) console.error(error.message);
+    else console.error("Successor credit could not be confirmed. Retry with the same receipt address and reviewed successor file.");
+    process.exitCode = 1;
+  }
+});
