@@ -146,6 +146,13 @@ function unexpiredDate(value: string): void {
     throw new Error("This approval expired. Review it again.");
 }
 
+function requireOpenReplacementKey(key: RecoveryKey): void {
+  if (key.locked)
+    throw new Error(
+      "The replacement recovery key is locked. Restore it from backup or choose another key.",
+    );
+}
+
 export class QuantumClient {
   private access: Access | null = null;
   private busy = false;
@@ -388,6 +395,7 @@ export class QuantumClient {
     return this.exclusive(async () => {
       address(policy);
       wallet(newWallet);
+      requireOpenReplacementKey(nextKey);
       const plan = await this.transport<Plan>("/v3/recovery/prepare", {
         policy,
         newWallet,
@@ -406,6 +414,7 @@ export class QuantumClient {
         nextKey: plan.keyRecord,
         nextKeyHash: keyFingerprint(nextKey.publicKey),
       });
+      requireOpenReplacementKey(nextKey);
       const result = await this.transport<Access>("/v3/recovery/complete", {
         id: plan.id,
         signature: this.signRecovery(key, fromBase64(plan.message)),
