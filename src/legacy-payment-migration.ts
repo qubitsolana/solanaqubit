@@ -77,24 +77,44 @@ export function legacyPaymentMigrationPolicy(review: LegacyPaymentMigrationRevie
   };
 }
 
-export function verifyLegacyPaymentMigration(
+export function verifyLegacyEscrowMigration(
   snapshot: Snapshot,
   review: LegacyPaymentMigrationReview,
-  evidence: LegacyPaymentMigrationEvidence,
+  evidence: Omit<LegacyPaymentMigrationEvidence, "receivingVault">,
 ) {
   const policy = legacyPaymentMigrationPolicy(review);
   const cutoff = verifyLegacyWithdrawalCutover(review.payment, evidence.payment, { alignCustodyWindow: true });
   const inventory = reconcileLegacySourceBalances(review.payment, review.source, evidence.source, snapshot);
   const custody = reconcileLegacyEscrowCustody(review.payment, cutoff, inventory, review.custody, evidence.custody);
-  const opening = new Map(evidence.receivingVault.opening.accounts.map((account) => [account.address, account]));
-  for (const row of evidence.custody.closing.accounts) {
+  const transfer = verifyLegacyCustodyTransfer(review.payment, review.source.receiver, custody,
+    review.transfer, evidence.transfer);
+  return { policy, cutoff, inventory, custody, transfer };
+}
+
+export function assertSharedLegacyEscrowCutoffBank(
+  escrowClosing: LegacyEscrowCustodyEvidence["closing"],
+  receivingOpening: LegacyReceivingCustodyEvidence["opening"],
+): void {
+  if (escrowClosing.genesisHash !== receivingOpening.genesisHash ||
+      escrowClosing.tip.slot !== receivingOpening.tip.slot ||
+      escrowClosing.tip.blockhash !== receivingOpening.tip.blockhash)
+    throw new Error("The paired custody observations disagree on the exact escrow cutoff bank.");
+  const opening = new Map(receivingOpening.accounts.map((account) => [account.address, account]));
+  for (const row of escrowClosing.accounts) {
     const common = opening.get(row.address);
     if (!common || common.owner !== row.owner || common.lamports !== row.lamports ||
         common.executable !== row.executable || common.data !== row.data)
       throw new Error("The paired custody observations disagree on the exact escrow cutoff bank.");
   }
-  const transfer = verifyLegacyCustodyTransfer(review.payment, review.source.receiver, custody,
-    review.transfer, evidence.transfer);
+}
+
+export function verifyLegacyPaymentMigration(
+  snapshot: Snapshot,
+  review: LegacyPaymentMigrationReview,
+  evidence: LegacyPaymentMigrationEvidence,
+) {
+  const { policy, cutoff, inventory, custody, transfer } = verifyLegacyEscrowMigration(snapshot, review, evidence);
+  assertSharedLegacyEscrowCutoffBank(evidence.custody.closing, evidence.receivingVault.opening);
   const received = verifyLegacyReceivingCustody({
     payment: review.payment,
     receiver: review.source.receiver,

@@ -117,6 +117,40 @@ export function legacySourceInventoryMessage(inventory: LegacySourceInventory, o
   return inventoryMessage(header(inventory), accountRows(inventory).rowsSha256, observer);
 }
 
+function reviewedInventoryIdentity(
+  paymentReview: LegacyWithdrawalCutoverReview,
+  review: LegacySourceBalanceReview,
+  inventory: LegacySourceInventory,
+) {
+  const { genesisHash, upper: tip } = paymentReview.channelArchive;
+  const identity = header(inventory);
+  if (JSON.stringify(identity) !== JSON.stringify(header({ ...review, genesisHash, tip })))
+    throw new Error("The inventory differs from the reviewed source fence or block tip.");
+  return identity;
+}
+
+function pinnedInventoryObservers(review: LegacySourceBalanceReview) {
+  const { observers } = review;
+  if (!Array.isArray(observers) || observers.length !== 2 ||
+      new Set(observers.map(({ name }) => name)).size !== 2 ||
+      new Set(observers.map(({ signer }) => wallet(signer))).size !== 2)
+    throw new Error("Pin two distinct inventory observers and their signing keys.");
+  return observers;
+}
+
+/** Prepare the source witness message for a reviewed observer and frozen checkpoint. */
+export function legacySourceInventoryMessageForReview(
+  paymentReview: LegacyWithdrawalCutoverReview,
+  sourceReview: LegacySourceBalanceReview,
+  inventory: LegacySourceInventory,
+  observer: string,
+): string {
+  const identity = reviewedInventoryIdentity(paymentReview, sourceReview, inventory);
+  if (!pinnedInventoryObservers(sourceReview).some(({ name }) => name === observer))
+    throw new Error("Use a pinned source inventory observer.");
+  return inventoryMessage(identity, accountRows(inventory).rowsSha256, observer);
+}
+
 function optionalKey(data: Buffer, offset: number): string | null {
   const tag = data.readUInt32LE(offset);
   if (tag === 0) return null;
@@ -189,17 +223,12 @@ export function reconcileLegacySourceBalances(
   snapshot: Snapshot,
 ) {
   const { inventory, attestations } = evidence;
-  const { genesisHash, upper: tip } = paymentReview.channelArchive;
-  const identity = header(inventory);
-  if (JSON.stringify(identity) !== JSON.stringify(header({ ...review, genesisHash, tip })))
-    throw new Error("The inventory differs from the reviewed source fence or block tip.");
-  if (!Array.isArray(review.observers) || review.observers.length !== 2 ||
-      new Set(review.observers.map(({ name }) => name)).size !== 2 ||
-      new Set(review.observers.map(({ signer }) => wallet(signer))).size !== 2 ||
-      !Array.isArray(attestations) || attestations.length !== 2)
+  const identity = reviewedInventoryIdentity(paymentReview, review, inventory);
+  const observers = pinnedInventoryObservers(review);
+  if (!Array.isArray(attestations) || attestations.length !== observers.length)
     throw new Error("Pin two distinct inventory observers and their signing keys.");
   const { accounts, rowsSha256 } = accountRows(inventory);
-  for (const observer of review.observers) {
+  for (const observer of observers) {
     const signed = attestations.find((entry) => entry?.observer === observer.name);
     if (!signed || !verifyWallet(observer.signer, inventoryMessage(identity, rowsSha256, observer.name), signed.signature))
       throw new Error("The frozen source inventory is missing a valid observer signature.");
@@ -256,7 +285,7 @@ export function reconcileLegacySourceBalances(
     throw new Error("The v2 snapshot differs from the reviewed receiver, source or exact frozen balances.");
 
   return {
-    inventorySha256: digest({ identity, rowsSha256, observers: [...review.observers]
+    inventorySha256: digest({ identity, rowsSha256, observers: [...observers]
       .sort((a, b) => compare(a.name, b.name)).map(({ name, signer }) => [name, signer]) }),
     mints: [...mintStates.values()].map(({ mint, supply, treasuryAtoms, owners }) =>
       ({ mint: mint.mint, supply: supply.toString(), treasury: treasuryAtoms.toString(), owners }))
