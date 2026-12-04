@@ -9,6 +9,7 @@ import {
   type MigrationCustodySnapshot,
 } from "./migration-custody.js";
 import { findFinalizedMigrationReceipt, isMigrationReceiptAbsent } from "./migration-receipt.js";
+import { readFinalizedMigrationMintDecimals, type MigrationMintObservation } from "./migration-mint.js";
 import {
   assertRecordedMigrationTransactionCustody, FinalizedMigrationAttemptFailed, migrationSubmissionSignature,
   verifyFinalizedMigrationTransaction, verifyMigrationSubmission,
@@ -403,11 +404,12 @@ async function observeReviewedReceiver(
   binding: Binding,
   plan: Plan,
   successorDb?: Database,
+  mintObservation?: MigrationMintObservation,
 ): Promise<SuccessorWriter> {
   if (!successorDb)
     throw new Error("Connect the reviewed receiving writer before starting or staging a source migration.");
   const { asset, amount } = plan.command;
-  const decimals = await db.atomic(async (tx) => {
+  const registeredDecimals = await db.atomic(async (tx) => {
     await assertPinned(tx, db, binding);
     const { rows: [row] } = await tx.query<{ decimals: number }>(
       "SELECT decimals FROM assets WHERE mint=$1", [asset],
@@ -416,6 +418,9 @@ async function observeReviewedReceiver(
       throw new Error("The source migration asset is not registered with its expected precision.");
     return row.decimals;
   });
+  const decimals = await readFinalizedMigrationMintDecimals(plan.deployment.genesisHash, asset, mintObservation);
+  if (registeredDecimals !== decimals)
+    throw new Error("The source migration asset decimals do not match the finalized mint.");
   const writer = await readSuccessorMigrationReadiness(successorDb, plan.deployment, {
     asset, amount, decimals, recipient: plan.target.policy,
   });
@@ -434,11 +439,12 @@ export async function checkSourceMigrationReceivingReadiness(
   config: SuccessorReceiptRehearsal,
   command: QuantumCommand,
   target: MigrationTarget,
+  mintObservation?: MigrationMintObservation,
 ): Promise<SuccessorWriter> {
   const binding = bindingFor(db, config);
   if (!db.migrationVersions.includes(19))
     throw new Error("Receiving writer readiness requires source rehearsal schema version 19.");
-  return observeReviewedReceiver(db, binding, migrationPlan(binding, command, target), successorDb);
+  return observeReviewedReceiver(db, binding, migrationPlan(binding, command, target), successorDb, mintObservation);
 }
 
 /** Reserve a reviewed plan before submitting a migration in an isolated rehearsal. */
@@ -465,7 +471,9 @@ export async function reserveSourceMigration(
     return storedHold(tx, db, plan);
   });
   if (previous) return resume(previous);
-  if (fenced) await observeReviewedReceiver(db, binding, plan, successorDb);
+  const mintObservation = fenced && plan.command.asset !== SOL_ASSET
+    ? { primary: custodyRpc(connection) } : undefined;
+  if (fenced) await observeReviewedReceiver(db, binding, plan, successorDb, mintObservation);
 
   const baseline = strict
     ? await captureMigrationCustodyBefore(custodyRpc(connection), plan.deployment, plan.command, plan.target)
@@ -479,7 +487,8 @@ export async function reserveSourceMigration(
       return result;
     },
   }, plan.source, plan.command, plan.target);
-  const writer = fenced ? await observeReviewedReceiver(db, binding, plan, successorDb) : undefined;
+  const writer = fenced ? await observeReviewedReceiver(db, binding, plan, successorDb,
+    mintObservation && { ...mintObservation, minContextSlot: absentSlot }) : undefined;
 
   return db.atomic(async (tx) => {
     const successorLedgerId = await assertPinned(tx, db, binding);
@@ -553,7 +562,8 @@ export async function recordSourceMigrationSubmission(
     );
     return { baseline, recorded: Boolean(recorded.rowCount) };
   });
-  if (fenced) await observeReviewedReceiver(db, binding, plan, successorDb);
+  const mintObservation = { primary: connection, minContextSlot: existing.baseline.finalizedSlot };
+  if (fenced) await observeReviewedReceiver(db, binding, plan, successorDb, mintObservation);
   if (existing.recorded) {
     if (fenced) await db.atomic(async (tx) => {
       await lockAsset(tx, plan.command.asset);
@@ -567,7 +577,7 @@ export async function recordSourceMigrationSubmission(
     observedAbsentSlot: existing.baseline.finalizedSlot, signedTransaction: bytes,
   });
   if (verified !== signature) throw new Error("Verified migration submission signature changed.");
-  const writer = fenced ? await observeReviewedReceiver(db, binding, plan, successorDb) : undefined;
+  const writer = fenced ? await observeReviewedReceiver(db, binding, plan, successorDb, mintObservation) : undefined;
 
   return db.atomic(async (tx) => {
     await lockAsset(tx, plan.command.asset);

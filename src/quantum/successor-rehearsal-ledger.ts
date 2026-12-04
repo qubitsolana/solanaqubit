@@ -3,6 +3,7 @@ import { PublicKey } from "@solana/web3.js";
 import { type Database, type Tx } from "../database.js";
 import { amount, MAX_AMOUNT } from "../domain.js";
 import { assertSolanaGenesis } from "../network.js";
+import { SOL_ASSET } from "./messages.js";
 import { readSuccessorWriter, type SuccessorWriter } from "./successor-writer-authority.js";
 
 export type SuccessorReceiptRehearsal = {
@@ -212,7 +213,9 @@ export async function readSuccessorMigrationReadiness(
     );
     if (!capacity) throw new Error("The asset is not enabled on the receiving ledger.");
     if (capacity.decimals !== input.decimals)
-      throw new Error("The receiving ledger asset decimals do not match the source.");
+      throw new Error(asset === SOL_ASSET
+        ? "The receiving ledger asset decimals do not match native SOL precision."
+        : "The receiving ledger asset decimals do not match the finalized mint.");
     if (!capacity.backing_fits || !capacity.recipient_fits)
       throw new Error("The receiving ledger has insufficient capacity for this credit.");
     if (!capacity.credit_access)

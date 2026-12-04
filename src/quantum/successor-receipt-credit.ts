@@ -337,6 +337,10 @@ async function creditCommittedSuccessor(
   if (writer) {
     const readyWriter = await checkSourceMigrationReceivingReadiness(
       sourceDb, successorDb, pinned.deployment, pinned.command, pinned.target,
+      {
+        primary: connection, witness: secondConnection,
+        minContextSlot: primary.finalizedSlot, witnessMinContextSlot: secondary.finalizedSlot,
+      },
     );
     if (!isDeepStrictEqual(readyWriter, writer))
       throw new Error("The source migration is pinned to a different receiving writer.");

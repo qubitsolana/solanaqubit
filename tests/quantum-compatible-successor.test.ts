@@ -96,8 +96,10 @@ async function serveMigrationEvidence(
   records: ReadonlyMap<string, RecordedTransaction>,
   expectedAccounts: string[],
   minimumSlot: number,
+  mintAccount?: string,
 ) {
   const requests: string[] = [];
+  const mintRequests: number[] = [];
   const errors: unknown[] = [];
   const server = createServer(async (request, response) => {
     let id: string | number | null = null;
@@ -137,9 +139,16 @@ async function serveMigrationEvidence(
         }
         case "getMultipleAccounts": {
           const [accounts, options] = rpc.params;
-          assert.deepEqual(accounts, expectedAccounts);
+          const readsMint = mintAccount !== undefined && Array.isArray(accounts) &&
+            accounts.length === 1 && accounts[0] === mintAccount;
+          const expected = readsMint ? [mintAccount] : expectedAccounts;
+          assert.deepEqual(accounts, expected);
           assert.deepEqual(options, { commitment: "finalized", encoding: "base64", minContextSlot: minimumSlot });
-          const observation = await bank.getMultipleAccountsInfoAndContext(expectedAccounts.map((key) => new PublicKey(key)));
+          const observation = await bank.getMultipleAccountsInfoAndContext(expected.map((key) => new PublicKey(key)));
+          if (readsMint) {
+            assert.equal(observation.context.slot, minimumSlot);
+            mintRequests.push(observation.context.slot);
+          }
           result = {
             context: observation.context,
             value: observation.value.map((account) => account && {
@@ -167,7 +176,7 @@ async function serveMigrationEvidence(
   });
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  return { url: `http://127.0.0.1:${address.port}`, requests };
+  return { url: `http://127.0.0.1:${address.port}`, requests, mintRequests };
 }
 
 async function enrollCompiledSuccessor(
@@ -1098,8 +1107,32 @@ test("compiled ML-DSA vaults migrate and pay out exact classic SPL atoms through
     amount: moved.toString(), destination: target.vault, nextKey: target.program,
     nextKeyHash: migrationTargetHash(target), expiresAt: f.expiry(),
   };
+  const mintPrecisionError = /source migration asset decimals do not match the finalized mint/i;
+  const checkReady = () => checkSourceMigrationReceivingReadiness(
+    sourceDb, successorDb, deployment, command, target, { primary: f.bank },
+  );
+  async function withWrongDecimals(work: () => Promise<void>) {
+    const setDecimals = (precision: number) => Promise.all(ledgers.map((db) =>
+      db.pool.query("UPDATE assets SET decimals=$2 WHERE mint=$1", [asset, precision])));
+    await setDecimals(decimals - 1);
+    try {
+      await work();
+    } finally {
+      await setDecimals(decimals);
+    }
+  }
+  await withWrongDecimals(async () => {
+    await assert.rejects(checkReady(), mintPrecisionError);
+    await assert.rejects(
+      reserveSourceMigration(sourceDb, deployment, f.bank, command, target, successorDb), mintPrecisionError,
+    );
+    assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_holds")).rowCount, 0);
+    assert.deepEqual(await sourceLedger.balance(f.policy, asset), { privateAtoms: funded.toString(), reservedAtoms: "0" });
+    const proof = await f.connection.getAccountInfo(f.vault.proofAddress(f.keyRecord, command.nonce));
+    assert.equal(proof, null);
+  });
   const hold = await reserveSourceMigration(sourceDb, deployment, f.bank, command, target, successorDb);
-  assert.deepEqual(await checkSourceMigrationReceivingReadiness(sourceDb, successorDb, deployment, command, target), writer);
+  assert.deepEqual(await checkReady(), writer);
   const ownerProof = await f.vault.proof(f.keyRecord, command, f.sign(f.user, command));
   const operatorProof = await f.vault.proof(f.operatorRecord, command, f.sign(f.operator, command));
   f.bank.svm.warpToSlot(f.bank.svm.getClock().slot + 1n);
@@ -1111,8 +1144,18 @@ test("compiled ML-DSA vaults migrate and pay out exact classic SPL atoms through
   const transaction = new Transaction({ feePayer: f.payer.publicKey, recentBlockhash: blockhash }).add(...instructions);
   transaction.sign(f.payer);
   const bytes = transaction.serialize();
+  await withWrongDecimals(async () => {
+    await assert.rejects(
+      recordSourceMigrationSubmission(sourceDb, deployment, f.bank, command, target, bytes, successorDb), mintPrecisionError,
+    );
+    assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_submission_attempts")).rowCount, 0);
+    assert.equal(await f.connection.getAccountInfo(new PublicKey(hold.receiptAddress)), null);
+    assert.deepEqual(await sourceLedger.balance(f.policy, asset), {
+      privateAtoms: String(funded - moved), reservedAtoms: moved.toString(),
+    });
+  });
   const signature = await recordSourceMigrationSubmission(sourceDb, deployment, f.bank, command, target, bytes, successorDb);
-  assert.deepEqual(await checkSourceMigrationReceivingReadiness(sourceDb, successorDb, deployment, command, target), writer);
+  assert.deepEqual(await checkReady(), writer);
   f.bank.captureNextTransaction();
   assert.equal(await f.bank.sendRawTransaction(bytes), signature);
   const recorded = await f.bank.getTransaction(signature);
@@ -1173,8 +1216,8 @@ test("compiled ML-DSA vaults migrate and pay out exact classic SPL atoms through
   const creditAccounts = [successor.program.toBase58(), programDataAddress.toBase58(), successor.config.toBase58(),
     policy, keyRecord, operatorRecord, receivingAta.toBase58(), hold.receiptAddress];
   const [receiverRpc, receiverWitness] = await Promise.all([
-    serveMigrationEvidence(t, f.bank, new Map(), creditAccounts, receiptSlot),
-    serveMigrationEvidence(t, f.bank, new Map(), creditAccounts, receiptSlot),
+    serveMigrationEvidence(t, f.bank, new Map(), creditAccounts, receiptSlot, asset),
+    serveMigrationEvidence(t, f.bank, new Map(), creditAccounts, receiptSlot, asset),
   ]);
   const directory = await mkdtemp(join(tmpdir(), "qubit-spl-successor-review-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -1196,13 +1239,28 @@ test("compiled ML-DSA vaults migrate and pay out exact classic SPL atoms through
     assert.equal(result.stderr, "");
     return JSON.parse(result.stdout) as { state: string; credit: SuccessorReceiptCredit };
   };
+  await withWrongDecimals(async () => {
+    await assert.rejects(creditReviewedMigrationSuccessor(
+      sourceDb, successorDb, deployment, f.bank, command, target, review, slot, { ...f.bank },
+    ), mintPrecisionError);
+    await assert.rejects(recoverReceiver(), { code: 1 });
+    assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_successor_credit_permits")).rowCount, 0);
+    assert.equal((await successorDb.pool.query("SELECT 1 FROM successor_receipt_credits")).rowCount, 0);
+    assert.deepEqual(await sourceLedger.balance(f.policy, asset), {
+      privateAtoms: String(funded - moved), reservedAtoms: "0",
+    });
+    assert.deepEqual(await successorLedger.balance(policy, asset), { privateAtoms: extra.toString(), reservedAtoms: "0" });
+  });
   const credited = await recoverReceiver();
   assert.equal(credited.state, "credited");
   assert.equal(credited.credit.asset, asset);
   assert.equal(credited.credit.amount, moved.toString());
   assert.equal(credited.credit.receiptAddress, hold.receiptAddress);
+  assert.ok(receiverRpc.mintRequests.includes(receiptSlot) && receiverWitness.mintRequests.includes(receiptSlot));
   const receiverReads = [receiverRpc.requests.length, receiverWitness.requests.length];
-  assert.deepEqual(await recoverReceiver(), credited);
+  await withWrongDecimals(async () => {
+    assert.deepEqual(await recoverReceiver(), credited);
+  });
   assert.deepEqual([receiverRpc.requests.length, receiverWitness.requests.length], receiverReads);
   const { rows: permits } = await sourceDb.pool.query("SELECT permit_id, evidence_hash FROM source_migration_successor_credit_permits");
   const { rows: credits } = await successorDb.pool.query(`SELECT source_writer_claim_id AS permit_id, evidence_hash,
