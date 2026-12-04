@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { address } from "@solana/kit";
 import {
-  ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction,
+  ComputeBudgetProgram, Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY, SystemProgram, Transaction,
   type GetMultipleAccountsConfig, type GetVersionedTransactionConfig, type TransactionResponse,
 } from "@solana/web3.js";
 import { Database, type Tx } from "../src/database.js";
@@ -138,6 +138,7 @@ async function serveMigrationEvidence(
   expectedAccounts: string[],
   minimumSlot: number,
   mintAccount?: string,
+  expiryReceipt?: string,
 ) {
   const requests: string[] = [];
   const mintRequests: number[] = [];
@@ -182,7 +183,9 @@ async function serveMigrationEvidence(
           const [accounts, options] = rpc.params;
           const readsMint = mintAccount !== undefined && Array.isArray(accounts) &&
             accounts.length === 1 && accounts[0] === mintAccount;
-          const expected = readsMint ? [mintAccount] : expectedAccounts;
+          const readsExpiry = expiryReceipt && Array.isArray(accounts) && accounts.length === 2;
+          const expected = readsMint ? [mintAccount] : readsExpiry
+            ? [SYSVAR_CLOCK_PUBKEY.toBase58(), expiryReceipt] : expectedAccounts;
           assert.deepEqual(accounts, expected);
           assert.deepEqual(options, { commitment: "finalized", encoding: "base64", minContextSlot: minimumSlot });
           const observation = await bank.getMultipleAccountsInfoAndContext(expected.map((key) => new PublicKey(key)));
@@ -346,8 +349,12 @@ const rehearsals = [
     title: "a compiled migration journals the exact signed relay before releasing the operator proof",
     handoff: true, pinnedReceiver: true, fencedWriter: true, signingAdmission: true,
   },
+  {
+    title: "a compiled admitted migration finalizes before staging and resumes without another relay",
+    handoff: true, pinnedReceiver: true, fencedWriter: true, signingAdmission: true, unstaged: true,
+  },
 ];
-for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmission = false } of rehearsals) test(
+for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmission = false, unstaged = false } of rehearsals) test(
   title,
   {
     timeout: 180_000,
@@ -562,14 +569,17 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
       return signature;
     });
     const unrelatedLamports = 1_000;
+    const stagedSignatures = async () => (await sourceDb.pool.query<{ signature: string }>(
+      "SELECT signature FROM source_migration_submission_attempts WHERE receipt_address=$1 ORDER BY signature",
+      [hold.receiptAddress],
+    )).rows.map(({ signature }) => signature);
     const [migrationSignature, migrationCu, unrelatedSignature] = await (async () => {
       try {
         let signature: string;
         if (handoff) {
-          await assert.rejects(
-            settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, 0, undefined, witnessRpc),
-            /record a signed migration transaction/i,
-          );
+          const settleUnrecorded = settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, 0, undefined, witnessRpc);
+          if (signingAdmission) assert.equal(await settleUnrecorded, null);
+          else await assert.rejects(settleUnrecorded, /record a signed migration transaction/i);
           const receiptPda = new PublicKey(hold.receiptAddress);
           const prefundLamports = await f.bank.getMinimumBalanceForRentExemption(0);
           assert.ok(prefundLamports > 0);
@@ -595,10 +605,7 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
           assert.notEqual(abandoned.signature, broadcast.signature);
           const stage = (bytes: Uint8Array) =>
             recordSourceMigrationSubmission(sourceDb, deployment, f.bank, command, target, bytes, receivingWriterDb);
-          const broadcastStaged = async () => (await sourceDb.pool.query(
-            "SELECT 1 FROM source_migration_submission_attempts WHERE receipt_address=$1 AND signature=$2",
-            [hold.receiptAddress, broadcast.signature],
-          )).rowCount === 1;
+          const broadcastStaged = async () => (await stagedSignatures()).includes(broadcast.signature);
           if (signingAdmission && receivingWriterDb && otherSuccessorDb) {
             const journal = (bytes: Uint8Array, receiver = receivingWriterDb, review = signingReview) =>
               recordSourceMigrationSigningAdmission(sourceDb, receiver, deployment, f.bank, command, target, review, bytes);
@@ -612,11 +619,13 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
             await assert.rejects(journal(signAttempt(2, changed).raw), /signed migration instruction differs/i);
             assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_signing_admissions")).rowCount, 0);
 
-            await expectMigrationCommitFault(sourceDb, "aborted", () => journal(broadcast.raw));
-            assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_signing_admissions")).rowCount, 0);
-            await expectMigrationCommitFault(sourceDb, "lost", () => journal(broadcast.raw));
-            assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_signing_admissions")).rowCount, 1);
-            assert.equal(await f.connection.getAccountInfo(operatorProof, "finalized"), null);
+            if (!unstaged) {
+              await expectMigrationCommitFault(sourceDb, "aborted", () => journal(broadcast.raw));
+              assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_signing_admissions")).rowCount, 0);
+              await expectMigrationCommitFault(sourceDb, "lost", () => journal(broadcast.raw));
+              assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_signing_admissions")).rowCount, 1);
+              assert.equal(await f.connection.getAccountInfo(operatorProof, "finalized"), null);
+            }
 
             const recorded = await journal(broadcast.raw);
             assert.equal(recorded.signature, broadcast.signature);
@@ -641,57 +650,68 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
             );
             assert.ok((await publishOperatorProof(publishingVault, recorded.message)).equals(operatorProof));
             await assert.rejects(stage(signAttempt(3).raw), /exact durable signing admission/i);
-            await expectMigrationCommitFault(sourceDb, "aborted", () => stage(broadcast.raw));
-            assert.equal(await broadcastStaged(), false);
+            if (!unstaged) {
+              await expectMigrationCommitFault(sourceDb, "aborted", () => stage(broadcast.raw));
+              assert.equal(await broadcastStaged(), false);
+            }
           }
-          const stagedDuringRead = await resumeSourceMigration(sourceDb, {
-            ...sourceRpc,
-            async getMultipleAccountsInfoAndContext(keys: PublicKey[]) {
-              assert.equal(keys.length, 2, "The hold initially has no submission attempts");
+          if (unstaged) {
+            assert.deepEqual(await stagedSignatures(), []);
+            const beforeReads = transactionReads.length;
+            assert.deepEqual(await resumeSourceMigration(sourceDb, sourceRpc, hold.receiptAddress, 0, witnessRpc), {
+              state: "reserved", hold, reason: "awaiting_submission",
+            });
+            assert.equal(transactionReads.length, beforeReads);
+            signature = await f.bank.sendRawTransaction(broadcast.raw);
+            assert.equal(signature, broadcast.signature);
+            await assert.rejects(stage(broadcast.raw), /receipt already exists/i);
+            assert.deepEqual(await stagedSignatures(), []);
+          } else {
+            const stagedDuringRead = await resumeSourceMigration(sourceDb, {
+              ...sourceRpc,
+              async getMultipleAccountsInfoAndContext(keys: PublicKey[]) {
+                assert.equal(keys.length, 2, "The hold initially has no submission attempts");
+                assert.equal(
+                  await recordSourceMigrationSubmission(
+                    sourceDb, deployment, f.bank, command, target, abandoned.raw, receivingWriterDb,
+                  ),
+                  abandoned.signature,
+                );
+                return f.bank.getMultipleAccountsInfoAndContext(keys);
+              },
+            }, hold.receiptAddress, 0, witnessRpc);
+            assert.ok(stagedDuringRead?.state === "reserved");
+            assert.equal(stagedDuringRead.reason, "awaiting_finality");
+            if (signingAdmission) {
+              await expectMigrationCommitFault(sourceDb, "lost", () => stage(broadcast.raw));
+              assert.equal(await broadcastStaged(), true);
+              await expectMigrationCommitFault(sourceDb, "aborted", () => stage(broadcast.raw));
+              assert.equal(await broadcastStaged(), true);
+            }
+            for (const attempt of [abandoned, broadcast, abandoned]) {
               assert.equal(
                 await recordSourceMigrationSubmission(
-                  sourceDb, deployment, f.bank, command, target, abandoned.raw, receivingWriterDb,
+                  sourceDb, deployment, f.bank, command, target, attempt.raw, receivingWriterDb,
                 ),
-                abandoned.signature,
+                attempt.signature,
               );
-              return f.bank.getMultipleAccountsInfoAndContext(keys);
-            },
-          }, hold.receiptAddress, 0, witnessRpc);
-          assert.ok(stagedDuringRead?.state === "reserved");
-          assert.equal(stagedDuringRead.reason, "awaiting_finality");
-          if (signingAdmission) {
-            await expectMigrationCommitFault(sourceDb, "lost", () => stage(broadcast.raw));
-            assert.equal(await broadcastStaged(), true);
-            await expectMigrationCommitFault(sourceDb, "aborted", () => stage(broadcast.raw));
-            assert.equal(await broadcastStaged(), true);
+            }
+            const expected = [abandoned.signature, broadcast.signature].sort();
+            assert.deepEqual(await stagedSignatures(), expected);
+            const clock = f.bank.svm.getClock();
+            assert.ok(clock.slot > BigInt(hold.observedAbsentSlot));
+            assert.ok(clock.unixTimestamp < BigInt(command.expiresAt));
+            const beforeReads = transactionReads.length;
+            const pending = await resumeSourceMigration(sourceDb, sourceRpc, hold.receiptAddress, 0, witnessRpc);
+            assert.ok(pending?.state === "reserved");
+            assert.equal(pending.reason, "awaiting_finality");
+            assert.deepEqual(pending.hold, hold);
+            assert.deepEqual(transactionReads.slice(beforeReads).sort(), expected);
+            if (receivingWriterDb)
+              await checkSourceMigrationReceivingReadiness(sourceDb, receivingWriterDb, deployment, command, target);
+            signature = await f.bank.sendRawTransaction(broadcast.raw);
+            assert.equal(signature, broadcast.signature);
           }
-          for (const attempt of [abandoned, broadcast, abandoned]) {
-            assert.equal(
-              await recordSourceMigrationSubmission(
-                sourceDb, deployment, f.bank, command, target, attempt.raw, receivingWriterDb,
-              ),
-              attempt.signature,
-            );
-          }
-          const { rows } = await sourceDb.pool.query<{ signature: string }>(
-            `SELECT signature FROM source_migration_submission_attempts
-             WHERE receipt_address=$1 ORDER BY signature`, [hold.receiptAddress],
-          );
-          const expected = [abandoned.signature, broadcast.signature].sort();
-          assert.deepEqual(rows.map(({ signature }) => signature), expected);
-          const clock = f.bank.svm.getClock();
-          assert.ok(clock.slot > BigInt(hold.observedAbsentSlot));
-          assert.ok(clock.unixTimestamp < BigInt(command.expiresAt));
-          const beforeReads = transactionReads.length;
-          const pending = await resumeSourceMigration(sourceDb, sourceRpc, hold.receiptAddress, 0, witnessRpc);
-          assert.ok(pending?.state === "reserved");
-          assert.equal(pending.reason, "awaiting_finality");
-          assert.deepEqual(pending.hold, hold);
-          assert.deepEqual(transactionReads.slice(beforeReads).sort(), expected);
-          if (receivingWriterDb)
-            await checkSourceMigrationReceivingReadiness(sourceDb, receivingWriterDb, deployment, command, target);
-          signature = await f.bank.sendRawTransaction(broadcast.raw);
-          assert.equal(signature, broadcast.signature);
           assert.equal(records.has(abandoned.signature), false);
         } else {
           signature = await migrate();
@@ -807,11 +827,33 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
       await assert.rejects(resumeSourceMigration(resumedSource, {
         ...sourceRpc,
         async getMultipleAccountsInfoAndContext(keys: PublicKey[]) {
-          assert.equal(keys.length, 3, "A missing receipt after finalized execution must not trigger expiry");
           const result = await f.bank.getMultipleAccountsInfoAndContext(keys);
+          if (unstaged && keys.length === 2) return result;
+          assert.equal(keys.length, 3, "A missing receipt after finalized execution must not trigger expiry");
           return { context: result.context, value: [null, ...result.value.slice(1)] };
         },
       }, hold.receiptAddress, receiptSlot, witnessRpc), /succeeded but its required receipt is missing/);
+      if (unstaged) {
+        const noArchive = async () => null;
+        const pending = await resumeSourceMigration(
+          resumedSource, { ...sourceRpc, getTransaction: noArchive }, hold.receiptAddress, receiptSlot,
+          { ...witnessRpc, getTransaction: noArchive },
+        );
+        assert.deepEqual(pending, { state: "reserved", hold, reason: "receipt_needs_verification" });
+        await assert.rejects(resumeSourceMigration(resumedSource, sourceRpc, hold.receiptAddress, receiptSlot, {
+          ...witnessRpc,
+          async getMultipleAccountsInfoAndContext(keys: PublicKey[]) {
+            const result = await f.bank.getMultipleAccountsInfoAndContext(keys);
+            if (keys.length === 2) return result;
+            assert.deepEqual(keys, [new PublicKey(hold.receiptAddress), ownerProof, operatorProof]);
+            return { context: result.context, value: [result.value[0]!, result.value[1]!, null] };
+          },
+        }), /finalized migration proof/i);
+        await expectMigrationCommitFault(resumedSource, "aborted", () =>
+          resumeSourceMigration(resumedSource, sourceRpc, hold.receiptAddress, receiptSlot, witnessRpc));
+        assert.deepEqual(await stagedSignatures(), []);
+        assert.equal(await readSettledSourceMigration(resumedSource, deployment, command, target), null);
+      }
     } else {
       await assert.rejects(
         settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, receiptSlot),
@@ -834,9 +876,10 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
         hold.receiptAddress, ownerProof.toBase58(), operatorProof.toBase58(),
       ];
       const witnessRecords = new Map<string, RecordedTransaction>();
+      const expiryReceipt = unstaged ? hold.receiptAddress : undefined;
       const [rpc, witness] = await Promise.all([
-        serveMigrationEvidence(t, f.bank, records, proofAccounts, receiptSlot),
-        serveMigrationEvidence(t, f.bank, witnessRecords, proofAccounts, receiptSlot),
+        serveMigrationEvidence(t, f.bank, records, proofAccounts, receiptSlot, undefined, expiryReceipt),
+        serveMigrationEvidence(t, f.bank, witnessRecords, proofAccounts, receiptSlot, undefined, expiryReceipt),
       ]);
       const resume = (receipt = hold.receiptAddress, databaseUrl = DATABASE) => runChild(process.execPath, [
         recoveryCli, "--schema", sourceDb.schema, "--receipt", receipt,
@@ -859,6 +902,7 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
       assert.ok(witness.requests.includes("getTransaction"));
       assert.equal(await readSettledSourceMigration(resumedSource, deployment, command, target), null);
       assert.deepEqual(await sourceLedger.balance(f.policy, SOL_ASSET), { privateAtoms: "3000000", reservedAtoms: amount });
+      if (unstaged) assert.deepEqual(await stagedSignatures(), []);
       rpc.requests.length = 0;
       witness.requests.length = 0;
       witnessRecords.set(migrationSignature, migration);
@@ -870,8 +914,9 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmiss
       assert.equal(initial.stderr, "");
       for (const provider of [rpc, witness]) {
         assert.ok(provider.requests.includes("getTransaction"));
-        assert.equal(provider.requests.filter((method) => method === "getMultipleAccounts").length, 1);
+        assert.equal(provider.requests.filter((method) => method === "getMultipleAccounts").length, unstaged ? 2 : 1);
       }
+      if (unstaged) assert.deepEqual(await stagedSignatures(), [migrationSignature]);
       const settlementRequests = [rpc.requests.slice(), witness.requests.slice()];
       const replay = await resume();
       assert.deepEqual(JSON.parse(replay.stdout), expected);

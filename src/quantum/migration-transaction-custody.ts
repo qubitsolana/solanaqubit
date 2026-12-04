@@ -53,6 +53,13 @@ export type MigrationTransactionCustody = {
   successor: PoolDelta;
 };
 
+export type MigrationTransactionAdmission = {
+  wireHash: string;
+  ownerProof: string;
+  operatorProof: string;
+  finalizedSlot: number;
+};
+
 function requireSignature(signature: string): void {
   if (typeof signature !== "string" || signature.length > 88 || decode58(signature).length !== 64)
     throw new Error("Invalid finalized migration transaction signature.");
@@ -305,10 +312,15 @@ export async function verifyMigrationSubmission(
 /** Check evidence from a trusted finalized rehearsal RPC for a single migration transaction. */
 export async function verifyFinalizedMigrationTransaction(
   connection: MigrationTransactionRpc,
-  input: Plan & { signature: string; minContextSlot?: number; requireReceiptAfterExecution?: boolean },
+  input: Plan & {
+    signature: string;
+    minContextSlot?: number;
+    requireReceiptAfterExecution?: boolean;
+    admission?: MigrationTransactionAdmission;
+  },
 ): Promise<MigrationTransactionCustody | null> {
   const plan = structuredClone(input);
-  const { deployment, command, target, signature, observedAbsentSlot, minContextSlot = 0 } = plan;
+  const { deployment, command, target, signature, observedAbsentSlot, minContextSlot = 0, admission } = plan;
   requireSignature(signature);
   finalizedSlot(observedAbsentSlot);
   finalizedSlot(minContextSlot);
@@ -326,10 +338,19 @@ export async function verifyFinalizedMigrationTransaction(
     throw new Error("The identified migration transaction is stale, failed, or does not match the requested signature.");
 
   verifyTransactionWallets(message, signatures);
+  if (admission) {
+    finalizedSlot(admission.finalizedSlot);
+    const wire = new VersionedTransaction(message, signatures.map((value) => decode58(value))).serialize();
+    if (slot < admission.finalizedSlot || message.addressTableLookups.length || signatures.length !== 1 ||
+        migrationSubmissionHash(wire) !== admission.wireHash)
+      throw new Error("The finalized transaction differs from its durable migration admission.");
+  }
   if (meta.err === undefined) throw new Error("Missing finalized migration transaction status.");
   if (meta.err !== null) throw new FinalizedMigrationAttemptFailed();
   const { keys, keyAt, migrationIndex, indices, ownerProof, operatorProof } =
     reviewedMigrationMessage(message, meta.loadedAddresses, custody, command, target);
+  if (admission && (ownerProof.toBase58() !== admission.ownerProof || operatorProof.toBase58() !== admission.operatorProof))
+    throw new Error("The finalized proof accounts differ from the durable migration admission.");
   if (meta.preBalances.length !== keys.length || meta.postBalances.length !== keys.length)
     throw new Error("Migration transaction account metadata does not match its account list.");
 
