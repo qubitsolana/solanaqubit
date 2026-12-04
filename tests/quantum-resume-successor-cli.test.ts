@@ -43,6 +43,7 @@ test("successor recovery command help needs no database, review file or RPC", ()
   assert.equal(result.status, 0);
   assert.match(result.stdout, /--source-schema .*--successor-schema .*--receipt .*--review-file/);
   assert.match(result.stdout, /--fenced-receiver/);
+  assert.match(result.stdout, /--confirmed-rollback/);
   assert.match(result.stdout, /awaiting_source.*awaiting_successor.*credited/);
   assert.equal(result.stderr, "");
 });
@@ -56,6 +57,7 @@ test("successor recovery rejects malformed or duplicate options before loading a
     [[...args, "--review-file", "ignored", "--min-context-slot", "9007199254740992"], /safe integer/],
     [[...args, "--receipt", receipt], /each successor recovery option once/],
     [[...args, "--pinned-receiver", "--fenced-receiver"], /Choose either --pinned-receiver or --fenced-receiver/],
+    [[...args, "--confirmed-rollback"], /Use --confirmed-rollback with --fenced-receiver/],
     [[...args, "--token=private-argument"], /documented successor recovery options/],
   ] as const) {
     const result = run([...argv]);

@@ -162,3 +162,57 @@ export async function claimSuccessorCreditPermit(
   if (!id) throw new Error("The source migration has no committed corroborated debit for this successor credit permit.");
   return { id, created: false };
 }
+
+async function lockCreditAttempt(tx: Tx, permitId: string): Promise<void> {
+  await tx.query("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1,0))", [
+    `qubit-successor-credit-attempt:${permitId}`,
+  ]);
+}
+
+async function latestCreditAttempt(tx: Tx, permitId: string) {
+  const { rows: [attempt] } = await tx.query<{ id: string; number: string; rolled_back: boolean }>(
+    `SELECT a.attempt_id AS id,a.attempt_number AS number,(r.attempt_id IS NOT NULL) AS rolled_back
+       FROM source_migration_successor_credit_attempts a
+       LEFT JOIN source_migration_successor_credit_rollbacks r USING (attempt_id)
+      WHERE a.permit_id=$1 ORDER BY a.attempt_number DESC LIMIT 1`,
+    [permitId],
+  );
+  return attempt;
+}
+
+export async function canRetrySuccessorCredit(tx: Tx, permitId: string): Promise<boolean> {
+  return (await latestCreditAttempt(tx, permitId))?.rolled_back === true;
+}
+
+/** Give only one caller permission to use a new attempt under the same receipt permit. */
+export async function beginSuccessorCreditAttempt(
+  tx: Tx,
+  permit: { id: string; created: boolean },
+): Promise<string | undefined> {
+  await lockCreditAttempt(tx, permit.id);
+  const last = await latestCreditAttempt(tx, permit.id);
+  if (last ? !last.rolled_back : !permit.created) return undefined;
+  const { rows: [next] } = await tx.query<{ attempt_id: string }>(
+    `INSERT INTO source_migration_successor_credit_attempts (permit_id,attempt_number)
+     VALUES($1,$2) ON CONFLICT (permit_id,attempt_number) DO NOTHING RETURNING attempt_id`,
+    [permit.id, (BigInt(last?.number ?? "0") + 1n).toString()],
+  );
+  return next?.attempt_id;
+}
+
+export async function recordSuccessorCreditRollback(
+  tx: Tx,
+  permitId: string,
+  attemptId: string,
+): Promise<void> {
+  await requireDurableSuccessorCommit(tx);
+  await lockCreditAttempt(tx, permitId);
+  const active = await latestCreditAttempt(tx, permitId);
+  if (active?.id !== attemptId)
+    throw new Error("The successor credit attempt has been superseded or is unknown.");
+  await tx.query(
+    `INSERT INTO source_migration_successor_credit_rollbacks (attempt_id)
+     VALUES($1) ON CONFLICT (attempt_id) DO NOTHING`,
+    [attemptId],
+  );
+}

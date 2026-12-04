@@ -140,13 +140,18 @@ export class Database {
       }
     });
   }
-  async atomic<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
+  async atomic<T>(
+    work: (tx: Tx) => Promise<T>,
+    options?: { onConfirmedPreCommitRollback(tx: Tx): void },
+  ): Promise<T> {
     const lock = this.advisoryLockSignal;
     for (let attempt = 0; ; attempt++) {
       lock?.throwIfAborted();
       const tx = await this.pool.connect();
       let disconnected = false;
       let reusable = true;
+      let transactionStarted = false;
+      let commitAttempted = false;
       const onDisconnect = () => {
         if (disconnected) return;
         disconnected = true;
@@ -161,21 +166,30 @@ export class Database {
       tx.on("end", onDisconnect);
       try {
         assertConnected();
-        await tx.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+        const begin = await tx.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+        transactionStarted = begin.command === "BEGIN";
         assertConnected();
         const result = await work(tx);
         assertConnected();
+        commitAttempted = true;
         await tx.query("COMMIT");
         return result;
       } catch (error) {
+        let rollbackConfirmed = false;
         if (!disconnected) {
           try {
-            await tx.query("ROLLBACK");
+            const rollback = await tx.query("ROLLBACK");
+            rollbackConfirmed = rollback.command === "ROLLBACK";
           } catch {
             reusable = false;
           }
         }
         assertConnected();
+        if (options) {
+          if (transactionStarted && !commitAttempted && rollbackConfirmed)
+            options.onConfirmedPreCommitRollback(tx);
+          throw error;
+        }
         const code = (error as { code?: string }).code;
         if (!reusable || attempt >= 7 || (code !== "40001" && code !== "40P01"))
           throw error;

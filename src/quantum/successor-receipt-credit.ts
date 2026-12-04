@@ -56,6 +56,12 @@ type ReviewedCreditPlan = {
   rotation?: Omit<SlhOperatorRotationContinuation, "recovery">;
 };
 
+type WriterAuthorization = {
+  writer: SuccessorWriter;
+  permitId: string;
+  recordRollback?: () => Promise<void>;
+};
+
 type ResumedSuccessorCredit =
   | { state: "not_found" | "awaiting_source" | "source_expired" | "awaiting_successor" }
   | { state: "credited"; credit: SuccessorReceiptCredit };
@@ -139,7 +145,7 @@ async function persistCredit(
   slot: number,
   corroboration?: {
     sourceDebitSlot: number; corroboratedSlot: number; bindingEvidenceHash: string; successorLedgerId?: string;
-    writerAuthorization?: { writer: SuccessorWriter; permitId: string };
+    writerAuthorization?: WriterAuthorization;
   },
 ): Promise<SuccessorReceiptCredit> {
   const { receipt, receiptIdentity, operationId, evidenceHash, successorPolicy } = credit;
@@ -148,6 +154,8 @@ async function persistCredit(
   const authorization = corroboration?.writerAuthorization;
   if (db.migrationVersions.includes(20) !== (authorization !== undefined))
     throw new Error("A source credit authorization is required for successor rehearsal schema version 20.");
+  let verifiedWriterConnection: Tx | undefined;
+  let rollbackConfirmed = false;
   return db.atomic(async (tx) => {
     await assertIsolated(tx, db);
     await assertPinned(tx, binding);
@@ -155,6 +163,7 @@ async function persistCredit(
     if (authorization) {
       await assertLocalWriter(tx, authorization.writer);
       await requireDurableSuccessorCommit(tx);
+      verifiedWriterConnection = tx;
     }
     // Claim first so concurrent observations compete on the stable receipt
     // identity. The deferred FK and DB transaction tie the claim to credit.
@@ -189,6 +198,13 @@ async function persistCredit(
     const existing = await readCredit(tx, credit, authorization?.permitId);
     if (!existing) throw new Error("The successor receipt claim is missing.");
     return existing;
+  }, authorization?.recordRollback ? {
+    onConfirmedPreCommitRollback(tx) {
+      rollbackConfirmed = verifiedWriterConnection === tx;
+    },
+  } : undefined).catch(async (error: unknown) => {
+    if (rollbackConfirmed) await authorization?.recordRollback?.();
+    throw error;
   });
 }
 
@@ -293,7 +309,11 @@ async function creditCommittedSuccessor(
       const prior = await sourceSuccessorCreditPermit(
         sourceDb, pinned.deployment, writer, debit.receiptAddress, credit.evidenceHash, false,
       );
-      if (prior) return reconcileAuthorizedCredit(prior.id);
+      if (prior) {
+        if (!prior.retryable) return reconcileAuthorizedCredit(prior.id);
+        const recorded = await readRecorded(prior.id);
+        if (recorded) return recorded;
+      }
     } else {
       const recorded = await readRecorded();
       if (recorded) return recorded;
@@ -333,7 +353,7 @@ async function creditCommittedSuccessor(
       !isDeepStrictEqual(primary.receiptEvidence, secondary.receiptEvidence))
     throw new Error("The RPCs disagree on finalized successor evidence.");
   const slot = Math.min(primary.finalizedSlot, secondary.finalizedSlot);
-  let writerAuthorization: { writer: SuccessorWriter; permitId: string } | undefined;
+  let writerAuthorization: WriterAuthorization | undefined;
   if (writer) {
     const readyWriter = await checkSourceMigrationReceivingReadiness(
       sourceDb, successorDb, pinned.deployment, pinned.command, pinned.target,
@@ -349,7 +369,7 @@ async function creditCommittedSuccessor(
     );
     if (!permit) throw new Error("The source credit authorization was not confirmed.");
     if (!permit.created) return reconcileAuthorizedCredit(permit.id);
-    writerAuthorization = { writer, permitId: permit.id };
+    writerAuthorization = { writer, permitId: permit.id, recordRollback: permit.recordConfirmedRollback };
   }
   return persistCredit(successorDb, binding, credit, slot, {
     sourceDebitSlot: corroboratedSlot!,
