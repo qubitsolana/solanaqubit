@@ -1,8 +1,8 @@
 const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-export function decode58(value: string): Buffer {
+export function decode58(value: string, maxEncodedLength = 180): Buffer {
   if (
     !value ||
-    value.length > 180 ||
+    value.length > maxEncodedLength ||
     [...value].some((x) => !alphabet.includes(x))
   )
     throw new Error("Invalid base58");
