@@ -34,6 +34,45 @@ test("a finalized deposit credits exactly once; receipt reuse cannot increase li
     1,
   );
 });
+
+test("a successful ledger write fences a concurrent freeze until its credit commits", async (t) => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const owner = f.alice.publicKey.toBase58();
+  const receipt = "migration-freeze-receipt";
+  const command = {
+    id: `deposit:${receipt}`,
+    owner,
+    recipient: owner,
+    mint: f.mint,
+    amount: "10",
+  };
+  const writer = await f.db.pool.connect();
+  try {
+    await writer.query("BEGIN");
+    await f.ledger.deposit(command, receipt, writer);
+    await assert.rejects(
+      f.db.pool.query(
+        "SELECT mode FROM deployment_state WHERE singleton FOR UPDATE NOWAIT",
+      ),
+      { code: "55P03" },
+    );
+    await writer.query("COMMIT");
+  } catch (error) {
+    await writer.query("ROLLBACK");
+    throw error;
+  } finally {
+    writer.release();
+  }
+  await f.db.pool.query("UPDATE deployment_state SET mode='frozen'");
+  assert.equal((await f.ledger.balance(owner, f.mint)).privateAtoms, "10");
+  assert.equal((await f.ledger.deposit(command, receipt)).status, "credited");
+  await assert.rejects(
+    f.ledger.deposit({ ...command, id: "deposit:post-freeze" }, "post-freeze"),
+    { code: "frozen" },
+  );
+});
+
 test("concurrent sends cannot overspend; a recipient needs no existing login", async (t) => {
   const f = await fixture();
   t.after(() => f.close());

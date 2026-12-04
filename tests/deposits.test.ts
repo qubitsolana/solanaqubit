@@ -1,8 +1,34 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DepositObserver } from "../src/deposits.js";
+import { DepositObserver, assertNoUnresolvedDeposits } from "../src/deposits.js";
 import { Fault } from "../src/domain.js";
 import { fixture } from "./support.js";
+
+test("migration refuses submitted deposits until their verified receipts are credited", async (t) => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const owner = f.alice.publicKey.toBase58();
+  for (const state of ["submitted", "failed", "expired"])
+    await f.db.pool.query(
+      "INSERT INTO pending_deposits(receipt,owner,mint,amount,signature,state) VALUES($1,$2,$3,'10',$1,$1)",
+      [state, owner, f.mint],
+    );
+  await assert.rejects(f.db.atomic(assertNoUnresolvedDeposits), {
+    code: "pending_deposits",
+  });
+  await f.ledger.deposit(
+    {
+      id: "deposit:submitted",
+      owner,
+      recipient: owner,
+      mint: f.mint,
+      amount: "10",
+    },
+    "submitted",
+  );
+  await f.db.atomic(assertNoUnresolvedDeposits);
+  assert.equal((await f.ledger.balance(owner, f.mint)).privateAtoms, "10");
+});
 
 test("failed and expired public deposits show a reason without creating private credit", async (t) => {
   const f = await fixture();

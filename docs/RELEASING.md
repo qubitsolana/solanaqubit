@@ -39,6 +39,16 @@ When a protected operation detects that its lock session disconnected, it cancel
 
 A lost transaction connection is discarded and its result is reported as unresolved. Retried enrollment and recovery plans must verify the finalized wallet, key record and epoch before completing bookkeeping and clearing the stored allocation key.
 
+## Rehearse an ordinary payment ledger migration
+
+Use separate, disposable source and receiving schemas with `PAYMENT_MIGRATION_VERSIONS` from `src/migration.ts`. The ordinary and protected runtimes keep their existing schema versions. Migration 016 creates a ledger identity and records the sealed export and accepted approval.
+
+1. Review the receiving vault's finalized genesis, program, vault configuration and immutable release digest. Register its complete mint and decimal list. Read the receiver identity with `readMigrationReceiver` against that independent review.
+2. Stop source transaction admission and pause new deposits at the vault. Record the finalized pause slot and reconcile receipts against a finalized scan at or after that slot. Resolve signed submissions, payouts and reservations before freezing the source. The database fence and its pending-deposit records cover app submissions. The ordinary observer does not pin its scan to the pause slot, so chain reconciliation requires separate evidence.
+3. Freeze the source and use `exportFrozen` with the reviewed receiver. The export seals the source ledger in frozen mode and pins the checkpoint to the first receiver selected. Review the checkpoint and the asset liabilities, then sign `snapshotMessage(snapshot)` with the approved operator. Previously signed v1 snapshots can still be inspected. An import requires a fresh v2 approval for its named receiver.
+4. Supply the independently reviewed source checkpoint, receiver and approver to `importApproved`. Read finalized custody from the reviewed receiving vault for every approved mint, including assets with zero liabilities. The import records one approval and its balances atomically and leaves the receiver frozen.
+5. Review backing and writer isolation separately before activation. A restored copy carries the original ledger identity. Fence the original and any other copy before a restore can serve writes. The live legacy service needs its own drain, export and custody reconciliation before this procedure can be used for a production cutover.
+
 ## Local verification
 
 Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.

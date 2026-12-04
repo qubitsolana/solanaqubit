@@ -7,7 +7,7 @@ import { randomBytes } from "node:crypto";
 import { PublicKey, Transaction } from "@solana/web3.js";
 import { Authentication } from "./auth.js";
 import { Database } from "./database.js";
-import { Ledger } from "./ledger.js";
+import { Ledger, lockLedgerMode } from "./ledger.js";
 import { Intents } from "./intents.js";
 import { Fault, wallet } from "./domain.js";
 import { WindowLimiter } from "./rate-limit.js";
@@ -78,12 +78,18 @@ export function createApplication(options: ServerOptions) {
     return pendingSlot;
   }
 
+  function acceptsPaymentWrites(state: string | undefined) {
+    return (
+      state === "serving" ||
+      (state === "isolated" && options.network === "localnet")
+    );
+  }
   async function writesAllowed() {
     const state = (
       await db.pool.query("SELECT mode FROM deployment_state WHERE singleton")
     ).rows[0]?.mode;
-    if (options.network === "localnet" && state === "isolated") return true;
-    if (state !== "serving") return false;
+    if (!acceptsPaymentWrites(state)) return false;
+    if (state === "isolated") return true;
     const checks = await db.pool.query(
       "SELECT component FROM runtime_health WHERE healthy AND checked_at>now()-interval '30 seconds' AND component IN ('observer','settlement','reconciliation')",
     );
@@ -358,6 +364,12 @@ export function createApplication(options: ServerOptions) {
           const receipt = vault.depositAddress(session.owner, nonce).toBase58(),
             signature = encode58(transaction.signature!);
           await db.atomic(async (tx) => {
+            if (!acceptsPaymentWrites(await lockLedgerMode(tx)))
+              throw new Fault(
+                "isolated",
+                "This backend is not enabled for production writes.",
+                503,
+              );
             await tx.query(
               "INSERT INTO pending_deposits(receipt,owner,mint,amount,signature,blockhash) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
               [
@@ -378,11 +390,14 @@ export function createApplication(options: ServerOptions) {
             if (
               recorded.owner !== session.owner ||
               recorded.mint !== mint ||
-              recorded.amount !== atoms
+              recorded.amount !== atoms ||
+              recorded.signature !== signature ||
+              (recorded.blockhash !== null &&
+                recorded.blockhash !== transaction.recentBlockhash)
             )
               throw new Fault(
                 "deposit_conflict",
-                "The receipt has already been used for another deposit.",
+                "The receipt is already bound to another signed deposit. Review a new deposit.",
                 409,
               );
           });

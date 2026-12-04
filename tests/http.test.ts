@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { createApplication } from "../src/server.js";
 import { Intents } from "../src/intents.js";
-import { VaultClient } from "../src/vault.js";
-import { Connection, Keypair } from "@solana/web3.js";
+import { VaultClient, encode58 } from "../src/vault.js";
+import { Connection, Keypair, Transaction } from "@solana/web3.js";
 import { fixture, signed } from "./support.js";
 
 test("HTTP wallet flow preserves ownership boundaries and ignores fabricated activity", async (t) => {
@@ -217,6 +217,105 @@ test("HTTP wallet flow preserves ownership boundaries and ignores fabricated act
     assert.deepEqual(
       payerActivity.body.operations.find((row: { id: string }) => row.id === released.id),
       released,
+    );
+  });
+
+  function signDeposit(nonce: Buffer) {
+    const transaction = new Transaction({
+      feePayer: f.alice.publicKey,
+      recentBlockhash: Keypair.generate().publicKey.toBase58(),
+    }).add(vault.depositInstruction(owner, f.mint, "5", nonce));
+    transaction.sign(f.alice);
+    return transaction.serialize().toString("base64");
+  }
+
+  await t.test("deposit submission replays the recorded transaction and rejects a replacement wire", async (t) => {
+    const broadcast = t.mock.method(vault, "broadcast", async (wire: string) =>
+      encode58(Transaction.from(Buffer.from(wire, "base64")).signature!),
+    );
+    const nonce = Buffer.alloc(32, 1);
+    const transaction = signDeposit(nonce);
+    const admission = await request(
+      "/v2/deposits/submit",
+      { transaction },
+      payerToken,
+    );
+    assert.equal(admission.status, 200);
+    assert.deepEqual(
+      await request("/v2/deposits/submit", { transaction }, payerToken),
+      admission,
+    );
+    await f.db.pool.query(
+      "UPDATE pending_deposits SET state='expired' WHERE receipt=$1",
+      [admission.body.receipt],
+    );
+    const replacement = await request(
+      "/v2/deposits/submit",
+      { transaction: signDeposit(nonce) },
+      payerToken,
+    );
+    assert.equal(replacement.status, 409);
+    assert.equal(replacement.body.code, "deposit_conflict");
+    assert.equal(broadcast.mock.callCount(), 2);
+    const recorded = await f.db.pool.query(
+      "SELECT state,signature FROM pending_deposits WHERE receipt=$1",
+      [admission.body.receipt],
+    );
+    assert.deepEqual(recorded.rows[0], {
+      state: "expired",
+      signature: admission.body.signature,
+    });
+  });
+
+  await t.test("deposit admission cannot pass a freeze that commits after HTTP approval", async (t) => {
+    const nonce = Buffer.alloc(32, 2);
+    const transaction = signDeposit(nonce);
+    const receipt = vault.depositAddress(owner, nonce).toBase58();
+    let reachedValidation!: () => void;
+    const validating = new Promise<void>((resolve) => {
+      reachedValidation = resolve;
+    });
+    const originalInstruction = vault.depositInstruction.bind(vault);
+    t.mock.method(
+      vault,
+      "depositInstruction",
+      (...args: Parameters<typeof originalInstruction>) => {
+        reachedValidation();
+        return originalInstruction(...args);
+      },
+    );
+    const broadcast = t.mock.method(vault, "broadcast", async (wire: string) =>
+      encode58(Transaction.from(Buffer.from(wire, "base64")).signature!),
+    );
+    const freezer = await f.db.pool.connect();
+    let submitted: ReturnType<typeof request> | undefined;
+    try {
+      await freezer.query("BEGIN");
+      await freezer.query("UPDATE deployment_state SET mode='frozen'");
+      submitted = request("/v2/deposits/submit", { transaction }, payerToken);
+      await Promise.race([
+        validating,
+        submitted.then(() => assert.fail("The deposit did not reach validation")),
+      ]);
+      await freezer.query("COMMIT");
+    } catch (error) {
+      await freezer.query("ROLLBACK");
+      throw error;
+    } finally {
+      freezer.release();
+    }
+    const result = await submitted;
+    assert.equal(result.status, 503);
+    assert.equal(result.body.code, "isolated");
+    assert.equal(broadcast.mock.callCount(), 0);
+    assert.equal(
+      (
+        await f.db.pool.query(
+          "SELECT 1 FROM pending_deposits WHERE receipt=$1",
+          [receipt],
+        )
+      ).rowCount,
+      0,
     );
   });
 });
