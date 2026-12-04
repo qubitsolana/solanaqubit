@@ -26,6 +26,7 @@ type Binding = [string, string, string, string, string];
 const SYSVAR_OWNER = new PublicKey("Sysvar1111111111111111111111111111111111111");
 export const SOURCE_MIGRATION_RESUME_VERSIONS = [1, 2, 6, 7, 8, 9, 10, 11] as const;
 export const SOURCE_MIGRATION_CORROBORATION_VERSIONS = [...SOURCE_MIGRATION_RESUME_VERSIONS, 12] as const;
+export const SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS = [...SOURCE_MIGRATION_CORROBORATION_VERSIONS, 14] as const;
 
 export type SourceMigrationHold = {
   receiptAddress: string;
@@ -41,6 +42,7 @@ type SettledSourceMigration = SourceMigrationHold & { finalizedSlot: number };
 export type SettledSourceMigrationEvidence = {
   debit: SettledSourceMigration;
   corroboratedSlot: number | null;
+  successorLedgerId?: string;
 };
 
 export type SourceMigrationExpiry = {
@@ -77,7 +79,8 @@ function requireRehearsalSchema(db: Database): void {
   const versions = db.migrationVersions.join(",");
   if (!/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(db.schema) ||
       !["1,2,6", "1,2,6,7", "1,2,6,7,8", "1,2,6,7,8,9", "1,2,6,7,8,9,10",
-        SOURCE_MIGRATION_RESUME_VERSIONS.join(","), SOURCE_MIGRATION_CORROBORATION_VERSIONS.join(",")].includes(versions)) {
+        SOURCE_MIGRATION_RESUME_VERSIONS.join(","), SOURCE_MIGRATION_CORROBORATION_VERSIONS.join(","),
+        SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS.join(",")].includes(versions)) {
     throw new Error("Source migration requires a dedicated rehearsal ledger.");
   }
 }
@@ -191,7 +194,7 @@ async function assertIsolated(tx: Tx, db: Database): Promise<void> {
     throw new Error("Source migration rehearsal schema versions do not match the database.");
 }
 
-async function assertPinned(tx: Tx, db: Database, binding: Binding): Promise<void> {
+async function assertPinned(tx: Tx, db: Database, binding: Binding): Promise<string | undefined> {
   await assertIsolated(tx, db);
   const valid = await tx.query(
     `SELECT 1 FROM source_migration_binding WHERE singleton
@@ -199,6 +202,13 @@ async function assertPinned(tx: Tx, db: Database, binding: Binding): Promise<voi
        = ($1, $2, $3, $4, $5)`, binding,
   );
   if (!valid.rowCount) throw new Error("The rehearsal ledger is not pinned to this migration.");
+  if (db.migrationVersions.includes(14)) {
+    const { rows: [pin] } = await tx.query<{ ledger_id: string }>(
+      "SELECT ledger_id FROM source_migration_successor_ledger WHERE singleton",
+    );
+    if (!pin) throw new Error("The source migration requires a pinned receiving ledger.");
+    return pin.ledger_id;
+  }
 }
 
 async function storedHold(tx: Tx, db: Database, plan: Plan): Promise<StoredHold | null> {
@@ -316,12 +326,19 @@ function assertExpiryObservation(prior: SourceMigrationExpiry, slot: number, tim
   }
 }
 
-/** Bind a local test schema. Version 9 requires transaction custody for new debits. */
+/** Bind the source deployment and, on version 14, the reviewed receiving ledger. */
 export async function pinSourceMigrationRehearsal(
   db: Database,
   config: SuccessorReceiptRehearsal,
+  successorLedgerId?: string,
 ): Promise<void> {
   const binding = bindingFor(db, config);
+  if (db.migrationVersions.includes(14)) {
+    if (!successorLedgerId || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(successorLedgerId))
+      throw new Error("The source migration requires a valid pinned receiving ledger ID.");
+  } else if (successorLedgerId !== undefined) {
+    throw new Error("Receiving-ledger pinning requires source rehearsal schema version 14.");
+  }
   await db.atomic(async (tx) => {
     await assertIsolated(tx, db);
     await tx.query(
@@ -329,7 +346,14 @@ export async function pinSourceMigrationRehearsal(
         (genesis_hash, source_program_id, source_config_id, successor_program_id, successor_config_id)
        VALUES ($1, $2, $3, $4, $5) ON CONFLICT (singleton) DO NOTHING`, binding,
     );
-    await assertPinned(tx, db, binding);
+    if (successorLedgerId) {
+      await tx.query(
+        "INSERT INTO source_migration_successor_ledger (ledger_id) VALUES ($1) ON CONFLICT (singleton) DO NOTHING",
+        [successorLedgerId],
+      );
+    }
+    if ((await assertPinned(tx, db, binding)) !== successorLedgerId)
+      throw new Error("The source migration is pinned to a different receiving ledger.");
   });
 }
 
@@ -370,7 +394,7 @@ export async function reserveSourceMigration(
   }, plan.source, plan.command, plan.target);
 
   return db.atomic(async (tx) => {
-    await assertPinned(tx, db, binding);
+    const successorLedgerId = await assertPinned(tx, db, binding);
     const existing = await storedHold(tx, db, plan);
     if (existing) return resume(existing);
     if (receipt) throw new Error("A finalized migration already exists without a source hold.");
@@ -391,9 +415,11 @@ export async function reserveSourceMigration(
       if (!baseline) throw new Error("A stored plan requires a verified custody baseline.");
       await tx.query(
         `INSERT INTO source_migration_holds
-          (receipt_address, plan_hash, policy, asset, amount, observed_absent_slot, custody_baseline, reviewed_command, reviewed_target)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-        [...params, baseline, plan.commandBytes, encodeMigrationTarget(plan.target)],
+          (receipt_address, plan_hash, policy, asset, amount, observed_absent_slot, custody_baseline, reviewed_command, reviewed_target
+           ${successorLedgerId ? ", successor_ledger_id" : ""})
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9${successorLedgerId ? ", $10" : ""})`,
+        [...params, baseline, plan.commandBytes, encodeMigrationTarget(plan.target),
+          ...(successorLedgerId ? [successorLedgerId] : [])],
       );
     } else {
       await tx.query(
@@ -608,14 +634,15 @@ export async function readSettledSourceMigrationEvidence(
   const binding = bindingFor(db, config);
   const plan = migrationPlan(binding, command, target);
   return db.atomic(async (tx) => {
-    await assertPinned(tx, db, binding);
+    const successorLedgerId = await assertPinned(tx, db, binding);
     const record = await storedHold(tx, db, plan);
-    return record && debitEvidence(tx, db, plan, record);
+    return record && debitEvidence(tx, db, plan, record, successorLedgerId);
   });
 }
 
 async function debitEvidence(
   tx: Tx, db: Database, plan: Plan, record: StoredHold,
+  successorLedgerId?: string,
 ): Promise<SettledSourceMigrationEvidence | null> {
   const hold = unexpiredHold(record);
   if (hold.finalizedSlot === null) return null;
@@ -634,7 +661,10 @@ async function debitEvidence(
         throw new Error("The stored migration debit has an invalid corroborated slot.");
     }
   }
-  return { debit: { ...hold, finalizedSlot: hold.finalizedSlot }, corroboratedSlot };
+  return {
+    debit: { ...hold, finalizedSlot: hold.finalizedSlot }, corroboratedSlot,
+    ...(successorLedgerId === undefined ? {} : { successorLedgerId }),
+  };
 }
 
 async function observeMigrationExpiry(
@@ -758,7 +788,7 @@ async function loadStoredPlan(
   tx: Tx,
   db: Database,
   receiptAddress: string,
-): Promise<{ plan: Plan; binding: Binding; hold: StoredHold } | null> {
+): Promise<{ plan: Plan; binding: Binding; hold: StoredHold; successorLedgerId?: string } | null> {
   await assertIsolated(tx, db);
   const { rows: [row] } = await tx.query<{
     reviewed_command: Buffer | null;
@@ -787,7 +817,10 @@ async function loadStoredPlan(
   const plan = migrationPlan(binding, decodeCommand(row.reviewed_command), decodeMigrationTarget(row.reviewed_target));
   if (plan.receiptAddress !== receiptAddress)
     throw new Error("The stored plan does not match this migration receipt address.");
-  return { plan, binding, hold: await requireHold(tx, db, binding, plan) };
+  const successorLedgerId = await assertPinned(tx, db, binding);
+  const hold = await storedHold(tx, db, plan);
+  if (!hold) throw new Error("A source hold is required before migration resolution.");
+  return { plan, binding, hold, successorLedgerId };
 }
 
 type SourceMigrationHandoff =
@@ -810,7 +843,7 @@ export async function readSourceMigrationHandoff(db: Database, receiptAddress: s
   return db.atomic(async (tx) => {
     const loaded = await loadStoredPlan(tx, db, receiptAddress);
     if (!loaded) return null;
-    const { plan, hold } = loaded;
+    const { plan, hold, successorLedgerId } = loaded;
     if (hold.expiry) {
       await recordedResolution(tx, hold, plan);
       return { state: "expired" };
@@ -819,7 +852,7 @@ export async function readSourceMigrationHandoff(db: Database, receiptAddress: s
       requireCustodyBaseline(hold, plan);
       return { state: "reserved" };
     }
-    const evidence = await debitEvidence(tx, db, plan, hold);
+    const evidence = await debitEvidence(tx, db, plan, hold, successorLedgerId);
     if (!evidence) throw new Error("The source migration has no committed debit.");
     return { state: "debited", deployment: plan.deployment, command: plan.command, target: plan.target, evidence };
   });

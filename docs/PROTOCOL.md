@@ -130,6 +130,16 @@ The review file uses version `1` and the suite `ml-dsa-44` or `slh-dsa-sha2-128s
 
 The command reads the source ledger and submits no transactions. A provider error or conflicting evidence exits with an error and leaves the receiving balance unchanged. An older source debit with no recorded witness cannot create a fresh credit under schema 13. Receipt uniqueness is scoped to the existing pinned successor ledger. Keep using that ledger for recovery.
 
+### Pin the receiving ledger before the first hold
+
+For a fresh isolated rehearsal, pair `SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS` (source version 14) with `SUCCESSOR_PINNED_LEDGER_VERSIONS` (receiver version 15). The receiver generates a persistent ledger ID. After pinning its deployment with `pinSuccessorReceiptRehearsal`, read the ID with `readSuccessorMigrationLedgerId` for that deployment. Pass the returned ID to `pinSourceMigrationRehearsal` before reserving the first hold.
+
+Each new hold and credit stores the receiving ledger ID. Both credit paths check the ID against the committed source debit before consulting RPC or returning a recorded credit. A newly initialized receiver with the same program, keys, and vault has a different ID and cannot accept the receipt. The ID is checked again in the transaction that records the credit.
+
+Use `--pinned-receiver` with both recovery commands. For earlier rehearsals, continue using their existing schema pair and leave out the flag. Version 14 refuses a source with existing holds, and version 15 refuses a receiver with existing credits.
+
+A receiver backup retains its identity and schema name. Restore it as the same ledger only after fencing the original writer. This scheme protects against crediting a separately initialized receiver. Recovery from a backup still depends on maintaining one active writer.
+
 ## Rehearse a withdrawal from a compatible successor
 
 The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. The source records version 9 transaction evidence even when a later transfer changes the successor pool. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.
