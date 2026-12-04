@@ -182,6 +182,14 @@ Before recording the one-time authorization for a new credit, successor recovery
 
 Keep one authoritative source outside the receiver's backup and restore process. The source and receiver roles need permission to read `pg_catalog.pg_control_system()`. Use trusted direct connections and keep PostgreSQL `fsync` enabled. The write transactions require a synchronous WAL commit. A physical copy can retain PostgreSQL identity data, so keep restored copies read-only and preserve the source's authorization history. This rehearsal pins one writer for its lifetime. Review a replacement writer or unresolved credit separately against the original journals and finalized receipts.
 
+### Retry a confirmed rollback on the receiving ledger
+
+Source version 22 adds an append-only attempt journal to the fenced source ledger. Pair `SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS` with `SUCCESSOR_FENCED_WRITER_VERSIONS` and add `--confirmed-rollback` alongside `--fenced-receiver` on both recovery commands. Pause the rehearsal before upgrading a version 19 source. Earlier permits keep their original reconciliation rules.
+
+The immutable receipt permit stays on the authoritative source. Before the receiver writes, the source records one active attempt under that permit. The original, verified receiver connection must acknowledge `ROLLBACK` before any `COMMIT` request for the source to record that attempt as rolled back. A later credit request can start another attempt under the same permit after repeating the custody and writer checks. The receiver records the same permit with the credited operation.
+
+A disconnected connection, an unacknowledged rollback, a commit error, or a crash before the rollback record commits can leave the attempt unresolved. If the source committed the rollback record before losing its reply, the next request can use that durable record. Resume unknown attempts by checking the exact existing credit and keep the original receiver and authoritative source journal for investigation. Use these tools only on the isolated rehearsal ledgers.
+
 ## Rehearse a withdrawal from a compatible successor
 
 The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. The source records version 9 transaction evidence even when a later transfer changes the successor pool. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.

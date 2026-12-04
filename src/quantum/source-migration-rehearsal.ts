@@ -19,7 +19,8 @@ import { decodeMigrationTarget, encodeMigrationTarget, migrationTargetHash, type
 import { decodeCommand, encodeCommand, MIGRATE, SOL_ASSET, type QuantumCommand } from "./messages.js";
 import { readSuccessorMigrationReadiness, type SuccessorReceiptRehearsal } from "./successor-rehearsal-ledger.js";
 import {
-  assertSuccessorWriter, claimSuccessorCreditPermit, pinSuccessorWriter, readSuccessorCreditPermit,
+  assertSuccessorWriter, beginSuccessorCreditAttempt, canRetrySuccessorCredit, claimSuccessorCreditPermit,
+  pinSuccessorWriter, readSuccessorCreditPermit, recordSuccessorCreditRollback,
   requireDurableSuccessorCommit, type SuccessorWriter,
 } from "./successor-writer-authority.js";
 import { isFinalizedClockAccount, outboundReceiptAddress } from "./vault.js";
@@ -32,6 +33,7 @@ export const SOURCE_MIGRATION_RESUME_VERSIONS = [1, 2, 6, 7, 8, 9, 10, 11] as co
 export const SOURCE_MIGRATION_CORROBORATION_VERSIONS = [...SOURCE_MIGRATION_RESUME_VERSIONS, 12] as const;
 export const SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS = [...SOURCE_MIGRATION_CORROBORATION_VERSIONS, 14] as const;
 export const SOURCE_MIGRATION_FENCED_WRITER_VERSIONS = [...SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS, 19] as const;
+export const SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS = [...SOURCE_MIGRATION_FENCED_WRITER_VERSIONS, 22] as const;
 
 export type SourceMigrationHold = {
   receiptAddress: string;
@@ -85,7 +87,8 @@ function requireRehearsalSchema(db: Database): void {
   if (!/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(db.schema) ||
       !["1,2,6", "1,2,6,7", "1,2,6,7,8", "1,2,6,7,8,9", "1,2,6,7,8,9,10",
         SOURCE_MIGRATION_RESUME_VERSIONS.join(","), SOURCE_MIGRATION_CORROBORATION_VERSIONS.join(","),
-        SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS.join(","), SOURCE_MIGRATION_FENCED_WRITER_VERSIONS.join(",")].includes(versions)) {
+        SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS.join(","), SOURCE_MIGRATION_FENCED_WRITER_VERSIONS.join(","),
+        SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS.join(",")].includes(versions)) {
     throw new Error("Source migration requires a dedicated rehearsal ledger.");
   }
 }
@@ -383,18 +386,52 @@ export async function sourceSuccessorCreditPermit(
   receiptAddress: string,
   evidenceHash: string,
   claim: boolean,
-): Promise<{ id: string; created: boolean } | undefined> {
+): Promise<{ id: string; created: boolean; retryable?: boolean; recordConfirmedRollback?: () => Promise<void> } | undefined> {
   const binding = bindingFor(db, config);
   if (!db.migrationVersions.includes(19))
     throw new Error("A receiving writer permit requires source rehearsal schema version 19.");
   const approvedWriter = { ...writer };
   address(receiptAddress);
+  const guarded = db.migrationVersions.includes(22);
   return db.atomic(async (tx) => {
     if ((await assertPinned(tx, db, binding)) !== approvedWriter.ledgerId)
       throw new Error("The source migration is pinned to a different receiving ledger.");
-    if (claim) return claimSuccessorCreditPermit(tx, approvedWriter, receiptAddress, evidenceHash);
+    if (claim) {
+      const permit = await claimSuccessorCreditPermit(tx, approvedWriter, receiptAddress, evidenceHash);
+      if (!guarded) return permit;
+      const attemptId = await beginSuccessorCreditAttempt(tx, permit);
+      if (!attemptId) return { id: permit.id, created: false };
+      return {
+        id: permit.id, created: true,
+        recordConfirmedRollback: () => recordSourceSuccessorCreditRollback(
+          db, binding, approvedWriter, receiptAddress, evidenceHash, permit.id, attemptId,
+        ),
+      };
+    }
     const id = await readSuccessorCreditPermit(tx, approvedWriter, receiptAddress, evidenceHash);
-    return id === undefined ? undefined : { id, created: false };
+    if (id === undefined) return undefined;
+    const retryable = guarded && await canRetrySuccessorCredit(tx, id);
+    return retryable ? { id, created: false, retryable } : { id, created: false };
+  });
+}
+
+/** Record an acknowledged rollback for the exact current attempt on the authoritative source. */
+async function recordSourceSuccessorCreditRollback(
+  db: Database,
+  binding: Binding,
+  writer: SuccessorWriter,
+  receiptAddress: string,
+  evidenceHash: string,
+  permitId: string,
+  attemptId: string,
+): Promise<void> {
+  return db.atomic(async (tx) => {
+    if ((await assertPinned(tx, db, binding)) !== writer.ledgerId)
+      throw new Error("The source migration is pinned to a different receiving ledger.");
+    const id = await readSuccessorCreditPermit(tx, writer, receiptAddress, evidenceHash);
+    if (id !== permitId)
+      throw new Error("The receiving rollback does not match the recorded credit permit.");
+    await recordSuccessorCreditRollback(tx, permitId, attemptId);
   });
 }
 

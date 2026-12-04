@@ -18,7 +18,7 @@ import { discriminator, encode58 } from "../src/vault.js";
 const key = (n: number) => new PublicKey(Buffer.alloc(32, n));
 const hash = (data: Buffer) => createHash("sha256").update(data).digest();
 
-export function successorWriterFixture(priorCredits = 0, onSuccessorSnapshot?: () => Promise<void>) {
+export function successorWriterFixture(priorCredits = 0, onSuccessorSnapshot?: () => Promise<void>, openingSource = 150) {
   const sourceProgram = key(1), sourceConfig = key(2), sourcePolicy = key(3), program = key(4), seed = key(5);
   const domain = Buffer.alloc(32, 6), policyNonce = Buffer.alloc(32, 7);
   const ownerBytes = Buffer.alloc(32, 8), operatorBytes = Buffer.alloc(32, 9);
@@ -62,7 +62,7 @@ export function successorWriterFixture(priorCredits = 0, onSuccessorSnapshot?: (
     domain, ownerKeyRecord: owner.toBase58(), operatorKeyRecord: operator.toBase58(), operatorFingerprint: hash(operatorBytes),
   };
   const amount = 42;
-  const sourceInitial = 150 - priorCredits * amount;
+  const sourceInitial = openingSource - priorCredits * amount;
   const successorInitial = 5 + priorCredits * amount;
   const command: QuantumCommand = {
     kind: MIGRATE, policy: sourcePolicy.toBase58(), epoch: "1", nonce: Buffer.alloc(32, 12 + priorCredits),

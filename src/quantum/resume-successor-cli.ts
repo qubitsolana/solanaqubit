@@ -8,19 +8,20 @@ import type { SlhRecoveryContinuation } from "./migration-successor-observation.
 import { createSignerConnection } from "./signer-rpc.js";
 import {
   SOURCE_MIGRATION_CORROBORATION_VERSIONS, SOURCE_MIGRATION_FENCED_WRITER_VERSIONS,
-  SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS,
+  SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS, SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS,
 } from "./source-migration-rehearsal.js";
 import {
   resumeReviewedSuccessorByReceipt, SUCCESSOR_CORROBORATION_VERSIONS, SUCCESSOR_PINNED_LEDGER_VERSIONS,
   SUCCESSOR_FENCED_WRITER_VERSIONS, type SuccessorCreditReview,
 } from "./successor-receipt-credit.js";
 
-const usage = `Usage: npm run --silent quantum:resume-successor -- --source-schema SCHEMA --successor-schema SCHEMA --receipt ADDRESS --review-file FILE [--min-context-slot SLOT] [--pinned-receiver | --fenced-receiver]
+const usage = `Usage: npm run --silent quantum:resume-successor -- --source-schema SCHEMA --successor-schema SCHEMA --receipt ADDRESS --review-file FILE [--min-context-slot SLOT] [--pinned-receiver | --fenced-receiver [--confirmed-rollback]]
 Resume credit for a stored migration receipt in an isolated successor rehearsal.
 Use the reviewed successor's version 1 JSON file with public key records and fingerprints.
 Set DATABASE_URL and set MIGRATION_RPC_URL and MIGRATION_WITNESS_RPC_URL to independently operated RPC origins.
 Use --pinned-receiver for source version 14 and receiving ledger version 15.
 Use --fenced-receiver for source version 19 and receiver version 20 with separate PostgreSQL TCP clusters.
+Add --confirmed-rollback for source version 22 with the same version 20 receiver.
 Set DATABASE_URL to the authoritative source and SUCCESSOR_DATABASE_URL to the reviewed receiving writer.
 Output is one JSON result with state not_found, awaiting_source, source_expired, awaiting_successor, or credited.`;
 
@@ -48,6 +49,7 @@ function options() {
         "min-context-slot": { type: "string", default: "0" },
         "pinned-receiver": { type: "boolean" },
         "fenced-receiver": { type: "boolean" },
+        "confirmed-rollback": { type: "boolean" },
       },
     });
   } catch {
@@ -59,10 +61,13 @@ function options() {
     help, "source-schema": sourceSchema, "successor-schema": successorSchema,
     receipt, "review-file": reviewFile, "min-context-slot": slot,
     "pinned-receiver": pinnedReceiver, "fenced-receiver": fencedReceiver,
+    "confirmed-rollback": confirmedRollback,
   } = parsed.values;
   if (help) return null;
   if (pinnedReceiver && fencedReceiver)
     throw new InputError("Choose either --pinned-receiver or --fenced-receiver.");
+  if (confirmedRollback && !fencedReceiver)
+    throw new InputError("Use --confirmed-rollback with --fenced-receiver.");
   if (!sourceSchema || !/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(sourceSchema))
     throw new InputError("Supply the name of a dedicated source rehearsal schema.");
   if (!successorSchema || !/^qubit_successor_rehearsal_[a-z0-9_]{1,31}$/.test(successorSchema))
@@ -77,7 +82,7 @@ function options() {
   const minContextSlot = Number(slot);
   if (!/^(0|[1-9][0-9]*)$/.test(slot ?? "") || !Number.isSafeInteger(minContextSlot))
     throw new InputError("Supply a nonnegative, safe integer for the minimum finalized slot.");
-  return { sourceSchema, successorSchema, receiptAddress, reviewFile, minContextSlot, pinnedReceiver, fencedReceiver };
+  return { sourceSchema, successorSchema, receiptAddress, reviewFile, minContextSlot, pinnedReceiver, fencedReceiver, confirmedRollback };
 }
 
 function exactObject(value: unknown, required: string[], optional: string[] = []): Record<string, unknown> {
@@ -208,7 +213,7 @@ async function main(): Promise<void> {
     throw new InputError("Use distinct primary and witness RPC origins.");
   }
   const [sourceVersions, successorVersions] = args.fencedReceiver
-    ? [SOURCE_MIGRATION_FENCED_WRITER_VERSIONS, SUCCESSOR_FENCED_WRITER_VERSIONS]
+    ? [args.confirmedRollback ? SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS : SOURCE_MIGRATION_FENCED_WRITER_VERSIONS, SUCCESSOR_FENCED_WRITER_VERSIONS]
     : args.pinnedReceiver
       ? [SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS, SUCCESSOR_PINNED_LEDGER_VERSIONS]
       : [SOURCE_MIGRATION_CORROBORATION_VERSIONS, SUCCESSOR_CORROBORATION_VERSIONS];
