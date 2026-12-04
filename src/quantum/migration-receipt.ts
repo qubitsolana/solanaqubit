@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { PublicKey, SystemProgram, type AccountInfo, type Connection } from "@solana/web3.js";
+import { PublicKey, type AccountInfo, type Connection } from "@solana/web3.js";
 import { discriminator, tokenAddress } from "../vault.js";
 import { MIGRATE, SOL_ASSET, writeU64, type QuantumCommand } from "./messages.js";
 import { encodeMigrationTarget, type MigrationTarget } from "./migration.js";
-import { outboundReceiptAddress } from "./vault.js";
+import { isUninitializedReceiptAccount, outboundReceiptAddress } from "./vault.js";
 
 type MigrationReceiptSource = {
   genesisHash: string;
@@ -25,10 +25,7 @@ export type VerifiedMigrationReceipt = {
 
 /** A prefunded PDA can still be an uninitialized system account. */
 export function isMigrationReceiptAbsent(value: AccountInfo<Buffer> | null): boolean {
-  return value === null || (
-    value.executable === false && value.owner.equals(SystemProgram.programId) &&
-    Buffer.isBuffer(value.data) && value.data.length === 0
-  );
+  return value === null || isUninitializedReceiptAccount(value);
 }
 
 /**
@@ -108,7 +105,7 @@ export async function findFinalizedMigrationReceipt(
     context.slot < (minContextSlot ?? 0)
   )
     throw new Error("Migration receipt RPC returned a stale finalized context.");
-  if (value === null || isMigrationReceiptAbsent(value)) return null;
+  if (value === null || isUninitializedReceiptAccount(value)) return null;
   if (
     value.executable ||
     !value.owner.equals(sourceProgram) ||

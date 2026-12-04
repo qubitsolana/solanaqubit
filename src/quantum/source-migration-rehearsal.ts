@@ -22,13 +22,12 @@ import {
   assertSuccessorWriter, claimSuccessorCreditPermit, pinSuccessorWriter, readSuccessorCreditPermit,
   requireDurableSuccessorCommit, type SuccessorWriter,
 } from "./successor-writer-authority.js";
-import { outboundReceiptAddress } from "./vault.js";
+import { isFinalizedClockAccount, outboundReceiptAddress } from "./vault.js";
 
 type ReceiptConnection = Pick<Connection, "getGenesisHash" | "getAccountInfoAndContext">;
 type ExpiryConnection = Pick<Connection, "getGenesisHash" | "getMultipleAccountsInfoAndContext">;
 type MigrationConnection = ReceiptConnection & Partial<MigrationTransactionRpc>;
 type Binding = [string, string, string, string, string];
-const SYSVAR_OWNER = new PublicKey("Sysvar1111111111111111111111111111111111111");
 export const SOURCE_MIGRATION_RESUME_VERSIONS = [1, 2, 6, 7, 8, 9, 10, 11] as const;
 export const SOURCE_MIGRATION_CORROBORATION_VERSIONS = [...SOURCE_MIGRATION_RESUME_VERSIONS, 12] as const;
 export const SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS = [...SOURCE_MIGRATION_CORROBORATION_VERSIONS, 14] as const;
@@ -801,9 +800,7 @@ async function observeMigrationExpiry(
   if (!Array.isArray(value) || value.length !== 2 || value[1] === undefined)
     throw new Error("Migration expiry RPC returned incomplete evidence.");
   const [clock, receipt] = value;
-  if (!clock || clock.executable || !clock.owner.equals(SYSVAR_OWNER) ||
-      !Buffer.isBuffer(clock.data) || clock.data.length !== 40 ||
-      clock.data.readBigUInt64LE(0) !== BigInt(slot)) {
+  if (!isFinalizedClockAccount(clock, slot)) {
     throw new Error("Migration expiry RPC returned an invalid Clock sysvar.");
   }
   // Both migration instructions require expires_at > Clock::get()?.unix_timestamp.

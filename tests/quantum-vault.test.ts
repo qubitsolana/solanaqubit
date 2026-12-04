@@ -11,7 +11,9 @@ import {
   PublicKey,
   Transaction,
   SystemProgram,
+  SYSVAR_CLOCK_PUBKEY,
   TransactionInstruction,
+  type AccountInfo,
 } from "@solana/web3.js";
 import { quantumFixture } from "./quantum-fixture.js";
 import { QuantumVault } from "../src/quantum/vault.js";
@@ -33,23 +35,99 @@ import {
   discriminator,
 } from "../src/vault.js";
 
-test("receipt absence requires the requested finalized slot", async (t) => {
+test("receipt absence requires the requested finalized slot and an uninitialized account", async (t) => {
   const connection = new Connection("http://127.0.0.1:8899");
-  let slot = 119;
+  let slot: number | null = 119;
+  let value: AccountInfo<Buffer> | null = null;
   const read = t.mock.method(connection, "getAccountInfoAndContext", async () => ({
-    context: { slot },
-    value: null,
+    context: slot === null ? null as unknown as { slot: number } : { slot },
+    value,
   }));
   const identity = () => Keypair.generate().publicKey.toBase58();
   const vault = new QuantumVault(connection, identity(), identity(), identity(), async () => {
     throw new Error("Receipt lookup cannot submit a transaction.");
   });
-  const address = vault.receiptAddress(randomBytes(32), "out");
+  const nonce = randomBytes(32);
+  const address = vault.receiptAddress(nonce, "out");
   await assert.rejects(vault.findReceipt(address.toBase58(), 120), /stale finalized slot/);
   slot = 120;
   assert.equal(await vault.findReceipt(address.toBase58(), 120), null);
+  const uninitialized: AccountInfo<Buffer> = {
+    data: Buffer.alloc(0), executable: false, lamports: 890_880, owner: SystemProgram.programId,
+  };
+  value = uninitialized;
+  slot = 119;
+  await assert.rejects(vault.findReceipt(address.toBase58(), 120), /stale finalized slot/);
+  slot = 120;
+  assert.equal(await vault.findReceipt(address.toBase58(), 120), null);
+  for (const invalid of [
+    { ...uninitialized, data: Buffer.alloc(1) },
+    { ...uninitialized, owner: TOKEN_PROGRAM },
+    { ...uninitialized, executable: true },
+  ]) {
+    value = invalid;
+    await assert.rejects(vault.findReceipt(address.toBase58(), 120), /No finalized quantum vault receipt exists/);
+  }
+  const receiptData = Buffer.alloc(177);
+  discriminator("account", "Receipt").copy(receiptData);
+  vault.config.toBuffer().copy(receiptData, 8);
+  nonce.copy(receiptData, 72);
+  receiptData.writeBigUInt64LE(1n, 168);
+  receiptData[176] = 1;
+  value = { ...uninitialized, owner: vault.program, data: receiptData };
+  assert.equal((await vault.findReceipt(address.toBase58(), 120))?.amount, "1");
+  value = { ...value, executable: true };
+  await assert.rejects(vault.findReceipt(address.toBase58(), 120), /No finalized quantum vault receipt exists/);
+  value = null;
+  for (const invalidSlot of [null, NaN, 120.5, Number.MAX_SAFE_INTEGER + 1]) {
+    slot = invalidSlot;
+    await assert.rejects(vault.findReceipt(address.toBase58(), 120), /stale finalized slot/);
+  }
+  const reads = read.mock.callCount();
+  await assert.rejects(vault.findReceipt(address.toBase58(), -1), /Invalid minimum finalized receipt slot/);
+  assert.equal(read.mock.callCount(), reads);
   for (const call of read.mock.calls)
     assert.deepEqual(call.arguments, [address, { commitment: "finalized", minContextSlot: 120 }]);
+});
+
+test("the clock reader checks finalized context and the exact Clock sysvar", async (t) => {
+  const connection = new Connection("http://127.0.0.1:8899");
+  const identity = Keypair.generate().publicKey.toBase58();
+  const vault = new QuantumVault(connection, identity, identity, identity, async () => {
+    throw new Error("Clock lookup cannot submit a transaction.");
+  });
+  const data = Buffer.alloc(40);
+  const clock = {
+    data,
+    executable: false,
+    lamports: 1,
+    owner: new PublicKey("Sysvar1111111111111111111111111111111111111"),
+  };
+  let slot = 120;
+  let value: AccountInfo<Buffer> | null = clock;
+  const unixTimestamp = 1_700_000_000;
+  data.writeBigUInt64LE(BigInt(slot), 0);
+  data.writeBigInt64LE(BigInt(unixTimestamp), 32);
+  const read = t.mock.method(connection, "getAccountInfoAndContext", async () => ({
+    context: { slot },
+    value,
+  }));
+  assert.deepEqual(await vault.clockWithContext(), { slot, unixTimestamp });
+  assert.deepEqual(read.mock.calls[0]?.arguments, [SYSVAR_CLOCK_PUBKEY, "finalized"]);
+  slot = 121;
+  await assert.rejects(vault.clockWithContext(), /clock/i);
+  slot = -1;
+  await assert.rejects(vault.clockWithContext(), /clock/i);
+  slot = 120;
+  for (const invalid of [
+    null,
+    { ...clock, owner: SystemProgram.programId },
+    { ...clock, executable: true },
+    { ...clock, data: Buffer.alloc(39) },
+  ]) {
+    value = invalid;
+    await assert.rejects(vault.clockWithContext(), /clock/i);
+  }
 });
 
 test(
@@ -360,7 +438,22 @@ test(
       payout,
       sign(operator, payout),
     );
+    const payoutReceiptAddress = vault.receiptAddress(payout.nonce, "out");
+    const prefundLamports = await f.connection.getMinimumBalanceForRentExemption(0);
+    await f.submit([SystemProgram.transfer({
+      fromPubkey: f.payer.publicKey, toPubkey: payoutReceiptAddress, lamports: prefundLamports,
+    })]);
+    const placeholder = await f.connection.getAccountInfo(payoutReceiptAddress, "finalized");
+    assert.ok(placeholder && placeholder.owner.equals(SystemProgram.programId));
+    assert.equal(placeholder.data.length, 0);
+    assert.equal(placeholder.executable, false);
+    assert.equal(placeholder.lamports, prefundLamports);
+    assert.equal(await vault.findReceipt(payoutReceiptAddress.toBase58()), null);
     await f.submit([vault.withdrawInstruction(payout, nextProof, nextOp)]);
+    const payoutReceipt = await vault.receipt(payoutReceiptAddress.toBase58());
+    assert.equal(payoutReceipt.amount, payout.amount);
+    assert.equal(payoutReceipt.wallet, fresh.publicKey.toBase58());
+    assert.equal(payoutReceipt.direction, 1);
     assert.equal(
       (await f.connection.getAccountInfo(fresh.publicKey))?.lamports,
       1000000,

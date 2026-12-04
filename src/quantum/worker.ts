@@ -24,9 +24,10 @@ export class QuantumWorker {
     return this.service.lock(row.owner, async () => {
       const lock = db.advisoryLockSignal;
       const job = (
-        await db.pool.query("SELECT phase FROM payout_jobs WHERE id=$1", [
-          row.id,
-        ])
+        await db.pool.query<{ phase: string; public_signature: string | null }>(
+          "SELECT p.phase,q.public_signature FROM payout_jobs p JOIN quantum_payouts q USING(id) WHERE p.id=$1",
+          [row.id],
+        )
       ).rows[0];
       if (!job || !["reserved", "prepared", "submitted"].includes(job.phase))
         return true;
@@ -44,9 +45,11 @@ export class QuantumWorker {
           );
         const receipt = await vault.findReceipt(address);
         if (receipt) {
-          await this.settle(row.id, command, receipt, address);
+          await this.settle(row.id, command, receipt, job.public_signature ?? address);
           return true;
         }
+        if (job.public_signature !== null)
+          throw new Error("A finalized payout is recorded while its receipt is unavailable.");
         const stillAuthorized = (checkExpiry = false) => this.checkPayoutAuthorization(
           row.id, command, row.owner_key_record, address, checkExpiry,
         );
@@ -100,8 +103,9 @@ export class QuantumWorker {
           );
         });
         const observed = await vault.findReceipt(address);
-        if (observed)
-          await this.settle(row.id, command, observed, publicSignature);
+        if (!observed)
+          throw new Error("A finalized payout is recorded while its receipt is unavailable.");
+        await this.settle(row.id, command, observed, publicSignature);
       } catch {
         // Partial proof uploads, transport failures and unknown submission
         // results never release reserved balances. The nonce stays unchanged.

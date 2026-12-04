@@ -33,6 +33,8 @@ For the protected payout worker upgrade that separates account and payout locks,
 
 The protected runtime polls deposits and payouts independently. It bounds individual RPC requests, stops both pollers on shutdown, and waits for active work and HTTP requests before closing the database. A submission whose outcome is still unknown stays reserved for receipt reconciliation after restart.
 
+A protected payout reservation can be released after verified expiry or account recovery if a finalized receipt read shows it was never initialized. The receipt read must reach the slot that established expiry or recovery. A recorded finalized payout signature keeps the reservation pending if the receipt is temporarily unavailable. When the matching receipt appears, settlement preserves the recorded transaction signature.
+
 The protected runtime keeps a 16-connection database budget per process. It reserves 12 connections for queries, three for account locks, and one for payout locks. Lock sessions use the same keys across processes. A session whose unlock could not be confirmed is discarded before another request can use it.
 
 When a protected operation detects that its lock session disconnected, it cancels that operation's RPC requests and rolls back any ledger transaction that has not started committing. A submission that reached Solana before the disconnect stays reserved and is reconciled against its finalized receipt. Idle session failures allow the pool to reconnect without terminating the service.

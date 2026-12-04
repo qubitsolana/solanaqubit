@@ -5,6 +5,7 @@ import {
   TransactionInstruction,
   ComputeBudgetProgram,
   SYSVAR_CLOCK_PUBKEY,
+  type AccountInfo,
   type Connection,
 } from "@solana/web3.js";
 import { Buffer } from "buffer";
@@ -58,6 +59,20 @@ export type QuantumPolicy = {
 };
 
 export class UnverifiedQuantumPolicyError extends Error {}
+
+const SYSVAR_OWNER = new PublicKey("Sysvar1111111111111111111111111111111111111");
+
+/** An empty, non-executable system account has no initialized receipt. */
+export function isUninitializedReceiptAccount(account: AccountInfo<Buffer>): boolean {
+  return account?.executable === false && account.owner instanceof PublicKey && account.owner.equals(SystemProgram.programId) &&
+    Buffer.isBuffer(account.data) && account.data.length === 0;
+}
+
+export function isFinalizedClockAccount(account: AccountInfo<Buffer> | null | undefined, slot: number): account is AccountInfo<Buffer> {
+  return account?.executable === false && account.owner instanceof PublicKey && account.owner.equals(SYSVAR_OWNER) &&
+    Buffer.isBuffer(account.data) && account.data.length === 40 &&
+    Number.isSafeInteger(slot) && slot >= 0 && account.data.readBigUInt64LE(0) === BigInt(slot);
+}
 
 export function outboundReceiptAddress(
   program: PublicKey,
@@ -170,9 +185,15 @@ export class QuantumVault {
         "finalized",
       ),
       a = response.value;
+    const slot = response.context?.slot;
+    if (!Number.isSafeInteger(slot) || slot < 0)
+      throw new Error("Quantum policy RPC returned an invalid finalized slot.");
     if (
       !a ||
+      a.executable !== false ||
+      !(a.owner instanceof PublicKey) ||
       !a.owner.equals(this.program) ||
+      !Buffer.isBuffer(a.data) ||
       a.data.length !== 145 ||
       !a.data
         .subarray(0, 8)
@@ -191,7 +212,7 @@ export class QuantumVault {
         epoch: a.data.readBigUInt64LE(104).toString(),
         nonce,
       },
-      slot: response.context.slot,
+      slot,
     };
   }
   async publicKey(record: string): Promise<Uint8Array> {
@@ -487,15 +508,21 @@ export class QuantumVault {
     wallet: string;
     nonce: Uint8Array;
   } | null> {
+    if (minContextSlot !== undefined && (!Number.isSafeInteger(minContextSlot) || minContextSlot < 0))
+      throw new Error("Invalid minimum finalized receipt slot.");
     const { context, value: a } = await this.connection.getAccountInfoAndContext(
       new PublicKey(address),
       { commitment: "finalized", minContextSlot },
     );
-    if (!Number.isSafeInteger(context.slot) || context.slot < (minContextSlot ?? 0))
+    if (!Number.isSafeInteger(context?.slot) || context.slot < (minContextSlot ?? 0))
       throw new Error("Quantum receipt RPC returned a stale finalized slot.");
-    if (!a) return null;
+    if (a === null || isUninitializedReceiptAccount(a)) return null;
     if (
+      !a ||
+      a.executable !== false ||
+      !(a.owner instanceof PublicKey) ||
       !a.owner.equals(this.program) ||
+      !Buffer.isBuffer(a.data) ||
       a.data.length !== 177 ||
       !a.data.subarray(0, 8).equals(discriminator("account", "Receipt")) ||
       !new PublicKey(a.data.subarray(8, 40)).equals(this.config)
@@ -526,11 +553,14 @@ export class QuantumVault {
       SYSVAR_CLOCK_PUBKEY,
       "finalized",
     );
-    if (!result.value || result.value.data.length !== 40)
+    const slot = result.context?.slot;
+    if (!Number.isSafeInteger(slot) || slot < 0)
+      throw new Error("Quantum clock RPC returned an invalid finalized slot.");
+    if (!isFinalizedClockAccount(result.value, slot))
       throw new Error("Finalized chain clock is unavailable.");
     const unixTimestamp = Number(result.value.data.readBigInt64LE(32));
     if (!Number.isSafeInteger(unixTimestamp))
       throw new Error("Invalid finalized clock.");
-    return { unixTimestamp, slot: result.context.slot };
+    return { unixTimestamp, slot };
   }
 }
