@@ -84,7 +84,7 @@ A vault can receive a migration on Solana before its ledger credits the balance.
 
 For a version 4 successor, pass the original target and review to `verifyReviewedSlhMigrationAfterRecovery` along with the original and current policy epochs and the independently verified active owner record and fingerprint. The verifier derives each receipt address from the config, policy and next epoch. It checks every key and wallet handoff in one finalized snapshot, reconstructs the original state commitment and verifies the active key. The result identifies the original owner record separately from the active wallet, active key and ordered receipt addresses. [Successor binding verifier](../src/quantum/migration-successor-binding.ts)
 
-`creditReviewedSlhMigrationAfterRecovery` repeats the checks alongside the original migration receipt at or after the source debit's finalized slot. The credit stays with the same policy and uses the same one-time receipt identity. Missing recovery history or a changed operator stops the import. This path accepts up to 91 recovery receipts in a single read. [Receipt credit](../src/quantum/successor-receipt-credit.ts)
+`creditReviewedSlhMigrationAfterRecovery` repeats the checks alongside the original migration receipt at or after the source debit's finalized slot. The credit stays with the same policy and uses the same one-time receipt identity. This path requires the original operator and accepts up to 91 recovery receipts in a single read. [Receipt credit](../src/quantum/successor-receipt-credit.ts)
 
 The public test uses synthetic account data to verify two consecutive recoveries, reject broken links and confirm that the evidence names the current wallet. It runs without a validator or database. The successor and its migration credit path are local rehearsals.
 
@@ -92,3 +92,11 @@ The public test uses synthetic account data to verify two consecutive recoveries
 npm run build
 node --test build/tests/quantum-slh-recovery-binding.test.js
 ```
+
+### Resume credit after an operator rotates
+
+The reviewed version 4 program saves a permanent history account for each installed operator when it rotates the key. Only the current and replacement keys can authorize the change, and the program permanently bars a retired key from being installed again.
+
+If the operator changes before credit, pass the original review and the independently verified active operator record and fingerprint to `verifyReviewedSlhMigrationAfterOperatorRotation`. It checks both history accounts, verifies the current operator pointer and key, and reconstructs the original configuration commitment. If the owner also recovered, pass their recovery review in the same request. The verifier proves both changes in a single finalized snapshot and still requires separate active owner and operator keys. A combined check accepts up to 88 owner recovery receipts.
+
+`creditReviewedSlhMigrationAfterOperatorRotation` requires the same committed source debit and exact finalized migration receipt. It preserves the one-time credit identity even if the owner and operator rotate between retries. The lifecycle fixture uses synthetic finalized observations and disposable PostgreSQL schemas to verify that concurrent retries and a restart return one credit to the original policy. With the local PostgreSQL test instance running, use `npm run build && node --test build/tests/quantum-slh-operator-binding.test.js`. [Successor binding verifier](../src/quantum/migration-successor-binding.ts)
