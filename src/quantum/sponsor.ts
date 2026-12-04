@@ -1,9 +1,9 @@
-import { Database } from "../database.js";
+import { Database, type Tx } from "../database.js";
 import { Fault } from "../domain.js";
 
 export interface QuantumSponsorship {
   reserve(planId: string, kind: "enroll" | "recover"): Promise<void>;
-  complete(planId: string): Promise<void>;
+  complete(planId: string, tx: Tx): Promise<void>;
 }
 
 export function assertQuantumSponsorshipLimits(
@@ -47,12 +47,10 @@ export class QuantumSponsorBudget implements QuantumSponsorship {
       await tx.query("INSERT INTO quantum_sponsor_plans(plan_id,day,kind,reserved) VALUES($1,$2,$3,$4)",[planId,day,kind,this.perPlan.toString()]);
     });
   }
-  async complete(planId: string): Promise<void> {
-    await this.db.atomic(async (tx) => {
-      await tx.query(
-        "UPDATE quantum_sponsor_plans SET completed_at=COALESCE(completed_at,now()) WHERE plan_id=$1",
-        [planId],
-      );
-    });
+  async complete(planId: string, tx: Tx): Promise<void> {
+    await tx.query(
+      "UPDATE quantum_sponsor_plans SET completed_at=now() WHERE plan_id=$1 AND completed_at IS NULL",
+      [planId],
+    );
   }
 }
