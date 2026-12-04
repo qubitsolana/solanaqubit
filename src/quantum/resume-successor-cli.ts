@@ -226,6 +226,11 @@ async function main(): Promise<void> {
 }
 
 const successorMessages = new Set([
+  "The source migration asset is not registered with its expected precision.",
+  "The asset is not enabled on the receiving ledger.",
+  "The receiving ledger asset decimals do not match the source.",
+  "The receiving ledger has insufficient capacity for this credit.",
+  "The receiving writer lacks required credit permissions.",
   "The source authority and receiving writer must retain durable PostgreSQL commits.",
   "The receiving writer must retain durable PostgreSQL commits.",
   "The source migration is pinned to a different receiving ledger.",

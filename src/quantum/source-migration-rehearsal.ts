@@ -16,9 +16,10 @@ import {
 } from "./migration-transaction-custody.js";
 import { decodeMigrationTarget, encodeMigrationTarget, migrationTargetHash, type MigrationTarget } from "./migration.js";
 import { decodeCommand, encodeCommand, MIGRATE, SOL_ASSET, type QuantumCommand } from "./messages.js";
-import { type SuccessorReceiptRehearsal } from "./successor-receipt-credit.js";
+import { readSuccessorMigrationReadiness, type SuccessorReceiptRehearsal } from "./successor-rehearsal-ledger.js";
 import {
-  claimSuccessorCreditPermit, pinSuccessorWriter, readSuccessorCreditPermit, type SuccessorWriter,
+  assertSuccessorWriter, claimSuccessorCreditPermit, pinSuccessorWriter, readSuccessorCreditPermit,
+  requireDurableSuccessorCommit, type SuccessorWriter,
 } from "./successor-writer-authority.js";
 import { outboundReceiptAddress } from "./vault.js";
 
@@ -397,6 +398,49 @@ export async function sourceSuccessorCreditPermit(
   });
 }
 
+async function observeReviewedReceiver(
+  db: Database,
+  binding: Binding,
+  plan: Plan,
+  successorDb?: Database,
+): Promise<SuccessorWriter> {
+  if (!successorDb)
+    throw new Error("Connect the reviewed receiving writer before starting or staging a source migration.");
+  const { asset, amount } = plan.command;
+  const decimals = await db.atomic(async (tx) => {
+    await assertPinned(tx, db, binding);
+    const { rows: [row] } = await tx.query<{ decimals: number }>(
+      "SELECT decimals FROM assets WHERE mint=$1", [asset],
+    );
+    if (!row || (asset === SOL_ASSET && row.decimals !== 9))
+      throw new Error("The source migration asset is not registered with its expected precision.");
+    return row.decimals;
+  });
+  const writer = await readSuccessorMigrationReadiness(successorDb, plan.deployment, {
+    asset, amount, decimals, recipient: plan.target.policy,
+  });
+  await db.atomic(async (tx) => {
+    if ((await assertPinned(tx, db, binding)) !== writer.ledgerId)
+      throw new Error("The source migration is pinned to a different receiving ledger.");
+    await assertSuccessorWriter(tx, writer);
+  });
+  return writer;
+}
+
+/** Check the reviewed writer immediately before authorizing a new migration proof or relaying signed bytes. */
+export async function checkSourceMigrationReceivingReadiness(
+  db: Database,
+  successorDb: Database,
+  config: SuccessorReceiptRehearsal,
+  command: QuantumCommand,
+  target: MigrationTarget,
+): Promise<SuccessorWriter> {
+  const binding = bindingFor(db, config);
+  if (!db.migrationVersions.includes(19))
+    throw new Error("Receiving writer readiness requires source rehearsal schema version 19.");
+  return observeReviewedReceiver(db, binding, migrationPlan(binding, command, target), successorDb);
+}
+
 /** Reserve a reviewed plan before submitting a migration in an isolated rehearsal. */
 export async function reserveSourceMigration(
   db: Database,
@@ -404,10 +448,12 @@ export async function reserveSourceMigration(
   connection: MigrationConnection,
   command: QuantumCommand,
   target: MigrationTarget,
+  successorDb?: Database,
 ): Promise<SourceMigrationHold> {
   const binding = bindingFor(db, config);
   const plan = migrationPlan(binding, command, target);
   const strict = requiresCustody(db);
+  const fenced = db.migrationVersions.includes(19);
   const resume = (row: StoredHold) => {
     const hold = unexpiredHold(row);
     if (strict && hold.finalizedSlot === null) requireCustodyBaseline(row, plan);
@@ -419,6 +465,7 @@ export async function reserveSourceMigration(
     return storedHold(tx, db, plan);
   });
   if (previous) return resume(previous);
+  if (fenced) await observeReviewedReceiver(db, binding, plan, successorDb);
 
   const baseline = strict
     ? await captureMigrationCustodyBefore(custodyRpc(connection), plan.deployment, plan.command, plan.target)
@@ -432,6 +479,7 @@ export async function reserveSourceMigration(
       return result;
     },
   }, plan.source, plan.command, plan.target);
+  const writer = fenced ? await observeReviewedReceiver(db, binding, plan, successorDb) : undefined;
 
   return db.atomic(async (tx) => {
     const successorLedgerId = await assertPinned(tx, db, binding);
@@ -442,6 +490,10 @@ export async function reserveSourceMigration(
       throw new Error("Invalid finalized absence slot.");
     if (BigInt(plan.command.expiresAt) <= BigInt(Math.floor(Date.now() / 1000)))
       throw new Error("The reviewed migration has expired.");
+    if (writer) {
+      await assertSuccessorWriter(tx, writer);
+      await requireDurableSuccessorCommit(tx);
+    }
 
     const { policy, asset, amount } = plan.command;
     await lockAsset(tx, asset);
@@ -483,11 +535,13 @@ export async function recordSourceMigrationSubmission(
   command: QuantumCommand,
   target: MigrationTarget,
   signedTransaction: Uint8Array,
+  successorDb?: Database,
 ): Promise<string> {
   const binding = bindingFor(db, config);
   if (!requiresSubmissionRecord(db))
     throw new Error("Recorded migration submissions require rehearsal schema version 10.");
   const plan = migrationPlan(binding, command, target);
+  const fenced = db.migrationVersions.includes(19);
   const bytes = Uint8Array.from(signedTransaction);
   const signature = migrationSubmissionSignature(bytes);
   const existing = await db.atomic(async (tx) => {
@@ -499,17 +553,29 @@ export async function recordSourceMigrationSubmission(
     );
     return { baseline, recorded: Boolean(recorded.rowCount) };
   });
-  if (existing.recorded) return signature;
+  if (fenced) await observeReviewedReceiver(db, binding, plan, successorDb);
+  if (existing.recorded) {
+    if (fenced) await db.atomic(async (tx) => {
+      await lockAsset(tx, plan.command.asset);
+      requirePendingHold(await requireHold(tx, db, binding, plan), plan);
+    });
+    return signature;
+  }
 
   const verified = await verifyMigrationSubmission(connection, {
     deployment: plan.deployment, command: plan.command, target: plan.target,
     observedAbsentSlot: existing.baseline.finalizedSlot, signedTransaction: bytes,
   });
   if (verified !== signature) throw new Error("Verified migration submission signature changed.");
+  const writer = fenced ? await observeReviewedReceiver(db, binding, plan, successorDb) : undefined;
 
   return db.atomic(async (tx) => {
     await lockAsset(tx, plan.command.asset);
     requirePendingHold(await requireHold(tx, db, binding, plan), plan);
+    if (writer) {
+      await assertSuccessorWriter(tx, writer);
+      await requireDurableSuccessorCommit(tx);
+    }
     await tx.query(
       `INSERT INTO source_migration_submission_attempts (receipt_address, signature)
        VALUES ($1, $2) ON CONFLICT (receipt_address, signature) DO NOTHING`,
@@ -618,6 +684,7 @@ export async function settleSourceMigration(
       if (strict) requireCustodyResult(record, plan, transactionSignature);
       return hold;
     }
+    if (db.migrationVersions.includes(19)) await requireDurableSuccessorCommit(tx);
     const { asset, policy, amount } = hold;
     const backing = await tx.query(
       "UPDATE assets SET backing=backing-$2 WHERE mint=$1 AND backing >= $2", [asset, amount],
@@ -774,6 +841,7 @@ export async function releaseExpiredSourceMigration(
       assertExpiryObservation(hold.expiry, slot, timestamp);
       return hold.expiry;
     }
+    if (db.migrationVersions.includes(19)) await requireDurableSuccessorCommit(tx);
     const { asset, policy, amount } = hold;
     const restored = await tx.query(
       `UPDATE balances SET reserved=reserved-$3, available=available+$3

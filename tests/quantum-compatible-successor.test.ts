@@ -40,6 +40,7 @@ import {
   type MigrationTarget,
 } from "../src/quantum/migration.js";
 import {
+  checkSourceMigrationReceivingReadiness,
   pinSourceMigrationRehearsal,
   readSettledSourceMigration,
   recordSourceMigrationSubmission,
@@ -47,12 +48,14 @@ import {
   resumeSourceMigration,
   settleSourceMigration,
   SOURCE_MIGRATION_CORROBORATION_VERSIONS,
+  SOURCE_MIGRATION_FENCED_WRITER_VERSIONS,
   SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS,
   type SourceMigrationHold,
 } from "../src/quantum/source-migration-rehearsal.js";
 import {
   creditSuccessorReceipt, pinSuccessorReceiptRehearsal, readSuccessorMigrationLedgerId,
-  resumeReviewedSuccessorByReceipt, SUCCESSOR_CORROBORATION_VERSIONS, SUCCESSOR_PINNED_LEDGER_VERSIONS,
+  readSuccessorMigrationWriter, resumeReviewedSuccessorByReceipt, SUCCESSOR_CORROBORATION_VERSIONS,
+  SUCCESSOR_FENCED_WRITER_VERSIONS, SUCCESSOR_PINNED_LEDGER_VERSIONS,
   type SuccessorReceiptRehearsal,
   type SuccessorReceiptCredit,
 } from "../src/quantum/successor-receipt-credit.js";
@@ -69,6 +72,7 @@ const SUCCESSOR_ELF = process.env.QUANTUM_REHEARSAL_SUCCESSOR_ELF;
 const LOADER = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest();
 const DATABASE = "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate";
+const SUCCESSOR_DATABASE = process.env.TEST_SUCCESSOR_DATABASE_URL;
 const runChild = promisify(execFile);
 const recoveryCli = fileURLToPath(new URL("../src/quantum/resume-migration-cli.js", import.meta.url));
 const successorCli = fileURLToPath(new URL("../src/quantum/resume-successor-cli.js", import.meta.url));
@@ -168,16 +172,30 @@ const rehearsals = [
     title: "a compiled migration receipt credits its pinned receiving ledger only",
     handoff: true, pinnedReceiver: true,
   },
+  {
+    title: "a compiled migration and payout use one credit authorization across fenced PostgreSQL writers",
+    handoff: true, pinnedReceiver: true, fencedWriter: true,
+  },
 ];
-for (const { title, handoff, pinnedReceiver } of rehearsals) test(
+for (const { title, handoff, pinnedReceiver, fencedWriter = false } of rehearsals) test(
   title,
   {
     timeout: 180_000,
     skip: SUCCESSOR_ELF
-      ? false
+      ? fencedWriter && SUCCESSOR_DATABASE === undefined ? "Requires the second disposable PostgreSQL cluster." : false
       : "Requires the explicitly supplied QUANTUM_REHEARSAL_SUCCESSOR_ELF test artifact.",
   },
   async (t) => {
+    const receivingDatabase = fencedWriter ? SUCCESSOR_DATABASE! : DATABASE;
+    if (fencedWriter) {
+      const location = new URL(receivingDatabase);
+      assert.ok(["postgres:", "postgresql:"].includes(location.protocol));
+      assert.ok(["127.0.0.1", "localhost"].includes(location.hostname));
+      assert.equal(location.port, "55440");
+      assert.equal(location.pathname, "/zer0_candidate");
+      assert.equal(location.search + location.hash, "");
+    }
+    const receiverFlags = fencedWriter ? ["--fenced-receiver"] : pinnedReceiver ? ["--pinned-receiver"] : [];
     const f = await quantumFixture();
     const user = RecoveryKey.generate();
     const operator = RecoveryKey.generate();
@@ -297,24 +315,22 @@ for (const { title, handoff, pinnedReceiver } of rehearsals) test(
       asset: SOL_ASSET, amount, destination: target.vault, nextKey: target.program,
       nextKeyHash: migrationTargetHash(target), expiresAt: f.expiry(),
     };
-    const ownerProof = await f.vault.proof(f.keyRecord, command, f.sign(f.user, command));
-    const operatorProof = await f.vault.proof(
-      f.operatorRecord, command, f.sign(f.operator, command),
-    );
     const suffix = randomBytes(6).toString("hex");
-    const sourceVersions = pinnedReceiver ? SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS
+    const sourceVersions = fencedWriter ? SOURCE_MIGRATION_FENCED_WRITER_VERSIONS
+      : pinnedReceiver ? SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS
       : handoff ? SOURCE_MIGRATION_CORROBORATION_VERSIONS : [1, 2, 6, 7, 8, 9];
-    const successorVersions = pinnedReceiver ? SUCCESSOR_PINNED_LEDGER_VERSIONS
+    const successorVersions = fencedWriter ? SUCCESSOR_FENCED_WRITER_VERSIONS
+      : pinnedReceiver ? SUCCESSOR_PINNED_LEDGER_VERSIONS
       : handoff ? SUCCESSOR_CORROBORATION_VERSIONS : [1, 2, 5];
     const sourceDb = new Database(DATABASE, `qubit_source_rehearsal_${suffix}`, sourceVersions);
-    const successorDb = new Database(DATABASE, `qubit_successor_rehearsal_${suffix}`, successorVersions);
+    const successorDb = new Database(receivingDatabase, `qubit_successor_rehearsal_${suffix}`, successorVersions);
     const otherSuccessorDb = pinnedReceiver
-      ? new Database(DATABASE, `qubit_successor_rehearsal_${suffix}_other`, successorVersions)
+      ? new Database(receivingDatabase, `qubit_successor_rehearsal_${suffix}_other`, successorVersions)
       : null;
     const databases = otherSuccessorDb ? [sourceDb, successorDb, otherSuccessorDb] : [sourceDb, successorDb];
     t.after(async () => {
       try {
-        await sourceDb.pool.query(`DROP SCHEMA IF EXISTS ${databases.map((db) => db.schema).join(", ")} CASCADE`);
+        await Promise.all(databases.map((db) => db.pool.query(`DROP SCHEMA IF EXISTS ${db.schema} CASCADE`)));
       } finally {
         await Promise.all(databases.map((db) => db.close()));
       }
@@ -340,12 +356,14 @@ for (const { title, handoff, pinnedReceiver } of rehearsals) test(
         readSuccessorMigrationLedgerId(otherSuccessorDb, deployment),
       ]);
       assert.notEqual(reviewedLedgerId, otherLedgerId);
+      const writer = fencedWriter ? await readSuccessorMigrationWriter(successorDb, deployment) : undefined;
+      const otherWriter = fencedWriter ? await readSuccessorMigrationWriter(otherSuccessorDb, deployment) : undefined;
       await assert.rejects(pinSourceMigrationRehearsal(sourceDb, deployment), /receiving ledger/i);
-      await pinSourceMigrationRehearsal(sourceDb, deployment, reviewedLedgerId);
-      await pinSourceMigrationRehearsal(sourceDb, deployment, reviewedLedgerId);
+      await pinSourceMigrationRehearsal(sourceDb, deployment, reviewedLedgerId, writer);
+      await pinSourceMigrationRehearsal(sourceDb, deployment, reviewedLedgerId, writer);
       await assert.rejects(
-        pinSourceMigrationRehearsal(sourceDb, deployment, otherLedgerId),
-        /pinned to a different receiving ledger/i,
+        pinSourceMigrationRehearsal(sourceDb, deployment, otherLedgerId, otherWriter),
+        /pinned to a different receiving (ledger|writer)/i,
       );
     } else {
       await pinSourceMigrationRehearsal(sourceDb, deployment);
@@ -359,12 +377,23 @@ for (const { title, handoff, pinnedReceiver } of rehearsals) test(
       id: "compatible:source-deposit", owner: f.policy, recipient: f.policy,
       mint: SOL_ASSET, amount: deposit.amount,
     }, depositAddress);
-    const hold = await reserveSourceMigration(sourceDb, deployment, f.bank, command, target);
+    const receivingWriterDb = fencedWriter ? successorDb : undefined;
+    const hold = await reserveSourceMigration(sourceDb, deployment, f.bank, command, target, receivingWriterDb);
     assert.deepEqual(await sourceLedger.balance(f.policy, SOL_ASSET), {
       privateAtoms: "3000000", reservedAtoms: amount,
     });
     const before = await captureMigrationCustodyBefore(
       f.bank, deployment, command, target, Math.max(hold.observedAbsentSlot, reviewed.finalizedSlot),
+    );
+    if (receivingWriterDb) {
+      assert.deepEqual(
+        await checkSourceMigrationReceivingReadiness(sourceDb, receivingWriterDb, deployment, command, target),
+        await readSuccessorMigrationWriter(receivingWriterDb, deployment),
+      );
+    }
+    const ownerProof = await f.vault.proof(f.keyRecord, command, f.sign(f.user, command));
+    const operatorProof = await f.vault.proof(
+      f.operatorRecord, command, f.sign(f.operator, command),
     );
     f.bank.svm.warpToSlot(f.bank.svm.getClock().slot + 1n);
     const migrationInstructions = [
@@ -449,7 +478,9 @@ for (const { title, handoff, pinnedReceiver } of rehearsals) test(
             async getMultipleAccountsInfoAndContext(keys: PublicKey[]) {
               assert.equal(keys.length, 2, "The hold initially has no submission attempts");
               assert.equal(
-                await recordSourceMigrationSubmission(sourceDb, deployment, f.bank, command, target, abandoned.raw),
+                await recordSourceMigrationSubmission(
+                  sourceDb, deployment, f.bank, command, target, abandoned.raw, receivingWriterDb,
+                ),
                 abandoned.signature,
               );
               return f.bank.getMultipleAccountsInfoAndContext(keys);
@@ -459,7 +490,9 @@ for (const { title, handoff, pinnedReceiver } of rehearsals) test(
           assert.equal(stagedDuringRead.reason, "awaiting_finality");
           for (const attempt of [abandoned, broadcast, abandoned]) {
             assert.equal(
-              await recordSourceMigrationSubmission(sourceDb, deployment, f.bank, command, target, attempt.raw),
+              await recordSourceMigrationSubmission(
+                sourceDb, deployment, f.bank, command, target, attempt.raw, receivingWriterDb,
+              ),
               attempt.signature,
             );
           }
@@ -478,6 +511,8 @@ for (const { title, handoff, pinnedReceiver } of rehearsals) test(
           assert.equal(pending.reason, "awaiting_finality");
           assert.deepEqual(pending.hold, hold);
           assert.deepEqual(transactionReads.slice(beforeReads).sort(), expected);
+          if (receivingWriterDb)
+            await checkSourceMigrationReceivingReadiness(sourceDb, receivingWriterDb, deployment, command, target);
           signature = await f.bank.sendRawTransaction(broadcast.raw);
           assert.equal(signature, broadcast.signature);
           assert.equal(records.has(abandoned.signature), false);
@@ -568,7 +603,7 @@ for (const { title, handoff, pinnedReceiver } of rehearsals) test(
       privateAtoms: "0", reservedAtoms: "0",
     });
     const resumedSource = new Database(DATABASE, sourceDb.schema, sourceDb.migrationVersions);
-    const resumedSuccessor = new Database(DATABASE, successorDb.schema, successorDb.migrationVersions);
+    const resumedSuccessor = new Database(receivingDatabase, successorDb.schema, successorDb.migrationVersions);
     t.after(() => Promise.all([resumedSource.close(), resumedSuccessor.close()]));
     const upgraded = handoff ? null : new Database(DATABASE, sourceDb.schema, [...sourceDb.migrationVersions, 10]);
     if (upgraded) {
@@ -626,7 +661,7 @@ for (const { title, handoff, pinnedReceiver } of rehearsals) test(
       ]);
       const resume = (receipt = hold.receiptAddress, databaseUrl = DATABASE) => runChild(process.execPath, [
         recoveryCli, "--schema", sourceDb.schema, "--receipt", receipt,
-        ...(pinnedReceiver ? ["--pinned-receiver"] : []),
+        ...receiverFlags,
         "--min-context-slot", String(receiptSlot),
       ], { env: {
         DATABASE_URL: databaseUrl, MIGRATION_RPC_URL: rpc.url, MIGRATION_WITNESS_RPC_URL: witness.url,
@@ -718,7 +753,7 @@ for (const { title, handoff, pinnedReceiver } of rehearsals) test(
     if (handoff) {
       if (pinnedReceiver) {
         await rejectOtherReceiver();
-        const legacyReceiver = new Database(DATABASE, successorDb.schema, SUCCESSOR_CORROBORATION_VERSIONS);
+        const legacyReceiver = new Database(receivingDatabase, successorDb.schema, SUCCESSOR_CORROBORATION_VERSIONS);
         t.after(() => legacyReceiver.close());
         await assert.rejects(resumeReviewedSuccessorByReceipt(
           resumedSource, legacyReceiver, creditRpc, successorWitnessRpc, hold.receiptAddress, { suite: 1, review },
@@ -816,17 +851,21 @@ for (const { title, handoff, pinnedReceiver } of rehearsals) test(
       const creditFromOperator = async (receipt = hold.receiptAddress) => {
         const { stdout, stderr } = await runChild(process.execPath, [
           successorCli, "--source-schema", sourceDb.schema, "--successor-schema", successorDb.schema,
-          ...(pinnedReceiver ? ["--pinned-receiver"] : []),
+          ...receiverFlags,
           "--receipt", receipt, "--review-file", reviewFile, "--min-context-slot", String(receiptSlot),
         ], { env: {
           DATABASE_URL: DATABASE, MIGRATION_RPC_URL: firstProvider.url, MIGRATION_WITNESS_RPC_URL: secondProvider.url,
+          ...(fencedWriter ? { SUCCESSOR_DATABASE_URL: receivingDatabase } : {}),
         }, timeout: 20_000 });
         assert.equal(stderr, "");
         return JSON.parse(stdout) as { state: string; credit?: SuccessorReceiptCredit };
       };
       assert.deepEqual(await creditFromOperator(programDataAddress.toBase58()), { state: "not_found" });
       assert.equal(firstProvider.requests.length + secondProvider.requests.length, 0);
-      const results = await Promise.all([creditFromOperator(), creditFromOperator()]);
+      // Fenced recovery may reject an attempt while its predecessor holds the source permit.
+      const results = fencedWriter
+        ? [await creditFromOperator(), await creditFromOperator()]
+        : await Promise.all([creditFromOperator(), creditFromOperator()]);
       const [first, retry] = results.map((result) => {
         assert.ok(result.state === "credited" && result.credit);
         return result.credit;
@@ -880,6 +919,26 @@ for (const { title, handoff, pinnedReceiver } of rehearsals) test(
     assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
       privateAtoms: amount, reservedAtoms: "0",
     });
+    if (fencedWriter) {
+      assert.ok(credit);
+      const { rows: permits } = await sourceDb.pool.query(
+        "SELECT permit_id, evidence_hash FROM source_migration_successor_credit_permits WHERE receipt_address=$1",
+        [hold.receiptAddress],
+      );
+      const { rows: claims } = await successorDb.pool.query(
+        `SELECT source_writer_claim_id AS permit_id, evidence_hash, operation_id
+         FROM successor_receipt_credits WHERE receipt_address=$1`,
+        [hold.receiptAddress],
+      );
+      assert.equal(permits.length, 1);
+      assert.deepEqual(claims, [{ ...permits[0], operation_id: credit.operationId }]);
+      const { rows: journal } = await successorDb.pool.query(
+        `SELECT operations.state, operations.amount::text, operations.source_receipt, journal.event_type
+         FROM operations JOIN journal ON journal.operation_id = operations.id WHERE operations.id=$1`,
+        [credit.operationId],
+      );
+      assert.deepEqual(journal, [{ state: "credited", amount, source_receipt: credit.operationId, event_type: "credit" }]);
+    }
     await assert.rejects(migrate());
 
     const recipient = Keypair.generate().publicKey;
