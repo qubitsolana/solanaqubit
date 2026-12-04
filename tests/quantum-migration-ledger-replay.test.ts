@@ -1009,7 +1009,7 @@ test("only an acknowledged pre-commit rollback allows another attempt under the 
   const admin = new Pool({ connectionString: peer.toString(), statement_timeout: 10_000 });
   const sourceUrl = new URL(DATABASE);
   sourceUrl.searchParams.set("options", `-c search_path=${sourceSchema} -c synchronous_commit=off`);
-  const sourceDb = new Database(sourceUrl.toString(), sourceSchema, SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS);
+  let sourceDb = new Database(sourceUrl.toString(), sourceSchema, SOURCE_MIGRATION_FENCED_WRITER_VERSIONS);
   const receiverFor = (name: string) => {
     const url = new URL(peer);
     url.pathname = `/${name}`;
@@ -1027,13 +1027,14 @@ test("only an acknowledged pre-commit rollback allows another attempt under the 
       await Promise.all([sourceDb.close(), admin.end()]);
     }
   });
-  const openingFunds = 300;
+  const openingFunds = 450;
   const sample = (prior = 0) => successorWriterFixture(prior, undefined, openingFunds);
+  const historical = sample();
   let racing = false;
   let arrivals = 0;
   let releaseRace!: () => void;
   const raceBarrier = new Promise<void>((resolve) => { releaseRace = resolve; });
-  const first = successorWriterFixture(0, async () => {
+  const first = successorWriterFixture(1, async () => {
     if (!racing) return;
     if (++arrivals === 4) releaseRace();
     await raceBarrier;
@@ -1054,26 +1055,11 @@ test("only an acknowledged pre-commit rollback allows another attempt under the 
   }, "fixture:rollback-source");
   await receiverLedger(original).deposit({
     id: "fixture:rollback-successor", owner: target.policy, recipient: target.policy,
-    mint: SOL_ASSET, amount: String(first.successorInitial),
+    mint: SOL_ASSET, amount: String(historical.successorInitial),
   }, "fixture:rollback-successor");
   await original.close();
   await admin.query(`CREATE DATABASE ${copyName} TEMPLATE ${originalName}`);
   original = receiverFor(originalName);
-  await sourceDb.pool.query(`
-    CREATE FUNCTION confirm_synchronous_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
-    BEGIN
-      IF current_setting('synchronous_commit') <> 'on' THEN
-        RAISE EXCEPTION 'fixture expected durable attempt journal';
-      END IF;
-      RETURN NEW;
-    END; $$;
-    CREATE TRIGGER confirm_synchronous_fixture BEFORE INSERT ON source_migration_successor_credit_attempts
-    FOR EACH ROW EXECUTE FUNCTION confirm_synchronous_fixture();
-    CREATE TRIGGER confirm_synchronous_fixture BEFORE INSERT ON source_migration_successor_credit_rollbacks
-    FOR EACH ROW EXECUTE FUNCTION confirm_synchronous_fixture();
-  `);
-  assert.equal((await sourceDb.pool.query("SHOW synchronous_commit")).rows[0].synchronous_commit, "off");
-
   async function settle(receipt: typeof first) {
     const { rpc, witness, command, target, transaction, signature } = receipt;
     const hold = await reserveSourceMigration(sourceDb, deployment, rpc, command, target, original);
@@ -1097,20 +1083,68 @@ test("only an acknowledged pre-commit rollback allows another attempt under the 
       WHERE p.receipt_address=$1 ORDER BY a.attempt_number`, [receipt.receipt],
   )).rows;
   const unresolved = /credit authorization.*unresolved/i;
-  await settle(first);
   await original.pool.query(`
     CREATE FUNCTION fail_rollback_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN RAISE EXCEPTION 'fixture rejects receiver journal before commit'; END; $$;
-    CREATE TRIGGER fail_rollback_fixture BEFORE INSERT ON journal
-    FOR EACH ROW EXECUTE FUNCTION fail_rollback_fixture();
   `);
+  const rejectReceiverJournal = () => original.pool.query(
+    "CREATE TRIGGER fail_rollback_fixture BEFORE INSERT ON journal FOR EACH ROW EXECUTE FUNCTION fail_rollback_fixture()",
+  );
+  const allowReceiverJournal = () => original.pool.query("DROP TRIGGER fail_rollback_fixture ON journal");
+  await settle(historical);
+  await rejectReceiverJournal();
+  await assert.rejects(credit(historical), /rejects receiver journal before commit/);
+  await allowReceiverJournal();
+  const readPermit = async (receipt: typeof first) => (await sourceDb.pool.query<{ permit_id: string }>(
+    "SELECT permit_id FROM source_migration_successor_credit_permits WHERE receipt_address=$1", [receipt.receipt],
+  )).rows[0]?.permit_id;
+  const legacyPermit = await readPermit(historical);
+  assert.ok(legacyPermit);
+
+  const extraSchemaUrl = new URL(sourceUrl);
+  extraSchemaUrl.searchParams.set("options", `-c search_path=${sourceSchema},public`);
+  const invalidUpgrade = new Database(extraSchemaUrl.toString(), sourceSchema, SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS);
+  try {
+    await assert.rejects(invalidUpgrade.migrate(), /exact fenced source rehearsal schema/i);
+  } finally {
+    await invalidUpgrade.close();
+  }
+  const upgraded = new Database(sourceUrl.toString(), sourceSchema, SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS);
+  try {
+    await upgraded.migrate();
+  } catch (error) {
+    await upgraded.close();
+    throw error;
+  }
+  await sourceDb.close();
+  sourceDb = upgraded;
+  await assert.rejects(resume(historical), unresolved);
+  assert.equal(await readPermit(historical), legacyPermit);
+  assert.deepEqual(await attempts(historical), []);
+  await sourceDb.pool.query(`
+    CREATE FUNCTION confirm_synchronous_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF current_setting('synchronous_commit') <> 'on' THEN
+        RAISE EXCEPTION 'fixture expected durable attempt journal';
+      END IF;
+      RETURN NEW;
+    END; $$;
+    CREATE TRIGGER confirm_synchronous_fixture BEFORE INSERT ON source_migration_successor_credit_attempts
+    FOR EACH ROW EXECUTE FUNCTION confirm_synchronous_fixture();
+    CREATE TRIGGER confirm_synchronous_fixture BEFORE INSERT ON source_migration_successor_credit_rollbacks
+    FOR EACH ROW EXECUTE FUNCTION confirm_synchronous_fixture();
+  `);
+  assert.equal((await sourceDb.pool.query("SHOW synchronous_commit")).rows[0].synchronous_commit, "off");
+
+  await settle(first);
+  await rejectReceiverJournal();
   await assert.rejects(credit(first), /rejects receiver journal before commit/);
   const oldAttempt = (await attempts(first))[0]!;
   assert.ok(oldAttempt.rolled_back);
   assert.equal(oldAttempt.attempt_number, "1");
-  await original.pool.query("DROP TRIGGER fail_rollback_fixture ON journal");
+  await allowReceiverJournal();
   assert.deepEqual(await receiverLedger(original).balance(target.policy, SOL_ASSET), {
-    privateAtoms: String(first.successorInitial), reservedAtoms: "0",
+    privateAtoms: String(historical.successorInitial), reservedAtoms: "0",
   });
   await assert.rejects(credit(first, copy), /different receiving writer/i);
   assert.deepEqual(await attempts(first), [oldAttempt]);
@@ -1137,7 +1171,7 @@ test("only an acknowledged pre-commit rollback allows another attempt under the 
   await assert.rejects(credit(first, copy), /different receiving writer/i);
   assert.equal((await attempts(first)).length, 2);
 
-  const commitFailure = sample(1);
+  const commitFailure = sample(2);
   await settle(commitFailure);
   await original.pool.query(`
     CREATE FUNCTION fail_commit_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1161,9 +1195,12 @@ test("only an acknowledged pre-commit rollback allows another attempt under the 
   assert.equal((await attempts(commitFailure))[0]?.rolled_back, false);
   await assert.rejects(resume(commitFailure), unresolved);
 
-  for (const [phase, receipt] of [["rollback", sample(2)], ["disconnect", sample(3)], ["commit", sample(4)]] as const) {
+  for (const [phase, receipt] of [
+    ["rollback", sample(3)], ["disconnect", sample(4)], ["commit", sample(5)], ["aborted", sample(6)],
+  ] as const) {
     await settle(receipt);
     const injected = new Error(`fixture interrupted ${phase} reply`);
+    let commitCommand: string | undefined;
     original.atomic = (work, options) => {
       if (!options) return atomic(work, options);
       let restore: (() => void) | undefined;
@@ -1182,32 +1219,97 @@ test("only an acknowledged pre-commit rollback allows another attempt under the 
           const result = Reflect.apply(query, this, args);
           if (phase === "commit" && args[0] === "COMMIT")
             return Promise.resolve(result).then(() => { throw injected; });
+          if (phase === "aborted" && args[0] === "COMMIT")
+            return Promise.resolve(result).then((reply: { command: string }) => {
+              commitCommand = reply.command;
+              return reply;
+            });
           return result;
         } as typeof tx.query;
         const result = await work(tx);
         if (phase === "rollback") throw injected;
+        if (phase === "aborted") await assert.rejects(tx.query("SELECT 1 / 0"), { code: "22012" });
         return result;
       }, options).finally(() => restore?.());
     };
     try {
-      await assert.rejects(credit(receipt), /fixture interrupted|transaction connection was lost/i);
+      await assert.rejects(credit(receipt), phase === "aborted"
+        ? /did not acknowledge the transaction commit/i : /fixture interrupted|transaction connection was lost/i);
     } finally {
       original.atomic = atomic;
     }
     const [attempt] = await attempts(receipt);
     assert.equal(attempt?.rolled_back, false);
+    if (phase === "aborted") assert.equal(commitCommand, "ROLLBACK");
     if (phase === "commit") assert.equal((await resume(receipt)).state, "credited");
     else await assert.rejects(resume(receipt), unresolved);
     await assert.rejects(credit(receipt, copy), /different receiving writer/i);
     assert.deepEqual(await attempts(receipt), [attempt]);
   }
+
+  const sourceProofFailure = sample(7);
+  await settle(sourceProofFailure);
+  await rejectReceiverJournal();
+  await sourceDb.pool.query(`
+    CREATE FUNCTION fail_rollback_marker_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'fixture refused source rollback marker'; END; $$;
+    CREATE TRIGGER fail_rollback_marker_fixture BEFORE INSERT ON source_migration_successor_credit_rollbacks
+    FOR EACH ROW EXECUTE FUNCTION fail_rollback_marker_fixture();
+  `);
+  await assert.rejects(credit(sourceProofFailure), /refused source rollback marker/);
+  await sourceDb.pool.query("DROP TRIGGER fail_rollback_marker_fixture ON source_migration_successor_credit_rollbacks");
+  await allowReceiverJournal();
+  const failedMarkerAttempts = await attempts(sourceProofFailure);
+  assert.equal(failedMarkerAttempts.length, 1);
+  assert.equal(failedMarkerAttempts[0]?.rolled_back, false);
+  await assert.rejects(resume(sourceProofFailure), unresolved);
+  assert.deepEqual(await attempts(sourceProofFailure), failedMarkerAttempts);
+
+  const sourceProofAckLost = sample(8);
+  await settle(sourceProofAckLost);
+  await rejectReceiverJournal();
+  const originalSourceAtomic = sourceDb.atomic.bind(sourceDb);
+  sourceDb.atomic = (work, options) => {
+    let restore: (() => void) | undefined;
+    let recording = false;
+    return originalSourceAtomic((tx) => {
+      const query = tx.query;
+      restore = () => { tx.query = query; };
+      tx.query = function (this: Tx, ...args: unknown[]) {
+        if (typeof args[0] === "string" && args[0].includes("INSERT INTO source_migration_successor_credit_rollbacks"))
+          recording = true;
+        const result = Reflect.apply(query, this, args);
+        if (recording && args[0] === "COMMIT")
+          return Promise.resolve(result).then(() => { throw new Error("fixture lost the acknowledged source rollback marker"); });
+        return result;
+      } as typeof tx.query;
+      return work(tx);
+    }, options).finally(() => restore?.());
+  };
+  try {
+    await assert.rejects(credit(sourceProofAckLost), /lost the acknowledged source rollback marker/);
+  } finally {
+    sourceDb.atomic = originalSourceAtomic;
+    await allowReceiverJournal();
+  }
+  const storedSourceProof = (await attempts(sourceProofAckLost))[0]!;
+  assert.ok(storedSourceProof.rolled_back);
+  const creditedFromSourceProof = await resume(sourceProofAckLost);
+  assert.equal(creditedFromSourceProof.state, "credited");
+  assert.deepEqual(await resume(sourceProofAckLost), creditedFromSourceProof);
+  const retryAttempts = await attempts(sourceProofAckLost);
+  assert.equal(retryAttempts.length, 2);
+  assert.deepEqual(retryAttempts[0], storedSourceProof);
+  assert.equal(retryAttempts[1]?.permit_id, storedSourceProof.permit_id);
+  assert.equal(retryAttempts[1]?.rolled_back, false);
+
   assert.deepEqual(await receiverLedger(original).balance(target.policy, SOL_ASSET), {
-    privateAtoms: String(first.successorInitial + first.amount * 2), reservedAtoms: "0",
+    privateAtoms: String(historical.successorInitial + first.amount * 3), reservedAtoms: "0",
   });
   assert.deepEqual(await receiverLedger(copy).balance(target.policy, SOL_ASSET), {
-    privateAtoms: String(first.successorInitial), reservedAtoms: "0",
+    privateAtoms: String(historical.successorInitial), reservedAtoms: "0",
   });
-  assert.deepEqual(await source.balance(command.policy, SOL_ASSET), {
-    privateAtoms: String(openingFunds - first.amount * 5), reservedAtoms: "0",
+  assert.deepEqual(await new Ledger(sourceDb, deployment.sourceConfigId, canonical).balance(command.policy, SOL_ASSET), {
+    privateAtoms: String(openingFunds - first.amount * 9), reservedAtoms: "0",
   });
 });

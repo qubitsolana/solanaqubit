@@ -1,7 +1,10 @@
 BEGIN;
 DO $$
+DECLARE
+  rehearsal_schema name := pg_catalog.current_schema();
 BEGIN
-  IF current_schema() !~ '^qubit_source_rehearsal_[a-z0-9_]{1,31}$'
+  IF rehearsal_schema !~ '^qubit_source_rehearsal_[a-z0-9_]{1,31}$'
+     OR pg_catalog.current_schemas(false) IS DISTINCT FROM ARRAY[rehearsal_schema]
      OR pg_catalog.pg_my_temp_schema() <> 0
      OR NOT EXISTS (SELECT 1 FROM deployment_state WHERE singleton AND mode='isolated')
      OR (SELECT array_agg(version ORDER BY version) FROM schema_migrations)

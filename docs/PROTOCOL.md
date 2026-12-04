@@ -186,7 +186,7 @@ Source version 22 adds an append-only attempt journal to the fenced source ledge
 
 The immutable receipt permit stays on the authoritative source. Before the receiver writes, the source records one active attempt under that permit. The original, verified receiver connection must acknowledge `ROLLBACK` before any `COMMIT` request for the source to record that attempt as rolled back. A later credit request can start another attempt under the same permit after repeating the custody and writer checks. The receiver records the same permit with the credited operation.
 
-A disconnected connection, an unacknowledged rollback, a commit error, or a crash before the rollback record commits can leave the attempt unresolved. Resume by checking the exact existing credit and keep the original receiver and authoritative source journal for investigation. Use these tools only on the isolated rehearsal ledgers.
+A disconnected connection, an unacknowledged rollback, a commit error, or a crash before the rollback record commits can leave the attempt unresolved. If the source committed the rollback record before losing its reply, the next request can use that durable record. Resume unknown attempts by checking the exact existing credit and keep the original receiver and authoritative source journal for investigation. Use these tools only on the isolated rehearsal ledgers.
 
 ## Rehearse a withdrawal from a compatible successor
 

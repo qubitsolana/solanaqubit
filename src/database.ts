@@ -168,11 +168,15 @@ export class Database {
         assertConnected();
         const begin = await tx.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
         transactionStarted = begin.command === "BEGIN";
+        if (options && !transactionStarted)
+          throw new Error("Database did not acknowledge the transaction start.");
         assertConnected();
         const result = await work(tx);
         assertConnected();
         commitAttempted = true;
-        await tx.query("COMMIT");
+        const commit = await tx.query("COMMIT");
+        if (options && commit.command !== "COMMIT")
+          throw new Error("Database did not acknowledge the transaction commit.");
         return result;
       } catch (error) {
         let rollbackConfirmed = false;
