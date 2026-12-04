@@ -225,6 +225,8 @@ export async function exportFrozen(
       balances,
     };
     await tx.query("INSERT INTO payment_migration_export(snapshot) VALUES($1)", [snapshot]);
+    // Version the locked state row so snapshots taken before the seal cannot thaw it.
+    await tx.query("UPDATE deployment_state SET mode='frozen' WHERE singleton");
     return snapshot;
   });
 }
@@ -317,6 +319,10 @@ export async function importApproved(
   }
 
   await ledger.db.atomic(async (tx) => {
+    // Lock before the first read so concurrent asset registration is either
+    // included in the inventory check or held until the import commits.
+    await tx.query("LOCK TABLE deployment_state IN EXCLUSIVE MODE");
+    await tx.query("LOCK TABLE assets IN SHARE ROW EXCLUSIVE MODE");
     if (await checkReceiver(tx)) return;
     for (const [i, row] of balances.entries()) {
       const receipt = `migration:${id}:${i}`;

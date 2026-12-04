@@ -52,7 +52,25 @@ test("a frozen migration binds one approval to one receiver and credits its exac
   );
   await assert.rejects(exportFrozen(source.db, receiver), { code: "pending_deposits" });
   await source.db.pool.query("UPDATE pending_deposits SET state='expired' WHERE receipt='unresolved-deposit'");
-  const snapshot = await exportFrozen(source.db, receiver);
+  const stale = await source.db.pool.connect();
+  let snapshot;
+  try {
+    await stale.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    await stale.query("SELECT mode FROM deployment_state WHERE singleton");
+    const exports = await Promise.all([
+      exportFrozen(source.db, receiver),
+      exportFrozen(source.db, receiver),
+    ]);
+    [snapshot] = exports;
+    assert.deepEqual(exports[1], snapshot);
+    await assert.rejects(
+      stale.query("UPDATE deployment_state SET mode='serving'"),
+      { code: "40001" },
+    );
+  } finally {
+    await stale.query("ROLLBACK");
+    stale.release();
+  }
   assert.equal(snapshot.format, "qubit-balance-snapshot-v2");
   assert.deepEqual(snapshot.receiver, receiver);
   assert.deepEqual(snapshot.balances, [{ owner, mint: source.mint, available: "100" }]);
@@ -88,7 +106,7 @@ test("a frozen migration binds one approval to one receiver and credits its exac
     source: "test-source",
     createdAt: snapshot.createdAt,
     pendingWithdrawals: 0 as const,
-    balances: snapshot.balances,
+    balances: [{ owner, mint: source.mint, available: "100" }],
   };
   assert.equal(
     snapshotMessage(oldPrepared),
@@ -146,10 +164,39 @@ test("a frozen migration binds one approval to one receiver and credits its exac
     checked.add(mint);
     return mint === source.mint ? "100" : "0";
   };
-  const [first, concurrent] = await Promise.all([
+  let markCreditStarted!: () => void;
+  let resumeCredit!: () => void;
+  const creditStarted = new Promise<void>((resolve) => { markCreditStarted = resolve; });
+  const creditMayContinue = new Promise<void>((resolve) => { resumeCredit = resolve; });
+  const deposit = dest.ledger.deposit.bind(dest.ledger);
+  dest.ledger.deposit = async (...args) => {
+    markCreditStarted();
+    await creditMayContinue;
+    return deposit(...args);
+  };
+  const imports = Promise.all([
     importApproved(dest.ledger, snapshot, signature, policy, exactBacking),
     importApproved(dest.ledger, snapshot, signature, policy, exactBacking),
   ]);
+  try {
+    await Promise.race([creditStarted, imports]);
+    const registration = await dest.db.pool.connect();
+    try {
+      await registration.query("BEGIN");
+      await registration.query("SET LOCAL lock_timeout='100ms'");
+      await assert.rejects(registration.query(
+        "INSERT INTO assets(mint,symbol,decimals) VALUES($1,'UNAPPROVED',6)",
+        [Keypair.generate().publicKey.toBase58()],
+      ), { code: "55P03" });
+    } finally {
+      await registration.query("ROLLBACK");
+      registration.release();
+    }
+  } finally {
+    resumeCredit();
+  }
+  const [first, concurrent] = await imports;
+  dest.ledger.deposit = deposit;
   assert.equal(concurrent, first);
   assert.deepEqual(checked, new Set(mints));
   assert.equal(
