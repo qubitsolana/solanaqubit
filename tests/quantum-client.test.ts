@@ -15,6 +15,7 @@ import {
 import {
   RECOVER,
   SOL_ASSET,
+  destinationRecoveryMessage,
   quantumMessage,
   commandJson,
   toBase64,
@@ -217,6 +218,90 @@ test("recovery requires an open replacement key through approval", async (t) => 
           scenario === "locked before review" ? [] : ["/v3/recovery/prepare"],
         );
         assert.equal(signatures, 0);
+      }
+    });
+  }
+});
+
+test("opt-in recovery gets the replacement wallet signature before authorizing the move", async (t) => {
+  for (const scenario of ["confirmed", "missing requirement", "wallet changed"] as const) {
+    await t.test(scenario, async () => {
+      const config = settings();
+      const key = RecoveryKey.generate();
+      const next = RecoveryKey.generate();
+      t.after(() => {
+        key.destroy();
+        next.destroy();
+      });
+      const policy = keyAddress();
+      const newWallet = keyAddress();
+      const planId = "12345678-1234-1234-1234-123456789abc";
+      const fingerprint = keyFingerprint(next.publicKey);
+      const command = {
+        kind: RECOVER,
+        policy,
+        epoch: "7",
+        nonce: randomBytes(32),
+        asset: SOL_ASSET,
+        amount: "0",
+        destination: newWallet,
+        nextKey: keyAddress(),
+        nextKeyHash: fingerprint,
+        expiresAt: String(Math.floor(Date.now() / 1000) + 300),
+      };
+      const message = quantumMessage(config.programId, config.configId, Buffer.from(config.domain, "base64"), command);
+      const walletSignature = randomBytes(64);
+      const events: string[] = [];
+      const sign = key.sign.bind(key);
+      key.sign = (data) => {
+        events.push("recovery key");
+        return sign(data);
+      };
+      let connected = newWallet;
+      const destinationSigner = {
+        address: () => connected,
+        signMessage: async (data: Uint8Array) => {
+          events.push("wallet");
+          assert.deepEqual(data, destinationRecoveryMessage(planId, message, newWallet));
+          if (scenario === "wallet changed") connected = keyAddress();
+          return walletSignature;
+        },
+      };
+      const result = { policy, wallet: newWallet, epoch: "8" };
+      const transport: QuantumTransport = async <T>(path: string, body?: unknown) => {
+        if (path === "/v3/recovery/prepare") {
+          events.push("prepare");
+          assert.equal((body as { requireDestinationProof: boolean }).requireDestinationProof, true);
+          return {
+            id: planId,
+            policy,
+            keyRecord: command.nextKey,
+            publicKey: toBase64(next.publicKey),
+            keyFingerprint: toBase64(fingerprint),
+            command: commandJson(command),
+            message: toBase64(message),
+            expiresAt: command.expiresAt,
+            newWalletVerified: true,
+            destinationProofRequired: scenario !== "missing requirement",
+          } as T;
+        }
+        assert.equal(path, "/v3/recovery/complete");
+        events.push("complete");
+        assert.equal((body as { destinationSignature: string }).destinationSignature, toBase64(walletSignature));
+        return result as T;
+      };
+      const client = new QuantumClient(config, transport);
+      const recover = () => client.recover(key, policy, newWallet, next, { destinationSigner });
+
+      if (scenario === "confirmed") {
+        assert.deepEqual(await recover(), result);
+        assert.deepEqual(events, ["prepare", "wallet", "recovery key", "complete"]);
+      } else if (scenario === "missing requirement") {
+        await assert.rejects(recover(), /require confirmation/);
+        assert.deepEqual(events, ["prepare"]);
+      } else {
+        await assert.rejects(recover(), /replacement wallet changed/);
+        assert.deepEqual(events, ["prepare", "wallet"]);
       }
     });
   }

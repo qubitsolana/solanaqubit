@@ -111,13 +111,14 @@ export function createQuantumApplication(
               newWallet: b.newWallet,
               publicKey: b.publicKey,
               requireNewWallet: b.requireNewWallet,
+              requireDestinationProof: b.requireDestinationProof,
             }),
           );
         if (path === "/v3/recovery/complete")
           return send(
             res,
             200,
-            await service.completePlan("recover", b.id, b.signature),
+            await service.completePlan("recover", b.id, b.signature, b.destinationSignature),
           );
         if (path === "/v3/auth/challenge")
           return send(res, 200, await service.challenge(b.policy));

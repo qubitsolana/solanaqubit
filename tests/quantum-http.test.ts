@@ -1,10 +1,13 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
-import { Keypair } from "@solana/web3.js";
+import { Keypair, PublicKey } from "@solana/web3.js";
 import { RecoveryKey } from "../src/quantum/crypto.js";
+import { destinationRecoveryMessage, parseCommand } from "../src/quantum/messages.js";
 import { createQuantumApplication } from "../src/quantum/server.js";
+import { loadCommand } from "../src/quantum/service.js";
 import { serviceFixture } from "./quantum-service-support.js";
+import { signed } from "./support.js";
 
 async function quantumHttpFixture(t: TestContext) {
   const f = await serviceFixture();
@@ -153,4 +156,95 @@ test("quantum HTTP verifies a different linked wallet only when requested", asyn
   assert.equal(result.status, 200);
   assert.equal(result.body.wallet, newWallet);
   assert.equal(result.body.epoch, "2");
+});
+
+test("quantum HTTP requires proof from the destination wallet for opted-in recovery and replay", async (t) => {
+  const { f, request } = await quantumHttpFixture(t);
+  const account = await f.enroll();
+  const nextKey = RecoveryKey.generate();
+  const destination = Keypair.generate();
+  const wrongWallet = Keypair.generate();
+  t.after(() => {
+    account.key.destroy();
+    nextKey.destroy();
+  });
+
+  const input = {
+    policy: account.policy,
+    newWallet: destination.publicKey.toBase58(),
+    publicKey: Buffer.from(nextKey.publicKey).toString("base64"),
+    requireDestinationProof: true,
+  };
+  const prepare = (extra = {}) => request("/v3/recovery/prepare", { ...input, ...extra });
+  const complete = (data: unknown) => request("/v3/recovery/complete", data);
+  const invalidMode = await prepare({ requireDestinationProof: "true" });
+  assert.equal(invalidMode.status, 400);
+  assert.equal(invalidMode.body.code, "invalid_recovery_mode");
+  const sameWallet = await prepare({ newWallet: account.wallet, requireNewWallet: false });
+  assert.equal(sameWallet.status, 400);
+  assert.equal(sameWallet.body.code, "same_recovery_wallet");
+  // This canonical curve point is not a signing wallet.
+  const point = new Uint8Array(32);
+  point[0] = 1;
+  const invalidWallet = await prepare({ newWallet: new PublicKey(point).toBase58() });
+  assert.equal(invalidWallet.status, 400);
+  assert.equal(invalidWallet.body.code, "invalid_destination_wallet");
+
+  const first = await prepare();
+  const second = await prepare();
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  assert.equal(first.body.destinationProofRequired, true);
+  assert.equal(first.body.newWalletVerified, true);
+  assert.equal(parseCommand(first.body.command).destination, input.newWallet);
+  const { rows: [stored] } = await f.db.pool.query(
+    "SELECT command FROM quantum_plans WHERE id=$1",
+    [first.body.id],
+  );
+  assert.equal(stored.command.destinationProofRequired, true);
+  assert.deepEqual(stored.command.command, first.body.command);
+  // Legacy workers must fail closed when handed this stored plan.
+  assert.throws(() => loadCommand(stored.command), { code: "invalid_encoding" });
+
+  const proofText = (plan: { id: string; message: string }) => new TextDecoder().decode(
+    destinationRecoveryMessage(plan.id, Buffer.from(plan.message, "base64"), input.newWallet),
+  );
+  const createKey = t.mock.method(f.rail, "createKey");
+  const recover = t.mock.method(f.rail, "recover");
+  const authorization = {
+    id: first.body.id,
+    signature: Buffer.from(account.key.sign(Buffer.from(first.body.message, "base64"))).toString("base64"),
+  };
+  const missing = await complete({ ...authorization, requireDestinationProof: false });
+  assert.equal(missing.status, 400);
+  assert.equal(missing.body.code, "invalid_encoding");
+  const truncated = await complete({
+    ...authorization,
+    destinationSignature: Buffer.alloc(63).toString("base64"),
+  });
+  assert.equal(truncated.status, 400);
+  assert.equal(truncated.body.code, "invalid_encoding");
+  for (const incorrect of [
+    signed(wrongWallet, proofText(first.body)),
+    signed(destination, proofText(second.body)),
+  ]) {
+    const rejected = await complete({ ...authorization, destinationSignature: incorrect });
+    assert.equal(rejected.status, 401);
+    assert.equal(rejected.body.code, "invalid_destination_signature");
+  }
+  assert.equal(createKey.mock.callCount(), 0);
+  assert.equal(recover.mock.callCount(), 0);
+  assert.equal((await f.service.session(account.token)).wallet, account.wallet);
+
+  const approved = { ...authorization, destinationSignature: signed(destination, proofText(first.body)) };
+  const result = await complete(approved);
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.body, { policy: account.policy, wallet: input.newWallet, epoch: "1" });
+  await assert.rejects(f.service.session(account.token), { code: "unauthorized" });
+  assert.equal((await complete(authorization)).status, 400);
+  const idempotent = await complete(approved);
+  assert.equal(idempotent.status, 200);
+  assert.deepEqual(idempotent.body, result.body);
+  assert.equal(createKey.mock.callCount(), 1);
+  assert.equal(recover.mock.callCount(), 1);
 });
