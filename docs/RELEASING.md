@@ -71,6 +71,16 @@ When a protected operation detects that its lock session disconnected, it cancel
 
 A lost transaction connection is discarded and its result is reported as unresolved. Retried enrollment and recovery plans must verify the finalized wallet, key record and epoch before completing bookkeeping and clearing the stored allocation key.
 
+### Enable protected deposit history
+
+Use the reviewed, attested backend image and the existing protected database and signer settings. The default continues to use schema versions `[1, 2, 3, 4, 21]`. Drain the protected HTTP server and stop both reconciliation pollers before applying the additive migration. It creates an empty attempt table and index, but adding foreign keys needs locks on the existing account and asset tables. A competing lock times out after 1.5 seconds and rolls back the migration transaction. A successful retry uses the same packaged SQL and checksums.
+
+Run the protected CLI with `ZER0_QUANTUM_DEPOSIT_HISTORY_ENABLED=true` and `--migrate`. The migrator requires the exact v21 checksums in `zer0_quantum` or an already completed installation. It verifies the primary and durability setting, then applies schema 23 and its checksum under the existing schema advisory lock in one acknowledged transaction. This command uses the usual read-only chain checks and does not start the signer or the serving process. After a lost command response, run verification or retry the same packaged migration to determine what committed.
+
+With the same flag, run `node build/src/quantum/cli.js --verify-deposit-history` against the intended database using the serving login. This uses a read-only transaction to confirm the installed checksums, the primary and durability setting, the attempt table, index, immutability triggers and runtime privileges. It needs no RPC, payer or signer. With the flag enabled, `serve` requires this verification to pass and never applies schema 23 itself. Before exposing the upgraded backend, confirm `/v3/config` advertises `depositHistoryVersion: 1` alongside the existing exact transaction status capability. The frontend can check the authenticated recent and recorded-status endpoints without submitting a deposit.
+
+Keep the additive migration and recorded attempts if you roll back. An older image can still serve the same ledger and exact in-tab deposit status. It will relay new deposits without recording history. Keep a verified image that supports schema 23 available for rollback once history is enabled, so new submissions keep their recoverable records.
+
 ## Rehearse an ordinary payment ledger migration
 
 Use separate, disposable source and receiving schemas with `PAYMENT_MIGRATION_VERSIONS` from `src/migration.ts`. The ordinary and protected runtimes keep their existing schema versions. Migration 016 creates a ledger identity and records the sealed export and accepted approval.

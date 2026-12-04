@@ -213,7 +213,7 @@ test("startup migration reaches the database without opening the payer or signer
   assert.deepEqual(f.signerCalls, []);
 });
 
-test("startup migrates a fresh database and serves health until a clean shutdown", async (t) => {
+async function disposableDatabase(t: TestContext) {
   const url = new URL(process.env.TEST_DATABASE_URL ?? databaseFixture);
   if (!["postgresql:", "postgres:"].includes(url.protocol) ||
     !["127.0.0.1", "localhost"].includes(url.hostname) || url.port !== "55439" ||
@@ -234,12 +234,17 @@ test("startup migrates a fresh database and serves health until a clean shutdown
   await admin.query(`CREATE DATABASE ${database}`);
   created = true;
   url.pathname = `/${database}`;
+  return url.toString();
+}
+
+test("startup migrates a fresh database and serves health until a clean shutdown", async (t) => {
+  const database = await disposableDatabase(t);
   const f = await fixture(t);
-  const env = { ...f.env, ZER0_QUANTUM_DATABASE_URL: url.toString() };
+  const env = { ...f.env, ZER0_QUANTUM_DATABASE_URL: database };
   const migrated = await run(["--migrate"], env);
   assert.equal(migrated.status, 0, migrated.stderr);
   assert.deepEqual(f.signerCalls, []);
-  const db = new Pool({ connectionString: url.toString(), connectionTimeoutMillis: 5_000 });
+  const db = new Pool({ connectionString: database, connectionTimeoutMillis: 5_000 });
   try {
     const { rows } = await db.query<{ version: number }>("SELECT version FROM zer0_quantum.schema_migrations ORDER BY version");
     assert.deepEqual(rows.map(({ version }) => version), [1, 2, 3, 4, 21]);
@@ -279,5 +284,119 @@ test("startup migrates a fresh database and serves health until a clean shutdown
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await closed;
+  }
+});
+
+test("protected history activation requires a durable, exact v21 precursor and leaves the default compatible", async (t) => {
+  const connectionString = await disposableDatabase(t);
+  const f = await fixture(t);
+  const base = { ...f.env, ZER0_QUANTUM_DATABASE_URL: connectionString };
+  const enabled = { ...base, ZER0_QUANTUM_DEPOSIT_HISTORY_ENABLED: "true" };
+  const verify = { ZER0_QUANTUM_ENABLED: "true", ZER0_QUANTUM_SCHEMA: "zer0_quantum",
+    ZER0_QUANTUM_DEPOSIT_HISTORY_ENABLED: "true", ZER0_QUANTUM_DATABASE_URL: connectionString };
+  const db = new Pool({ connectionString, connectionTimeoutMillis: 5_000 });
+  try {
+    const schema = "zer0_quantum";
+    const versions = async () => (await db.query<{ version: number }>(
+      "SELECT version FROM zer0_quantum.schema_migrations ORDER BY version")).rows.map(({ version }) => version);
+    const historyPresent = async () => (await db.query<{ present: boolean }>(
+      "SELECT to_regclass('zer0_quantum.quantum_deposit_attempts') IS NOT NULL AS present")).rows[0]!.present;
+    assert.notEqual((await run(["--migrate"], enabled)).status, 0);
+    assert.equal((await db.query("SELECT to_regnamespace($1) AS schema", [schema])).rows[0]!.schema, null);
+    assert.equal((await run(["--migrate"], base)).status, 0);
+    assert.deepEqual(await versions(), [1, 2, 3, 4, 21]);
+    assert.notEqual((await run(["--verify-deposit-history"], verify)).status, 0);
+    assert.equal(await historyPresent(), false);
+
+    const payer = Keypair.generate();
+    await writeFile(base.ZER0_QUANTUM_PAYER_FILE, JSON.stringify(Array.from(payer.secretKey)), { mode: 0o600 });
+    const premature = await run(["serve"], enabled);
+    assert.notEqual(premature.status, 0);
+    assert.match(premature.stderr, /Quantum deposit history verification failed/);
+    assert.equal(await historyPresent(), false);
+
+    const policy = Keypair.generate().publicKey.toBase58();
+    await db.query(`INSERT INTO zer0_quantum.assets(mint,symbol,decimals,backing) VALUES($1,'SOL',9,42)`, [SOL_ASSET]);
+    await db.query(`INSERT INTO zer0_quantum.balances(mint,owner,available) VALUES($1,$2,42)`, [SOL_ASSET, policy]);
+    await db.query("INSERT INTO zer0_quantum.schema_migrations(version,checksum) VALUES(22,'fixture-unexpected')");
+    assert.notEqual((await run(["--migrate"], enabled)).status, 0);
+    assert.equal(await historyPresent(), false);
+    await db.query("DELETE FROM zer0_quantum.schema_migrations WHERE version=22");
+
+    const locker = await db.connect();
+    try {
+      await locker.query("BEGIN");
+      await locker.query("SELECT pg_advisory_xact_lock(hashtextextended('schema:zer0_quantum',0))");
+      const start = Date.now();
+      assert.notEqual((await run(["--migrate"], enabled)).status, 0);
+      assert.ok(Date.now() - start < 7_000, "activation should use the bounded schema lock timeout");
+      assert.deepEqual(await versions(), [1, 2, 3, 4, 21]);
+      assert.equal(await historyPresent(), false);
+      await locker.query("ROLLBACK");
+      await locker.query("BEGIN");
+      await locker.query("LOCK TABLE zer0_quantum.quantum_accounts IN ROW EXCLUSIVE MODE");
+      assert.notEqual((await run(["--migrate"], enabled)).status, 0);
+      assert.deepEqual(await versions(), [1, 2, 3, 4, 21]);
+      assert.equal(await historyPresent(), false);
+    } finally {
+      await locker.query("ROLLBACK");
+      locker.release();
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const migrated = await run(["--migrate"], enabled);
+      assert.equal(migrated.status, 0, migrated.stderr);
+    }
+    assert.deepEqual(await versions(), [1, 2, 3, 4, 21, 23]);
+    const rpcCount = f.rpcCalls.length;
+    const signerCount = f.signerCalls.length;
+    const installed = await run(["--verify-deposit-history"], verify);
+    assert.equal(installed.status, 0, installed.stderr);
+    assert.equal(installed.stdout.trim(), "Quantum deposit history schema verified.");
+    assert.equal(f.rpcCalls.length, rpcCount);
+    assert.equal(f.signerCalls.length, signerCount);
+
+    await db.query("ALTER TABLE zer0_quantum.quantum_deposit_attempts RENAME COLUMN message_hash TO altered_hash");
+    assert.notEqual((await run(["--verify-deposit-history"], verify)).status, 0);
+    await db.query("ALTER TABLE zer0_quantum.quantum_deposit_attempts RENAME COLUMN altered_hash TO message_hash");
+    await db.query("ALTER TABLE zer0_quantum.quantum_deposit_attempts DISABLE TRIGGER immutable_quantum_deposit_attempts");
+    assert.notEqual((await run(["--verify-deposit-history"], verify)).status, 0);
+    await db.query("ALTER TABLE zer0_quantum.quantum_deposit_attempts ENABLE TRIGGER immutable_quantum_deposit_attempts");
+    const { rows: [{ checksum }] } = await db.query("SELECT checksum FROM zer0_quantum.schema_migrations WHERE version=23");
+    await db.query("UPDATE zer0_quantum.schema_migrations SET checksum='fixture-changed' WHERE version=23");
+    assert.notEqual((await run(["--verify-deposit-history"], verify)).status, 0);
+    await db.query("UPDATE zer0_quantum.schema_migrations SET checksum=$1 WHERE version=23", [checksum]);
+
+    await f.releasePort();
+    for (const [env, expected] of [[enabled, 1], [base, undefined]] as const) {
+      const child = spawn(process.execPath, [...hardenedRuntime, cli], { env, stdio: ["ignore", "pipe", "pipe"] });
+      const closed = once(child, "close");
+      let stderr = "";
+      child.stderr.setEncoding("utf8").on("data", (value: string) => { stderr += value; });
+      try {
+        const listening = (async () => {
+          let output = "";
+          for await (const chunk of child.stdout.iterator({ destroyOnReturn: false })) {
+            output += chunk;
+            if (output.includes("listening")) return true;
+          }
+          return false;
+        })();
+        assert.equal(await Promise.race([listening, delay(8_000, false, { ref: false })]), true, stderr);
+        const response = await fetch(`http://127.0.0.1:${env.ZER0_QUANTUM_PORT}/v3/config`, { signal: AbortSignal.timeout(5_000) });
+        assert.equal(response.status, 200);
+        const config = await response.json();
+        assert.equal(config.depositHistoryVersion, expected);
+        assert.equal(config.depositStatusVersion, 1);
+        assert.equal(child.kill("SIGTERM"), true);
+        assert.deepEqual(await Promise.race([closed, delay(5_000, null, { ref: false })]), [0, null], stderr);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        await closed;
+      }
+    }
+    assert.deepEqual(await versions(), [1, 2, 3, 4, 21, 23]);
+    assert.equal((await db.query("SELECT available FROM zer0_quantum.balances WHERE mint=$1 AND owner=$2", [SOL_ASSET, policy])).rows[0]!.available, "42");
+  } finally {
+    await db.end();
   }
 });
