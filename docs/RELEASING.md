@@ -175,6 +175,8 @@ For an archive stage, save two captures as an array. Each capture has `provider`
 
 Before collecting live evidence, check each archive's ability to preserve numeric version `1` and inline `transactionConfig` on a known v1 reference transaction. Agave RPC 4.2.2 fixed older releases that could mislabel v1 and lose its inline config. The migration still requires legacy-format signatures for its approved atomic custody release. [Solana v1 guidance](https://solana.com/upgrades/larger-transaction-sizes)
 
+For every block, both captures must agree on the ordered transaction signatures, message versions, v1 inline configuration and finalized execution outcomes. This detects a version downgrade in either capture when the other preserves the original format. Verify the reference transaction on each provider before trusting agreement between them.
+
 For a custody bank, save one object with `genesis`, `block` and `batches`. Save the raw genesis and block header envelopes from the plan. Each batch has the ordered `addresses` from its request and the raw JSON-RPC `response`. The normalizer checks `context.slot` on every batch. `minContextSlot` sets a lower bound. An exact historical bank requires retained account-state receipts or a reviewed historical snapshot. Preserve the unmodified JSON numbers from RPC so large lamport values remain exact. [Solana getMultipleAccounts](https://solana.com/developers/docs/rpc/http/getmultipleaccounts)
 
 The normalized archive pair and bank objects feed the migration evidence and witness commands. Observers verify where each capture came from before signing. A provider label in a saved response does not establish its provenance.

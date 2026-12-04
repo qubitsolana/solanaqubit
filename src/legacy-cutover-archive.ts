@@ -1,4 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
 import { decode58 } from "./encoding.js";
+import { readLegacyArchiveTransactionVersion } from "./legacy-archive-transaction-version.js";
 
 export type LegacyBlockAnchor = { slot: number; blockhash: string };
 export type LegacyArchiveBlock = LegacyBlockAnchor & {
@@ -51,7 +53,17 @@ function readBlock(
   return block;
 }
 
-function firstSignature(value: unknown): string {
+function normalizedOutcome(value: unknown): unknown {
+  if (!isRecord(value) || Object.keys(value).length !== 1 ||
+      !Array.isArray(value.InstructionError) || value.InstructionError.length !== 2) return value;
+  const [index, error] = value.InstructionError;
+  // The Solana SDK changed this error from a string payload to a unit variant.
+  if (isRecord(error) && Object.keys(error).length === 1 && typeof error.BorshIoError === "string")
+    return { InstructionError: [index, "BorshIoError"] };
+  return value;
+}
+
+function transactionIdentity(value: unknown) {
   if (!isRecord(value) || !isRecord(value.transaction) || !isRecord(value.meta))
     throw new Error("Legacy archive requires full transactions and metadata.");
   const { err } = value.meta;
@@ -59,6 +71,12 @@ function firstSignature(value: unknown): string {
       !(typeof err === "string" && err.length > 0) &&
       !(isRecord(err) && Object.keys(err).length > 0))
     throw new Error("Legacy archive transaction is missing its final result.");
+  const outcome = normalizedOutcome(err);
+  const { status } = value.meta;
+  if (status !== undefined && (!isRecord(status) || Object.keys(status).length !== 1 ||
+      (err === null ? !Object.hasOwn(status, "Ok") || status.Ok !== null :
+        !Object.hasOwn(status, "Err") || !isDeepStrictEqual(normalizedOutcome(status.Err), outcome))))
+    throw new Error("Legacy archive transaction has contradictory finalized results.");
 
   const { message, signatures } = value.transaction;
   if (!isRecord(message) || !Array.isArray(message.accountKeys) || !message.accountKeys.length ||
@@ -67,7 +85,11 @@ function firstSignature(value: unknown): string {
     throw new Error("Legacy archive requires compiled getBlock transactions.");
   if (!Array.isArray(signatures) || !isBase58Bytes(signatures[0], 64))
     throw new Error("Legacy archive transaction is missing a canonical first signature.");
-  return signatures[0];
+  const version = readLegacyArchiveTransactionVersion(value.version, message, value.meta) ?? "legacy";
+  const config = version === 1 ? message.transactionConfig as Record<string, unknown> : undefined;
+  const budget = config ? [config.computeUnitLimit, config.heapSize, config.loadedAccountsDataSizeLimit,
+    config.priorityFee === null ? null : String(config.priorityFee)] : undefined;
+  return { signature: signatures[0], version, budget, outcome };
 }
 
 function pinnedWitness(
@@ -83,7 +105,7 @@ function pinnedWitness(
   return witness;
 }
 
-/** Compare full block coverage in (lower, upper] from two pinned archives. */
+/** Compare full block coverage and transaction framing in (lower, upper] from two pinned archives. */
 export function verifyLegacyCutoverArchive(
   witnesses: readonly [LegacyArchiveWitness, LegacyArchiveWitness],
   expected: ArchiveExpectation,
@@ -114,9 +136,15 @@ export function verifyLegacyCutoverArchive(
       throw new Error("Legacy archives disagree on the block's transaction sequence.");
 
     for (const [index, transaction] of a.transactions.entries()) {
-      const signature = firstSignature(transaction);
-      if (signature !== firstSignature(b.transactions[index]))
+      const leftTransaction = transactionIdentity(transaction);
+      const rightTransaction = transactionIdentity(b.transactions[index]);
+      const { signature, version, budget, outcome } = leftTransaction;
+      if (signature !== rightTransaction.signature)
         throw new Error("Legacy archives disagree on the block's transaction sequence.");
+      if (version !== rightTransaction.version || !isDeepStrictEqual(budget, rightTransaction.budget))
+        throw new Error("Legacy archives disagree on the transaction format or inline configuration.");
+      if (!isDeepStrictEqual(outcome, rightTransaction.outcome))
+        throw new Error("Legacy archives disagree on the finalized transaction outcome.");
       if (seen.has(signature))
         throw new Error("Legacy archive repeats a transaction signature.");
       seen.add(signature);
