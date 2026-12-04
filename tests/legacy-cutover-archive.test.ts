@@ -68,6 +68,46 @@ function versionOneTransaction(priorityFee: number | string = 1_000, computeUnit
   };
 }
 
+function projectedTransaction() {
+  const balance = (accountIndex: number, amount: string) => ({
+    accountIndex, mint: hash("J"), owner: hash("K"), programId: hash("L"),
+    uiTokenAmount: { amount, decimals: 6, uiAmount: null, uiAmountString: "0" },
+  });
+  return {
+    version: 0,
+    transaction: {
+      signatures: [signature("2"), signature("7"), signature("8")],
+      message: {
+        accountKeys: [hash("7"), hash("8"), hash("9"), hash("A"), hash("B")],
+        header: {
+          numRequiredSignatures: 3,
+          numReadonlySignedAccounts: 1,
+          numReadonlyUnsignedAccounts: 2,
+        },
+        recentBlockhash: lower.blockhash,
+        addressTableLookups: [{ accountKey: hash("C"), writableIndexes: [1, 2], readonlyIndexes: [3, 4] }],
+        instructions: [
+          { programIdIndex: 3, accounts: [0, 5, 7], data: "2" },
+          { programIdIndex: 4, accounts: [1, 6, 8], data: "3" },
+        ],
+      },
+    },
+    meta: {
+      err: null,
+      loadedAddresses: { writable: [hash("D"), hash("E")], readonly: [hash("F"), hash("G")] },
+      innerInstructions: [
+        { index: 0, instructions: [
+          { programIdIndex: 4, accounts: [5, 6], data: "4", stackHeight: 2 },
+          { programIdIndex: 3, accounts: [5, 7], data: "5", stackHeight: 3 },
+        ] },
+        { index: 1, instructions: [{ programIdIndex: 3, accounts: [6, 8], data: "6", stackHeight: 2 }] },
+      ],
+      preTokenBalances: [balance(5, "9007199254740993"), balance(6, "0")],
+      postTokenBalances: [balance(5, "9007199254740992"), balance(6, "1")],
+    },
+  };
+}
+
 function verifyPair(left: unknown, right: unknown) {
   const [a, b] = archives();
   a.blocks[0]!.transactions[0] = left;
@@ -204,4 +244,85 @@ test("older receipts without a version agree with explicitly legacy receipts", (
   const explicit = transaction("2");
   const { version, ...historical } = explicit;
   assert.doesNotThrow(() => verifyPair(explicit, historical));
+});
+
+type ProjectedTransaction = ReturnType<typeof projectedTransaction>;
+type ProjectionMutation = (receipt: ProjectedTransaction) => void;
+
+function expectProjectionDifference(mutations: [string, ProjectionMutation][]) {
+  const left = projectedTransaction();
+  for (const [label, mutate] of mutations) {
+    const right = structuredClone(left);
+    mutate(right);
+    assert.throws(() => verifyPair(left, right), /disagree/, label);
+  }
+}
+
+test("the first signature cannot conceal different signed messages or address resolution", () => {
+  expectProjectionDifference([
+    ["signed permissions", ({ transaction }) => { transaction.message.header.numReadonlySignedAccounts = 2; }],
+    ["unsigned permissions", ({ transaction }) => { transaction.message.header.numReadonlyUnsignedAccounts = 1; }],
+    ["recent blockhash", ({ transaction }) => { transaction.message.recentBlockhash = upper.blockhash; }],
+    ["secondary signature", ({ transaction }) => { transaction.signatures[1] = signature("9"); }],
+    ["ordered signatures", ({ transaction: { signatures } }) => {
+      [signatures[1], signatures[2]] = [signatures[2]!, signatures[1]!];
+    }],
+    ["ordered static addresses", ({ transaction: { message: { accountKeys } } }) => {
+      [accountKeys[3], accountKeys[4]] = [accountKeys[4]!, accountKeys[3]!];
+    }],
+    ["lookup table address", ({ transaction }) => { transaction.message.addressTableLookups[0]!.accountKey = hash("H"); }],
+    ["lookup indexes", ({ transaction }) => { transaction.message.addressTableLookups[0]!.writableIndexes.reverse(); }],
+    ["ordered writable loaded addresses", ({ meta }) => { meta.loadedAddresses.writable.reverse(); }],
+    ["ordered readonly loaded addresses", ({ meta }) => { meta.loadedAddresses.readonly.reverse(); }],
+    ["instruction program", ({ transaction }) => { transaction.message.instructions[0]!.programIdIndex = 4; }],
+    ["instruction account order", ({ transaction }) => { transaction.message.instructions[0]!.accounts.reverse(); }],
+    ["instruction bytes", ({ transaction }) => { transaction.message.instructions[0]!.data = "7"; }],
+    ["instruction order", ({ transaction }) => { transaction.message.instructions.reverse(); }],
+  ]);
+});
+
+test("archive agreement covers CPI sequence, stack depth and exact token state", () => {
+  expectProjectionDifference([
+    ["CPI program", ({ meta }) => { meta.innerInstructions[0]!.instructions[0]!.programIdIndex = 3; }],
+    ["CPI account order", ({ meta }) => { meta.innerInstructions[0]!.instructions[0]!.accounts.reverse(); }],
+    ["CPI bytes", ({ meta }) => { meta.innerInstructions[0]!.instructions[0]!.data = "8"; }],
+    ["CPI sequence", ({ meta }) => { meta.innerInstructions[0]!.instructions.reverse(); }],
+    ["CPI stack height", ({ meta }) => { meta.innerInstructions[0]!.instructions[1]!.stackHeight = 2; }],
+    ["pre-balance base units", ({ meta }) => { meta.preTokenBalances[0]!.uiTokenAmount.amount = "9007199254740994"; }],
+    ["post-balance base units", ({ meta }) => { meta.postTokenBalances[0]!.uiTokenAmount.amount = "9007199254740993"; }],
+    ["token decimals", ({ meta }) => { meta.preTokenBalances[0]!.uiTokenAmount.decimals = 5; }],
+    ["balance mint", ({ meta }) => { meta.preTokenBalances[0]!.mint = hash("M"); }],
+    ["balance owner", ({ meta }) => { meta.postTokenBalances[0]!.owner = hash("N"); }],
+    ["balance token program", ({ meta }) => { meta.postTokenBalances[0]!.programId = hash("P"); }],
+    ["missing balance row", ({ meta }) => { meta.postTokenBalances.pop(); }],
+  ]);
+});
+
+test("display fields and the storage order of indexed execution records may differ between providers", () => {
+  const left = projectedTransaction();
+  const right = structuredClone(left);
+  const message = {
+    ...right.transaction.message,
+    instructions: right.transaction.message.instructions.map((ix) => ({ ...ix, stackHeight: 1 })),
+  };
+  for (const row of right.meta.preTokenBalances) row.uiTokenAmount.uiAmountString = "presentation only";
+  right.meta.innerInstructions.reverse();
+  right.meta.preTokenBalances.reverse();
+  right.meta.postTokenBalances.reverse();
+  assert.doesNotThrow(() => verifyPair(left, {
+    ...right,
+    transaction: { ...right.transaction, message },
+    meta: { ...right.meta, logMessages: ["provider display log"], rewards: [{ rewardType: "fee" }] },
+  }));
+});
+
+test("undefined and null CPI evidence agree, but neither establishes an empty CPI trace", () => {
+  const receipt = projectedTransaction();
+  const { innerInstructions, ...meta } = receipt.meta;
+  const absent = { ...receipt, meta };
+  const unavailable = { ...receipt, meta: { ...meta, innerInstructions: null } };
+  const empty = { ...receipt, meta: { ...meta, innerInstructions: [] } };
+  assert.doesNotThrow(() => verifyPair(absent, unavailable));
+  assert.throws(() => verifyPair(absent, empty), /disagree/);
+  assert.throws(() => verifyPair(unavailable, empty), /disagree/);
 });

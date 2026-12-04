@@ -82,6 +82,7 @@ const channelMint = key(14);
 const payer = key(15);
 const mintAuthority = key(16);
 const other = key(17);
+const recentBlockhash = key(20).toBase58();
 const memo = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 const token = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 const associated = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
@@ -125,7 +126,10 @@ function escrowTransaction(net: bigint, kind: "deposit" | "pause" | "reopen" | "
     : [Buffer.from([2]), seed.toBuffer(), mint.toBuffer(), flags];
   return {
     version: "legacy",
-    transaction: { signatures: [sig], message: { accountKeys: keys, instructions: [instruction] } },
+    transaction: { signatures: [sig], message: {
+      accountKeys: keys, instructions: [instruction], recentBlockhash,
+      header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 3 },
+    } },
     meta: { err: null, innerInstructions: [{ index: 0, instructions: [
       wire([eventAuthority], Buffer.concat([tag, ...layout]), 2),
     ] }] },
@@ -182,6 +186,7 @@ function fixture() {
         signatures: [privateSignature],
         message: {
           header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 2 },
+          recentBlockhash,
           accountKeys: [mintAuthority, channelMint, recipientAta, token, memo].map((x) => x.toBase58()),
           instructions: [
             { programIdIndex: 4, accounts: [], data: encode58(Buffer.from(`private_channel:mint-idempotency:${sourceEventId}`)) },
@@ -228,7 +233,7 @@ test("checks the net credit for a deposit before the pause in the same finalized
 test("checks both archives agree on the net amount and a matching finalized private credit exists", () => {
   const { review, evidence, sourceSignature } = fixture();
   evidence.archives[1].blocks[0]!.transactions[0] = escrowTransaction(97n, "deposit", sourceSignature);
-  assert.throws(() => verifyLegacyDepositCutover(review, evidence), /providers disagree/);
+  assert.throws(() => verifyLegacyDepositCutover(review, evidence), /disagree on custody execution metadata/);
   evidence.archives[1].blocks[0]!.transactions[0] = escrowTransaction(98n, "deposit", sourceSignature);
   evidence.channel.credits = [];
   assert.throws(() => verifyLegacyDepositCutover(review, evidence), /lacks a verified private credit/);
@@ -309,6 +314,7 @@ function privateBurn(amount: bigint, owner: PublicKey, sig: string) {
         accountKeys: [owner, channelMint, source, token, associated, config, other, withdrawProgram]
           .map((account) => account.toBase58()),
         header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 3 },
+        recentBlockhash,
         instructions: [{
           programIdIndex: 7,
           accounts: [0, 1, 2, 3, 4, 5, 6],
@@ -331,6 +337,7 @@ function privateRefund(
       message: {
         accountKeys: [mintAuthority, channelMint, destination, token, memo].map((account) => account.toBase58()),
         header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 2 },
+        recentBlockhash,
         instructions: [
           { programIdIndex: 4, accounts: [], data: encode58(Buffer.from(`private_channel:remint:${sourceEventId}`)) },
           { programIdIndex: 3, accounts: [1, 2, 0], data: encode58(Buffer.concat([Buffer.from([7]), u64(amount)])) },
@@ -367,7 +374,10 @@ function escrowRelease(amount: bigint, nonce: bigint, sig: string, user = recipi
   ]), 2);
   return {
     version: "legacy",
-    transaction: { signatures: [sig], message: { accountKeys: keys, instructions: [release] } },
+    transaction: { signatures: [sig], message: {
+      accountKeys: keys, instructions: [release], recentBlockhash,
+      header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 4 },
+    } },
     meta: { err: null, innerInstructions: [{ index: 0, instructions: [event] }] },
   };
 }

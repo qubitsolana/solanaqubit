@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { decode58 } from "./encoding.js";
+import { legacyArchiveExecution } from "./legacy-archive-execution.js";
+import { legacyArchiveMessage } from "./legacy-archive-message.js";
 import { readLegacyArchiveTransactionVersion } from "./legacy-archive-transaction-version.js";
 
 export type LegacyBlockAnchor = { slot: number; blockhash: string };
@@ -89,7 +91,10 @@ function transactionIdentity(value: unknown) {
   const config = version === 1 ? message.transactionConfig as Record<string, unknown> : undefined;
   const budget = config ? [config.computeUnitLimit, config.heapSize, config.loadedAccountsDataSizeLimit,
     config.priorityFee === null ? null : String(config.priorityFee)] : undefined;
-  return { signature: signatures[0], version, budget, outcome };
+  const compiled = legacyArchiveMessage(message, signatures, version, value.meta);
+  const accountCount = compiled.accountKeys.length + compiled.loadedAddresses.writable.length + compiled.loadedAddresses.readonly.length;
+  const execution = legacyArchiveExecution(value.meta, compiled.instructions.length, accountCount);
+  return { signature: signatures[0], version, budget, outcome, compiled, execution };
 }
 
 function pinnedWitness(
@@ -105,7 +110,7 @@ function pinnedWitness(
   return witness;
 }
 
-/** Compare full block coverage and transaction framing in (lower, upper] from two pinned archives. */
+/** Compare full block coverage, compiled messages and custody execution details from two pinned archives. */
 export function verifyLegacyCutoverArchive(
   witnesses: readonly [LegacyArchiveWitness, LegacyArchiveWitness],
   expected: ArchiveExpectation,
@@ -145,6 +150,10 @@ export function verifyLegacyCutoverArchive(
         throw new Error("Legacy archives disagree on the transaction format or inline configuration.");
       if (!isDeepStrictEqual(outcome, rightTransaction.outcome))
         throw new Error("Legacy archives disagree on the finalized transaction outcome.");
+      if (!isDeepStrictEqual(leftTransaction.compiled, rightTransaction.compiled))
+        throw new Error("Legacy archives disagree on the compiled transaction message or resolved accounts.");
+      if (!isDeepStrictEqual(leftTransaction.execution, rightTransaction.execution))
+        throw new Error("Legacy archives disagree on custody execution metadata.");
       if (seen.has(signature))
         throw new Error("Legacy archive repeats a transaction signature.");
       seen.add(signature);
