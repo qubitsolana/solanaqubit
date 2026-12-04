@@ -29,8 +29,8 @@ jobs:
       - run: npm ci --ignore-scripts --include=optional
       - name: Install pinned SBF toolchain
         run: |
-          curl --fail --location --retry 3 --output /tmp/solana-tools.tar.bz2 https://github.com/anza-xyz/agave/releases/download/v4.2.0/solana-release-x86_64-unknown-linux-gnu.tar.bz2
-          echo '1f5eb13bcf3694dbd3cf634602aee5edcf8eab519acac75778391c979c3002b0  /tmp/solana-tools.tar.bz2' | sha256sum --check
+          curl --fail --location --retry 3 --output /tmp/solana-tools.tar.bz2 https://github.com/anza-xyz/agave/releases/download/v4.2.2/solana-release-x86_64-unknown-linux-gnu.tar.bz2
+          echo '5fc8684f7430038105fde953d4308ed56addf627f658daa61709f345448247ee  /tmp/solana-tools.tar.bz2' | sha256sum --check
           mkdir -p "$RUNNER_TEMP/solana-tools"
           tar -xjf /tmp/solana-tools.tar.bz2 -C "$RUNNER_TEMP/solana-tools"
           echo "$RUNNER_TEMP/solana-tools/solana-release/bin" >> "$GITHUB_PATH"

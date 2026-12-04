@@ -171,7 +171,9 @@ node build/src/legacy-rpc-evidence-cli.js normalize STAGE --review review.json -
 
 Add `--anchor fresh.json` to both `activation-window` and `activation-close`, with the same reviewed `{ "slot": ..., "blockhash": ... }`.
 
-For an archive stage, save two captures as an array. Each capture has `provider`, `genesis` and `blocks`. Use the two provider labels from the plan and keep each provider's responses independently sourced. `genesis` is the raw JSON-RPC envelope for `getGenesisHash`. `blocks` contains raw `getBlock` envelopes with the requested slot as their response ID. Follow `result.parentSlot` from the upper checkpoint back to the lower one, and check the lower header separately. Include full blocks only above the lower checkpoint. The request uses legacy and v0 compiled transactions, matching the custody decoders. If any required block is unavailable or exceeds that version, stop the capture. [Solana getBlock](https://solana.com/developers/docs/rpc/http/getblock)
+For an archive stage, save two captures as an array. Each capture has `provider`, `genesis` and `blocks`. Use the two provider labels from the plan and keep each provider's responses independently sourced. `genesis` is the raw JSON-RPC envelope for `getGenesisHash`. `blocks` contains raw `getBlock` envelopes with the requested slot as their response ID. Follow `result.parentSlot` from the upper checkpoint back to the lower one, and check the lower header separately. Include full blocks only above the lower checkpoint. The request accepts legacy, v0 and v1 compiled transactions. If a required block is unavailable or its format exceeds the supported version, stop the capture. Preserve raw JSON so full-width v1 priority fees survive normalization. [Solana getBlock](https://solana.com/developers/docs/rpc/http/getblock)
+
+Before collecting live evidence, check each archive's ability to preserve numeric version `1` and inline `transactionConfig` on a known v1 reference transaction. Agave RPC 4.2.2 fixed older releases that could mislabel v1 and lose its inline config. The migration still requires legacy-format signatures for its approved atomic custody release. [Solana v1 guidance](https://solana.com/upgrades/larger-transaction-sizes)
 
 For a custody bank, save one object with `genesis`, `block` and `batches`. Save the raw genesis and block header envelopes from the plan. Each batch has the ordered `addresses` from its request and the raw JSON-RPC `response`. The normalizer checks `context.slot` on every batch. `minContextSlot` sets a lower bound. An exact historical bank requires retained account-state receipts or a reviewed historical snapshot. Preserve the unmodified JSON numbers from RPC so large lamport values remain exact. [Solana getMultipleAccounts](https://solana.com/developers/docs/rpc/http/getmultipleaccounts)
 
@@ -200,7 +202,7 @@ Use the `activation-custody` signatures before preparing the `activation-bank` o
 
 ## Local verification
 
-Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.
+Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.2 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite connects over loopback using a dedicated CLI configuration and fresh test keys. It refuses public-chain genesis hashes. Use a disposable runner or isolated test network because Agave opens RPC and faucet listeners on all interfaces. [Agave validator RPC configuration](https://github.com/anza-xyz/agave/blob/v4.2.2/test-validator/src/lib.rs#L1106-L1117)
 
 ```sh
 npm ci --ignore-scripts --include=optional

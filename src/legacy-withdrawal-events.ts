@@ -1,5 +1,6 @@
 import { PublicKey, SystemProgram } from "@solana/web3.js";
 import { decode58 } from "./encoding.js";
+import { readLegacyArchiveTransactionVersion } from "./legacy-archive-transaction-version.js";
 import { ASSOCIATED_PROGRAM, tokenAddress } from "./vault.js";
 
 export type LegacyWithdrawalScope = {
@@ -150,11 +151,8 @@ export function readLegacyWithdrawalEvents(
   }
   const envelope = object(record.transaction, "missing transaction envelope");
   const message = object(envelope.message, "missing compiled message");
-  demand(
-    record.version === undefined || record.version === "legacy" ||
-      record.version === 0 || record.version === 1,
-    "unsupported transaction version",
-  );
+  readLegacyArchiveTransactionVersion(record.version, message, meta);
+  // The private withdrawal writer uses only static account keys, including on v0.
   if (message.addressTableLookups != null)
     demand(array(message.addressTableLookups, "invalid address table lookups").length === 0, "private transaction has address table lookups");
   if (meta.loadedAddresses != null) {

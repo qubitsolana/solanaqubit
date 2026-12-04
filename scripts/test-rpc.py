@@ -7,9 +7,12 @@ env=dict(os.environ)
 for k in ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy']:env.pop(k,None)
 private=root/'.private'
 private.mkdir(parents=True,exist_ok=True)
+config=private/'supervised-validator-cli.json'
+config.write_text(json.dumps({'json_rpc_url':'http://127.0.0.1:18991','websocket_url':'ws://127.0.0.1:18992','keypair_path':os.devnull,'commitment':'confirmed'}))
+mint=subprocess.check_output(['node','--input-type=module','-e','import {Keypair} from "@solana/web3.js"; console.log(Keypair.generate().publicKey.toBase58())'],text=True,env=env).strip()
 log=(private/'supervised-validator.log').open('wb')
-args=[os.environ.get('SOLANA_TEST_VALIDATOR','solana-test-validator'),'--reset','--ledger',str(root/'.private/supervised-ledger'),'--rpc-port','18991','--faucet-port','18993','--gossip-port','18994','--dynamic-port-range','19000-19050','--bind-address','127.0.0.1','--bpf-program','B6cPFKXvUfofqHcjGQo3mfpw54RYwpyr2EdQUudKL8Ut',str(root/'target/deploy/zer0_vault.so'),'--bpf-program',os.environ.get('ZER0_QUANTUM_BUILD_PROGRAM_ID','8fzJXZMn48p1G2ne5c9YRgxaCcoTa4ZPmPCVpByReC4o'),os.environ.get('ZER0_QUANTUM_TEST_ELF',str(root/'target/deploy/zer0_quantum_vault.so')),'--log']
-p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=log,stderr=log,env=env)
+args=[os.environ.get('SOLANA_TEST_VALIDATOR','solana-test-validator'),'--config',str(config),'--mint',mint,'--reset','--ledger',str(root/'.private/supervised-ledger'),'--rpc-port','18991','--faucet-port','18993','--gossip-port','18994','--dynamic-port-range','19000-19050','--bind-address','127.0.0.1','--bpf-program','B6cPFKXvUfofqHcjGQo3mfpw54RYwpyr2EdQUudKL8Ut',str(root/'target/deploy/zer0_vault.so'),'--bpf-program',os.environ.get('ZER0_QUANTUM_BUILD_PROGRAM_ID','8fzJXZMn48p1G2ne5c9YRgxaCcoTa4ZPmPCVpByReC4o'),os.environ.get('ZER0_QUANTUM_TEST_ELF',str(root/'target/deploy/zer0_quantum_vault.so')),'--log']
+p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=log,stderr=log,env=env,start_new_session=True)
 try:
  ready=False
  for _ in range(100):

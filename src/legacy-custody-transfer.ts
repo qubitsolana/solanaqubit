@@ -2,6 +2,7 @@ import { Message, PublicKey } from "@solana/web3.js";
 import { verifyWallet } from "./auth.js";
 import { digest, MAX_AMOUNT, wallet } from "./domain.js";
 import { decode58 } from "./encoding.js";
+import { readLegacyArchiveTransactionVersion } from "./legacy-archive-transaction-version.js";
 import {
   type LegacyArchiveWitness,
   type LegacyBlockAnchor,
@@ -76,10 +77,10 @@ function resolveSuccessfulTransaction(transaction: unknown) {
   const envelope = record(entry.transaction);
   const message = record(envelope.message);
   const staticKeys = keysFrom(message.accountKeys);
-  const isVersioned = entry.version === 0;
-  demand(isVersioned || entry.version === "legacy" || entry.version === undefined, "unsupported custody transaction version");
-  const lookups = message.addressTableLookups === undefined && !isVersioned ? [] : list(message.addressTableLookups);
-  demand(isVersioned || lookups.length === 0, "legacy custody transaction cannot use address lookups");
+  const version = readLegacyArchiveTransactionVersion(entry.version, message, meta);
+  const usesLookups = version === 0;
+  const lookups = message.addressTableLookups === undefined && !usesLookups ? [] : list(message.addressTableLookups);
+  demand(usesLookups || lookups.length === 0, "custody transaction version cannot use address lookups");
   let writableCount = 0;
   let readonlyCount = 0;
   for (const raw of lookups) {
@@ -100,7 +101,7 @@ function resolveSuccessfulTransaction(transaction: unknown) {
   const keys = [...staticKeys, ...resolvedWritable, ...resolvedReadonly];
   demand(staticKeys.length > 0 && keys.length <= 256 && new Set(keys).size === keys.length,
     "invalid or duplicate custody account keys");
-  return { version: entry.version, meta, envelope, message, keys, staticKeys, writableCount };
+  return { version, meta, envelope, message, keys, staticKeys, writableCount };
 }
 
 function header(fields: RecordFields, staticLength: number) {
@@ -132,7 +133,8 @@ function hasWritableAccount(transaction: Resolved, accounts: readonly string[]) 
 }
 
 function signedMessage(transaction: Resolved, review: LegacyCustodyTransferReview) {
-  demand(transaction.version !== 0, "custody release must use a legacy message without lookup addresses");
+  demand(transaction.version === undefined || transaction.version === "legacy",
+    "custody release must use a legacy message without lookup addresses");
   const { message, staticKeys, envelope } = transaction;
   const permissions = header(message, staticKeys.length);
   const { numRequiredSignatures } = permissions;
