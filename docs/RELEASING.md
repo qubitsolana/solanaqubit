@@ -49,6 +49,23 @@ Use separate, disposable source and receiving schemas with `PAYMENT_MIGRATION_VE
 4. Supply the independently reviewed source checkpoint, receiver and approver to `importApproved`. Read finalized custody from the reviewed receiving vault for every approved mint, including assets with zero liabilities. The import records one approval and its balances atomically and leaves the receiver frozen.
 5. Review backing and writer isolation separately before activation. A restored copy carries the original ledger identity. Fence the original and any other copy before a restore can serve writes. The live legacy service needs its own drain, export and custody reconciliation before this procedure can be used for a production cutover.
 
+### Check the legacy deposit cutoff
+
+Select the last independently reconciled public block as the exclusive lower anchor. Take finalized mint gate reads after the per-mint pauses and choose an inclusive cutoff that covers every recorded read slot. Verify the deployed escrow artifact, instance and mint profiles before recording the review. Keep the deposit gate closed throughout the review. The selected pause leaves withdrawals available for the drain.
+
+Record the pinned sources in a `LegacyDepositCutoverReview` JSON file. Include the escrow program, instance and release digest, public genesis and both archive provider names, lower and upper block anchors, the separately reviewed private chain checkpoint, and the covered mints with each exact pause position and private mint authority.
+
+Prepare `LegacyDepositCutoverEvidence` in a private directory. Include the two sequences of full finalized `getBlock` JSON records with their requested slots, each provider's finalized mint account read within the covered range, the escrow indexer's committed slot, and finalized private mint transactions indexed by their source event IDs. Use JSON instruction encoding and retain inner instruction metadata and loaded addresses when present. The verifier follows parent links, compares transaction order and checks the net amount credited for each deposit. [Solana block RPC](https://solana.com/developers/docs/rpc/http/getblock)
+
+Run the verifier with the reviewed inputs and, once available, the exact v2 snapshot.
+
+```sh
+npm run build
+node build/src/check-legacy-deposit-cutover.js --review review.json --evidence evidence.json --snapshot frozen-snapshot.json
+```
+
+The output contains cutoff slots, a deposit count and a digest. The optional snapshot adds a separate approval message bound to both the evidence and the snapshot. Keep that approval with the frozen export. Review the lower anchor and archive provenance before relying on the output. Confidential deposits and independently handled refunds require separate reconciliation. Verify drained payouts, actual custody, writer fencing and the receiving balances before activation.
+
 ## Local verification
 
 Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.
