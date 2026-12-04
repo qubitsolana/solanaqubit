@@ -8,6 +8,12 @@ import {
   verifyLegacyDepositCutover,
 } from "./legacy-deposit-cutover.js";
 import {
+  type LegacyEscrowCustodyEvidence,
+  type LegacyEscrowCustodyReview,
+  legacyEscrowCustodyApprovalMessage,
+  reconcileLegacyEscrowCustody,
+} from "./legacy-escrow-custody.js";
+import {
   type LegacyWithdrawalCutoverEvidence,
   type LegacyWithdrawalCutoverReview,
   legacyWithdrawalCutoverApprovalMessage,
@@ -22,7 +28,8 @@ import {
 
 const usage =
   "Usage: node build/src/check-legacy-deposit-cutover.js --review FILE --evidence FILE [--withdrawals] [--snapshot FILE]\n" +
-  "Add --inventory-review FILE --inventory-evidence FILE with --withdrawals and --snapshot to reconcile frozen source balances.";
+  "Add --inventory-review FILE --inventory-evidence FILE with --withdrawals and --snapshot to reconcile frozen source balances.\n" +
+  "Add --custody-review FILE --custody-evidence FILE to that command to reconcile finalized escrow custody.";
 
 async function readJson<T>(path: string): Promise<T> {
   try {
@@ -42,6 +49,8 @@ async function main() {
       withdrawals: { type: "boolean" },
       "inventory-review": { type: "string" },
       "inventory-evidence": { type: "string" },
+      "custody-review": { type: "string" },
+      "custody-evidence": { type: "string" },
     },
     tokens: true,
   });
@@ -54,16 +63,24 @@ async function main() {
     throw new Error(usage);
   const inventoryReviewPath = values["inventory-review"];
   const inventoryEvidencePath = values["inventory-evidence"];
+  const custodyReviewPath = values["custody-review"];
+  const custodyEvidencePath = values["custody-evidence"];
   if ((inventoryReviewPath !== undefined || inventoryEvidencePath !== undefined) &&
       (!inventoryReviewPath || !inventoryEvidencePath || !values.withdrawals || !values.snapshot))
     throw new Error("Balance reconciliation requires both inventory files, --withdrawals and a v2 --snapshot.");
+  if ((custodyReviewPath !== undefined || custodyEvidencePath !== undefined) &&
+      (!custodyReviewPath || !custodyEvidencePath || !inventoryReviewPath || !inventoryEvidencePath))
+    throw new Error("Escrow custody reconciliation requires both custody files and the complete balance reconciliation.");
   const [review, evidence, snapshot] = await Promise.all([
     readJson<unknown>(values.review),
     readJson<unknown>(values.evidence),
     values.snapshot ? readJson<Snapshot>(values.snapshot) : undefined,
   ]);
   const result = values.withdrawals
-    ? verifyLegacyWithdrawalCutover(review as LegacyWithdrawalCutoverReview, evidence as LegacyWithdrawalCutoverEvidence)
+    ? verifyLegacyWithdrawalCutover(
+      review as LegacyWithdrawalCutoverReview, evidence as LegacyWithdrawalCutoverEvidence,
+      { alignCustodyWindow: Boolean(custodyReviewPath) },
+    )
     : verifyLegacyDepositCutover(review as LegacyDepositCutoverReview, evidence as LegacyDepositCutoverEvidence);
   if (inventoryReviewPath && inventoryEvidencePath && snapshot) {
     const [inventoryReview, inventoryEvidence] = await Promise.all([
@@ -73,6 +90,20 @@ async function main() {
     const balances = reconcileLegacySourceBalances(
       review as LegacyWithdrawalCutoverReview, inventoryReview, inventoryEvidence, snapshot,
     );
+    if (custodyReviewPath && custodyEvidencePath && result.format === "qubit-legacy-payment-cutoff-v1") {
+      const [custodyReview, custodyEvidence] = await Promise.all([
+        readJson<LegacyEscrowCustodyReview>(custodyReviewPath),
+        readJson<LegacyEscrowCustodyEvidence>(custodyEvidencePath),
+      ]);
+      const custody = reconcileLegacyEscrowCustody(
+        review as LegacyWithdrawalCutoverReview, result, balances, custodyReview, custodyEvidence,
+      );
+      const approvalMessage = legacyEscrowCustodyApprovalMessage(
+        result.evidenceSha256, balances.inventorySha256, custody.custodySha256, snapshot,
+      );
+      console.log(JSON.stringify({ ...result, balances, custody, approvalMessage }));
+      return;
+    }
     const approvalMessage = legacySourceBalanceApprovalMessage(result.evidenceSha256, balances.inventorySha256, snapshot);
     console.log(JSON.stringify({ ...result, balances, approvalMessage }));
     return;

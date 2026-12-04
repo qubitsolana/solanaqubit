@@ -138,6 +138,7 @@ function checkReleasePause(
 export function verifyLegacyWithdrawalCutover(
   review: LegacyWithdrawalCutoverReview,
   evidence: LegacyWithdrawalCutoverEvidence,
+  { alignCustodyWindow = false }: { alignCustodyWindow?: boolean } = {},
 ) {
   const depositReview = review.deposit;
   const escrowArchive = { ...depositReview.archive, upper: review.escrowThrough };
@@ -158,6 +159,10 @@ export function verifyLegacyWithdrawalCutover(
     )
   )
     throw new Error("The withdrawal archive does not contain the reviewed deposit credit checkpoint.");
+  if (alignCustodyWindow && evidence.deposit.channel.credits.some(
+    ({ slot }) => slot <= review.channelArchive.lower.slot,
+  ))
+    throw new Error("A public-window deposit was privately credited at or before the opening custody checkpoint.");
   address(review.withdrawalProgram.programId);
   if (typeof review.withdrawalProgram.releaseSha256 !== "string" ||
       !/^[a-f0-9]{64}$/.test(review.withdrawalProgram.releaseSha256))
@@ -207,6 +212,8 @@ export function verifyLegacyWithdrawalCutover(
   if ([...depositCredits.values()].some(({ slot }) => slot > review.channelArchive.lower.slot))
     throw new Error("The private archive omits a deposit credit inside the reviewed window.");
 
+  const depositTotals = new Map(cutoff.flows.map(({ mint, depositedAtoms }) => [mint, depositedAtoms]));
+  const flows: { mint: string; depositedAtoms: string; paidAtoms: string }[] = [];
   let paidWithdrawals = 0;
   let refundedWithdrawals = 0;
   const perMint = mints.map((mint) => {
@@ -247,6 +254,7 @@ export function verifyLegacyWithdrawalCutover(
     if (releasesByNonce.size !== releases.length)
       throw new Error("The escrow archive repeats a release nonce.");
 
+    let paidAtoms = 0n;
     const withdrawals = burns.map((burn) => {
       const id = legacyDepositEventId(burn);
       const nonce = nonces.get(id);
@@ -262,6 +270,7 @@ export function verifyLegacyWithdrawalCutover(
         )
           throw new Error("The finalized escrow payout differs from its approved burn.");
         releasesByNonce.delete(nonce);
+        paidAtoms += BigInt(release.amount);
         paidWithdrawals++;
         return [id, nonce, burnRecord(burn), "paid", releaseRecord(release)];
       }
@@ -278,6 +287,7 @@ export function verifyLegacyWithdrawalCutover(
     });
     if (releasesByNonce.size)
       throw new Error("The escrow archive contains a payout without a reviewed burn in the window.");
+    flows.push({ mint: mint.mint, depositedAtoms: depositTotals.get(mint.mint)!, paidAtoms: paidAtoms.toString() });
     return { mint: mint.mint, releasePause: position(releasePause), gateReads, withdrawals };
   });
 
@@ -291,8 +301,11 @@ export function verifyLegacyWithdrawalCutover(
     verifiedDeposits: cutoff.verifiedDeposits,
     paidWithdrawals,
     refundedWithdrawals,
+    custodyWindowAligned: alignCustodyWindow,
+    flows,
     evidenceSha256: sha256(JSON.stringify({
       format: "qubit-legacy-payment-cutoff-v1",
+      ...(alignCustodyWindow ? { alignCustodyWindow: true } : {}),
       depositCutoff: cutoff.evidenceSha256,
       escrowPriorNonceCeiling: review.escrowPriorNonceCeiling,
       escrowBlocks: evidence.escrowArchives[0].blocks.map(({ slot, blockhash }) => [slot, blockhash]),

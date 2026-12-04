@@ -98,6 +98,7 @@ export function verifyLegacyDepositCutover(
 
   const usedTransactions = new Set<string>();
   const archivedSlots = new Set(evidence.archives[0].blocks.map(({ slot }) => slot));
+  const flows: { mint: string; depositedAtoms: string }[] = [];
   let verifiedDeposits = 0;
   const mintRecords = mints.map((mint) => {
     const scope = { programId: escrow.programId, instance: escrow.instance, instanceSeed: escrow.instanceSeed, mint: mint.mint };
@@ -110,6 +111,7 @@ export function verifyLegacyDepositCutover(
 
     const selected = JSON.stringify(position(mint.pause));
     let pauseSeen = false;
+    let depositedAtoms = 0n;
     const matchedCredits = [];
     for (const event of events) {
       if (event.kind === "gate") {
@@ -132,9 +134,11 @@ export function verifyLegacyDepositCutover(
       credits.delete(id);
       usedTransactions.add(signature);
       matchedCredits.push([id, credit.slot, signature] as const);
+      depositedAtoms += BigInt(event.amount);
       verifiedDeposits++;
     }
     if (!pauseSeen) throw new Error("The reviewed deposit pause is missing from the finalized archives.");
+    flows.push({ mint: mint.mint, depositedAtoms: depositedAtoms.toString() });
     return {
       mint: mint.mint,
       escrowMint: [mint.escrowTokenProgram, mint.escrowDecimals],
@@ -155,6 +159,7 @@ export function verifyLegacyDepositCutover(
     escrowCutoffSlot: review.archive.upper.slot,
     channelCutoffSlot: review.channel.through.slot,
     verifiedDeposits,
+    flows,
     evidenceSha256: sha256(JSON.stringify({
       format: "qubit-legacy-deposit-cutoff-v1",
       escrow: [escrow.programId, escrow.instance, escrow.instanceSeed, escrow.releaseSha256],
