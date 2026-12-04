@@ -1,10 +1,6 @@
-import { createRequire } from "node:module";
 import { Agent as HttpsAgent } from "node:https";
 import { Connection, type FetchFn } from "@solana/web3.js";
-
-// Pin the same native-HTTP implementation web3 uses as its Node fallback.
-// Global fetch uses undici and can require WebAssembly on Node 24 --jitless.
-const nodeFetch = createRequire(import.meta.url)("node-fetch") as FetchFn;
+import { nativeHttpFetch } from "./rpc.js";
 
 export function createSignerConnection(rpc: string): Connection {
   let endpoint: URL;
@@ -38,7 +34,7 @@ export function createSignerConnection(rpc: string): Connection {
         signal: AbortSignal.timeout(10000),
         size: 8 * 1024 * 1024,
       };
-      const response = await nodeFetch(input, options);
+      const response = await nativeHttpFetch(input, options);
       // web3 consumes text after fetch resolves; redact errors at that boundary too.
       const originalText = response.text.bind(response);
       response.text = async () => {

@@ -82,6 +82,40 @@ jobs:
             -e DATABASE_URL=postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate \
             "$image_id" node build/src/cli.js migrate
           docker run --rm --network none "$image_id" node build/src/quantum/cli.js --help
+          timeout 20s docker run --rm --network none -i "$image_id" \
+            node --jitless --disable-proto=throw --input-type=module - <<'NODE'
+          import assert from "node:assert/strict";
+          import { once } from "node:events";
+          import { createServer } from "node:http";
+          import { createQuantumRpcConnection } from "./build/src/quantum/rpc.js";
+
+          const genesis = "isolated-container-rpc";
+          const server = createServer(async (request, response) => {
+            const body = [];
+            for await (const chunk of request) body.push(chunk);
+            const message = JSON.parse(Buffer.concat(body).toString("utf8"));
+            assert.equal(request.method, "POST");
+            assert.equal(message.jsonrpc, "2.0");
+            assert.equal(message.method, "getGenesisHash");
+            response.writeHead(200, { "content-type": "application/json" });
+            response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: genesis }));
+          });
+          const listening = once(server, "listening");
+          server.listen(0, "127.0.0.1");
+          await listening;
+          try {
+            const { port } = server.address();
+            const connection = createQuantumRpcConnection(
+              `http://127.0.0.1:${port}`, AbortSignal.timeout(5_000), { timeoutMs: 3_000 },
+            );
+            assert.equal(await connection.getGenesisHash(), genesis);
+          } finally {
+            const closed = once(server, "close");
+            server.close();
+            server.closeAllConnections();
+            await closed;
+          }
+          NODE
 
           mkdir "$RUNNER_TEMP/backend-candidate"
           docker image save --output "$RUNNER_TEMP/backend-candidate/image.tar" "$image"
