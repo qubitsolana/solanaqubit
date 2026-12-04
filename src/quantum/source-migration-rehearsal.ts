@@ -10,6 +10,7 @@ import {
 } from "./migration-custody.js";
 import { findFinalizedMigrationReceipt, isMigrationReceiptAbsent } from "./migration-receipt.js";
 import { readFinalizedMigrationMintDecimals, type MigrationMintObservation } from "./migration-mint.js";
+import { observeMigrationSigningAdmission, type MigrationSigningReview } from "./migration-signing-admission.js";
 import {
   assertRecordedMigrationTransactionCustody, FinalizedMigrationAttemptFailed, migrationSubmissionSignature,
   verifyFinalizedMigrationTransaction, verifyMigrationSubmission,
@@ -481,6 +482,48 @@ export async function checkSourceMigrationReceivingReadiness(
   if (!db.migrationVersions.includes(19))
     throw new Error("Receiving writer readiness requires source rehearsal schema version 19.");
   return observeReviewedReceiver(db, binding, migrationPlan(binding, command, target), successorDb, mintObservation);
+}
+
+/** Bind a fenced rehearsal hold to the current owner proof and the exact message and instruction under review. */
+export async function prepareReviewedMigrationAdmission(
+  db: Database,
+  successorDb: Database,
+  config: SuccessorReceiptRehearsal,
+  rpc: ExpiryConnection,
+  command: QuantumCommand,
+  target: MigrationTarget,
+  review: MigrationSigningReview,
+) {
+  const binding = bindingFor(db, config);
+  if (!db.migrationVersions.includes(19))
+    throw new Error("Migration signing admission requires a fenced source rehearsal ledger.");
+  const plan = migrationPlan(binding, command, target);
+  const reviewed = structuredClone(review);
+  const minContextSlot = reviewed.minContextSlot ?? 0;
+  if (!Number.isSafeInteger(minContextSlot) || minContextSlot < 0)
+    throw new Error("Invalid minimum migration signing slot.");
+  const pendingBaseline = async (tx: Tx) => {
+    await lockAsset(tx, plan.command.asset);
+    return requirePendingHold(await requireHold(tx, db, binding, plan), plan);
+  };
+  const baseline = await db.atomic(pendingBaseline);
+  const observation = await observeMigrationSigningAdmission(
+    rpc, plan.deployment, plan.command, plan.target, reviewed,
+    Math.max(baseline.finalizedSlot, minContextSlot),
+  );
+  const writer = await observeReviewedReceiver(db, binding, plan, successorDb, {
+    primary: rpc, minContextSlot: observation.finalizedSlot,
+  });
+  await db.atomic(async (tx) => {
+    await pendingBaseline(tx);
+    await assertSuccessorWriter(tx, writer);
+  });
+  const reference = digest([
+    "qubit-rehearsal-migration-signing-admission-v1", plan.hash, plan.receiptAddress, writer.ledgerId,
+    writer.fingerprint, observation.finalizedSlot, observation.operatorEpoch,
+    observation.message.toString("base64"), observation.instructionHash,
+  ]);
+  return { ...observation, reference, writer, receiptAddress: plan.receiptAddress };
 }
 
 /** Reserve a reviewed plan before submitting a migration in an isolated rehearsal. */
