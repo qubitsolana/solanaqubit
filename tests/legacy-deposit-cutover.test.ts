@@ -12,7 +12,12 @@ import {
   verifyLegacyDepositCutover,
 } from "../src/legacy-deposit-cutover.js";
 import { legacyDepositEventId } from "../src/legacy-deposit-credit.js";
-import { encode58 } from "../src/vault.js";
+import { encode58, tokenAddress } from "../src/vault.js";
+import {
+  type LegacyWithdrawalCutoverEvidence,
+  type LegacyWithdrawalCutoverReview,
+  verifyLegacyWithdrawalCutover,
+} from "../src/legacy-withdrawal-cutover.js";
 import type { Snapshot } from "../src/migration.js";
 
 const key = (byte: number) => new PublicKey(Buffer.alloc(32, byte));
@@ -48,7 +53,7 @@ function u64(value: bigint) {
   return bytes;
 }
 
-function escrowTransaction(net: bigint, kind: "deposit" | "pause" | "reopen", sig: string) {
+function escrowTransaction(net: bigint, kind: "deposit" | "pause" | "reopen" | "release-pause", sig: string) {
   const keys = [payer, depositor, instance, mint, allowed, other, SystemProgram.programId, token,
     eventAuthority, program, authority, recipient].map((x) => x.toBase58());
   const index = (address: PublicKey) => keys.indexOf(address.toBase58());
@@ -58,7 +63,7 @@ function escrowTransaction(net: bigint, kind: "deposit" | "pause" | "reopen", si
     data: encode58(data),
     stackHeight,
   });
-  const flags = Buffer.from([kind === "pause" ? 1 : 0, 0]);
+  const flags = Buffer.from([kind === "pause" || kind === "release-pause" ? 1 : 0, kind === "release-pause" ? 1 : 0]);
   const instruction = kind === "deposit"
     ? wire(
       [payer, depositor, instance, mint, allowed, other, other, SystemProgram.programId, token, other, eventAuthority, program],
@@ -237,4 +242,237 @@ test("offline verifier emits a cutoff and an approval message bound to the v2 sn
     "--review", files[0]!, "--evidence", files[1]!, "--snapshot", files[2]!,
   ], { encoding: "utf8" });
   assert.deepEqual(JSON.parse(output), { ...result, approvalMessage: approval });
+});
+
+const withdrawProgram = key(47);
+
+function privateBurn(amount: bigint, owner: PublicKey, sig: string) {
+  const source = tokenAddress(owner, channelMint, token);
+  const [config] = PublicKey.findProgramAddressSync(
+    [Buffer.from("withdraw_config"), channelMint.toBuffer()], withdrawProgram,
+  );
+  return {
+    version: "legacy",
+    transaction: {
+      signatures: [sig],
+      message: {
+        accountKeys: [owner, channelMint, source, token, associated, config, other, withdrawProgram]
+          .map((account) => account.toBase58()),
+        header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 3 },
+        instructions: [{
+          programIdIndex: 7,
+          accounts: [0, 1, 2, 3, 4, 5, 6],
+          data: encode58(Buffer.concat([Buffer.from([0]), u64(amount), Buffer.from([1]), recipient.toBuffer()])),
+        }],
+      },
+    },
+    meta: { err: null, innerInstructions: null },
+  };
+}
+
+function privateRefund(
+  sourceEventId: string, amount: bigint, sig: string, owner = depositor,
+) {
+  const destination = tokenAddress(owner, channelMint, token);
+  return {
+    version: "legacy",
+    transaction: {
+      signatures: [sig],
+      message: {
+        accountKeys: [mintAuthority, channelMint, destination, token, memo].map((account) => account.toBase58()),
+        header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 2 },
+        instructions: [
+          { programIdIndex: 4, accounts: [], data: encode58(Buffer.from(`private_channel:remint:${sourceEventId}`)) },
+          { programIdIndex: 3, accounts: [1, 2, 0], data: encode58(Buffer.concat([Buffer.from([7]), u64(amount)])) },
+        ],
+      },
+    },
+    meta: { err: null, innerInstructions: null },
+  };
+}
+
+function escrowRelease(amount: bigint, nonce: bigint, sig: string, user = recipient) {
+  function pda(name: string, ...keys: PublicKey[]) {
+    return PublicKey.findProgramAddressSync([Buffer.from(name), ...keys.map((key) => key.toBuffer())], program)[0];
+  }
+  const accounts = [
+    payer, authority, instance, pda("withdrawal_bitmap", instance), pda("operator", instance, authority),
+    mint, allowed, tokenAddress(user, mint, token), tokenAddress(instance, mint, token),
+    token, associated, eventAuthority, program, memo,
+    pda("allowed_wallet", instance, user), pda("allowed_wallet", instance, depositor),
+  ];
+  const keys = [...new Set(accounts.map((account) => account.toBase58()))];
+  const account = (key: PublicKey) => keys.indexOf(key.toBase58());
+  const wire = (accounts: PublicKey[], data: Buffer, stackHeight: number) => ({
+    programIdIndex: account(program),
+    accounts: accounts.map(account),
+    data: encode58(data),
+    stackHeight,
+  });
+  const release = wire(accounts, Buffer.concat([
+    Buffer.from([7]), u64(amount), user.toBuffer(), u64(nonce), depositor.toBuffer(),
+  ]), 1);
+  const event = wire([eventAuthority], Buffer.concat([
+    tag, Buffer.from([7]), seed.toBuffer(), authority.toBuffer(), u64(amount), user.toBuffer(), mint.toBuffer(),
+  ]), 2);
+  return {
+    version: "legacy",
+    transaction: { signatures: [sig], message: { accountKeys: keys, instructions: [release] } },
+    meta: { err: null, innerInstructions: [{ index: 0, instructions: [event] }] },
+  };
+}
+
+function paymentFixture() {
+  const { review: deposit, evidence: { archives: escrowArchives, ...depositEvidence } } = fixture();
+  const escrowThrough = { slot: 120, blockhash: key(48).toBase58() };
+  const channelThrough = { slot: 92, blockhash: key(49).toBase58() };
+  const pauseSignature = signature(51);
+  const releaseSignature = signature(52);
+  const firstBurn = signature(53);
+  const secondBurn = signature(54);
+  const firstId = legacyDepositEventId({ signature: firstBurn, instructionIndex: 0, innerIndex: null });
+  const secondId = legacyDepositEventId({ signature: secondBurn, instructionIndex: 0, innerIndex: null });
+  const refundSignature = signature(55);
+  const review: LegacyWithdrawalCutoverReview = {
+    deposit,
+    escrowThrough,
+    escrowPriorNonceCeiling: "40",
+    channelArchive: {
+      providers: ["channel-first", "channel-second"],
+      genesisHash: deposit.channel.genesisHash,
+      lower: deposit.channel.through,
+      upper: channelThrough,
+    },
+    withdrawalProgram: { programId: withdrawProgram.toBase58(), releaseSha256: "b".repeat(64) },
+    releasePauses: [{
+      mint: mint.toBase58(),
+      pause: { signature: pauseSignature, slot: 120, transactionIndex: 1, instructionIndex: 0, innerIndex: null },
+    }],
+    nonces: [{ sourceEventId: firstId, nonce: "41" }, { sourceEventId: secondId, nonce: "42" }],
+  };
+  const releases = {
+    ...escrowThrough,
+    parentSlot: deposit.archive.upper.slot,
+    previousBlockhash: deposit.archive.upper.blockhash,
+    transactions: [
+      escrowRelease(40n, 41n, releaseSignature),
+      escrowTransaction(0n, "release-pause", pauseSignature),
+    ],
+  };
+  const channel = {
+    ...channelThrough, parentSlot: deposit.channel.through.slot, previousBlockhash: deposit.channel.through.blockhash,
+    transactions: [
+      privateBurn(40n, depositor, firstBurn),
+      privateBurn(20n, depositor, secondBurn),
+      privateRefund(secondId, 20n, refundSignature),
+    ],
+  };
+  for (const archive of escrowArchives) archive.blocks.push(structuredClone(releases));
+  const releaseGates = depositEvidence.gates.map((gate) => {
+    const bytes = Buffer.from(gate.data, "base64");
+    bytes[3] = 1;
+    return { ...gate, slot: escrowThrough.slot, data: bytes.toString("base64") };
+  });
+  const evidence: LegacyWithdrawalCutoverEvidence = {
+    deposit: { ...depositEvidence, escrowCommittedSlot: escrowThrough.slot },
+    escrowArchives,
+    channelArchives: [
+      { provider: "channel-first", genesisHash: deposit.channel.genesisHash, blocks: [structuredClone(channel)] },
+      { provider: "channel-second", genesisHash: deposit.channel.genesisHash, blocks: [structuredClone(channel)] },
+    ],
+    releaseGates,
+    withdrawalCommittedSlot: channelThrough.slot,
+  };
+  return { review, evidence, secondId, releaseSignature, refundSignature };
+}
+
+test("combined cutoff proves a payout and a refund without comparing slots across chains", async (t) => {
+  const { review, evidence } = paymentFixture();
+  const result = verifyLegacyWithdrawalCutover(review, evidence);
+  assert.equal(result.verifiedDeposits, 1);
+  assert.equal(result.paidWithdrawals, 1);
+  assert.equal(result.refundedWithdrawals, 1);
+  assert.equal(result.escrowCutoffSlot, 120);
+  assert.equal(result.channelCutoffSlot, 92);
+  const dir = await mkdtemp(join(tmpdir(), "qubit-payment-cutover-cli-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const files = [join(dir, "review.json"), join(dir, "evidence.json")] as const;
+  await Promise.all(files.map((file, index) =>
+    writeFile(file, JSON.stringify([review, evidence][index]), { mode: 0o600 }),
+  ));
+  const output = execFileSync(process.execPath, [
+    "build/src/check-legacy-deposit-cutover.js", "--withdrawals",
+    "--review", files[0], "--evidence", files[1],
+  ], { encoding: "utf8" });
+  assert.deepEqual(JSON.parse(output), result);
+});
+
+test("combined cutoff rejects missing, conflicting, and redirected withdrawal outcomes", () => {
+  const f = paymentFixture();
+  for (const archive of f.evidence.channelArchives) archive.blocks[0]!.transactions.pop();
+  assert.throws(() => verifyLegacyWithdrawalCutover(f.review, f.evidence), /lacks a verified payout or refund/);
+  for (const archive of f.evidence.channelArchives)
+    archive.blocks[0]!.transactions.push(privateRefund(f.secondId, 20n, f.refundSignature, recipient));
+  assert.throws(() => verifyLegacyWithdrawalCutover(f.review, f.evidence), /MintTo differs/);
+  for (const archive of f.evidence.channelArchives)
+    archive.blocks[0]!.transactions[2] = privateRefund(f.secondId, 20n, f.refundSignature);
+  for (const archive of f.evidence.escrowArchives)
+    archive.blocks[1]!.transactions[0] = escrowRelease(40n, 41n, f.releaseSignature, other);
+  assert.throws(() => verifyLegacyWithdrawalCutover(f.review, f.evidence), /payout differs from its approved burn/);
+  for (const archive of f.evidence.escrowArchives)
+    archive.blocks[1]!.transactions[0] = escrowRelease(40n, 41n, f.releaseSignature);
+  for (const archive of f.evidence.escrowArchives)
+    archive.blocks[1]!.transactions.splice(1, 0, escrowRelease(20n, 42n, signature(56)));
+  f.review.releasePauses[0]!.pause.transactionIndex = 2;
+  assert.throws(() => verifyLegacyWithdrawalCutover(f.review, f.evidence), /both a finalized payout and refund/);
+});
+
+test("combined cutoff requires a continuous release fence and a unique reviewed nonce map", () => {
+  const { review, evidence } = paymentFixture();
+  review.nonces[1]!.nonce = review.nonces[0]!.nonce;
+  assert.throws(() => verifyLegacyWithdrawalCutover(review, evidence), /distinct canonical release nonce/);
+  review.nonces[1]!.nonce = "42";
+  review.escrowPriorNonceCeiling = "41";
+  assert.throws(() => verifyLegacyWithdrawalCutover(review, evidence), /above the reconciled baseline/);
+  review.escrowPriorNonceCeiling = "40";
+  for (const archive of evidence.escrowArchives)
+    archive.blocks[1]!.transactions.push(escrowTransaction(0n, "pause", signature(57)));
+  assert.throws(() => verifyLegacyWithdrawalCutover(review, evidence), /reopened after its final pause/);
+  for (const archive of evidence.escrowArchives) {
+    const transactions = archive.blocks[1]!.transactions;
+    transactions.pop();
+    transactions.reverse();
+  }
+  review.releasePauses[0]!.pause.transactionIndex = 0;
+  assert.throws(() => verifyLegacyWithdrawalCutover(review, evidence), /payout occurred after the reviewed release pause/);
+});
+
+test("combined cutoff corroborates deposit credits in the private archive and rejects re-credit", () => {
+  const { review, evidence } = paymentFixture();
+  const credit = evidence.deposit.channel.credits[0]!;
+  const depositTx = credit.transaction as ReturnType<typeof fixture>["credit"]["transaction"];
+  const prior = { slot: 70, blockhash: key(58).toBase58() };
+  const credited = { slot: credit.slot, blockhash: key(59).toBase58() };
+  const upper = review.deposit.channel.through;
+  review.channelArchive.lower = prior;
+  for (const archive of evidence.channelArchives) {
+    archive.blocks.unshift(
+      { ...credited, parentSlot: prior.slot, previousBlockhash: prior.blockhash, transactions: [structuredClone(depositTx)] },
+      { ...upper, parentSlot: credited.slot, previousBlockhash: credited.blockhash, transactions: [] },
+    );
+  }
+  assert.equal(verifyLegacyWithdrawalCutover(review, evidence).verifiedDeposits, 1);
+  for (const archive of evidence.channelArchives) archive.blocks[0]!.transactions.pop();
+  assert.throws(() => verifyLegacyWithdrawalCutover(review, evidence), /omits a deposit credit/);
+  const repeated = structuredClone(depositTx);
+  repeated.transaction.signatures[0] = signature(60);
+  for (const archive of evidence.channelArchives) {
+    archive.blocks[0]!.transactions.push(structuredClone(depositTx));
+    archive.blocks[2]!.transactions.push(structuredClone(repeated));
+  }
+  assert.throws(() => verifyLegacyWithdrawalCutover(review, evidence), /extra or changed deposit credit/);
+  repeated.transaction.message.instructions.shift();
+  for (const archive of evidence.channelArchives)
+    archive.blocks[2]!.transactions[3] = structuredClone(repeated);
+  assert.throws(() => verifyLegacyWithdrawalCutover(review, evidence), /Unmarked issuance/);
 });

@@ -170,29 +170,22 @@ function isBoolByte(value: number | undefined): boolean {
   return value === 0 || value === 1;
 }
 
-/**
- * Parse an encoding=json, transactionDetails=full getBlock transaction.
- * The caller supplies the independently verified finalized block slot.
- */
-export function readLegacyEscrowEvents(
+export function readLegacyEscrowTransaction(
   transaction: unknown,
-  slot: number,
-  transactionIndex: number,
   scope: LegacyEscrowScope,
-): LegacyEscrowEvent[] {
-  demand(integer(slot) && integer(transactionIndex), "invalid block coordinate");
+) {
   const record = object(transaction, "missing block transaction");
   const meta = object(record.meta, "missing transaction metadata");
   demand(Object.hasOwn(meta, "err"), "missing transaction result");
   if (meta.err !== null) {
     demand(typeof meta.err === "string" || (meta.err && typeof meta.err === "object"), "invalid transaction result");
-    return [];
+    return null;
   }
   const envelope = object(record.transaction, "missing transaction envelope");
   const message = object(envelope.message, "missing transaction message");
   const keys = accountKeys(message, meta, record.version);
   if (!keys.includes(scope.programId) || !keys.includes(scope.instance) || !keys.includes(scope.mint))
-    return [];
+    return null;
   const signature = array(envelope.signatures, "missing transaction signatures")[0];
   demand(
     typeof signature === "string" && bytes(signature, 88, "invalid transaction signature").length === 64,
@@ -222,7 +215,23 @@ export function readLegacyEscrowEvents(
     groups.set(group.index, array(group.instructions, "missing inner instructions")
       .map((ix) => instruction(ix, keys, scope.programId)));
   }
+  return { signature, program, seed, instance, allowedMint, authority, top, groups };
+}
 
+/**
+ * Parse an encoding=json, transactionDetails=full getBlock transaction.
+ * The caller supplies the independently verified finalized block slot.
+ */
+export function readLegacyEscrowEvents(
+  transaction: unknown,
+  slot: number,
+  transactionIndex: number,
+  scope: LegacyEscrowScope,
+): LegacyEscrowEvent[] {
+  demand(integer(slot) && integer(transactionIndex), "invalid block coordinate");
+  const decoded = readLegacyEscrowTransaction(transaction, scope);
+  if (!decoded) return [];
+  const { signature, seed, allowedMint, authority, top, groups } = decoded;
   const accepted: LegacyEscrowEvent[] = [];
   const consumed = new Set<Instruction>();
   function read(
@@ -311,3 +320,6 @@ export function readLegacyEscrowEvents(
   }
   return accepted;
 }
+
+export { childEvent, demand, eventType, integer, pubkeyAt };
+export type { Instruction as LegacyEscrowInstruction };

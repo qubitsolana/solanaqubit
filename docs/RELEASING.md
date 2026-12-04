@@ -66,6 +66,22 @@ node build/src/check-legacy-deposit-cutover.js --review review.json --evidence e
 
 The output contains cutoff slots, a deposit count and a digest. The optional snapshot adds a separate approval message bound to both the evidence and the snapshot. Keep that approval with the frozen export. Review the lower anchor and archive provenance before relying on the output. Confidential deposits and independently handled refunds require separate reconciliation. Verify drained payouts, actual custody, writer fencing and the receiving balances before activation.
 
+### Verify terminal legacy withdrawals
+
+Use independently reconciled starting anchors on both chains. Resolve earlier burns before those anchors so every open withdrawal is represented in the checked history. Establish the highest assigned or released nonce at the public lower anchor from the reviewed prior history. Every nonce in the new window must exceed that baseline. Review the deployed private withdrawal program and the exact mapping from each burn event ID to its escrow release nonce. The indexer assigns that nonce after the burn.
+
+Stop private writer admission for the final snapshot. The checked-in private block RPC serves stored blocks and its commitment parameter alone does not establish a writer fence. Verify the cutoff against independent authorized observations of the fenced private ledger. Keep the escrow deposit gate closed and drain withdrawals before closing the release gate. Archive the public history through both final mint gate reads.
+
+Supply a `LegacyWithdrawalCutoverReview` with the earlier deposit review, the extended escrow cutoff, the reviewed prior nonce ceiling, the independent private archive range, the reviewed withdrawal program release, each final mint pause, and the exact burn-to-nonce list. Supply a `LegacyWithdrawalCutoverEvidence` with both escrow archives, both private archives, the deposit observations, both final mint gate reads per asset, and the withdrawal indexer's committed slot. The existing deposit review is reverified from the same public archives, and deposit credits in the private archive must agree with it.
+
+```sh
+node build/src/check-legacy-deposit-cutover.js --withdrawals --review payment-review.json --evidence payment-evidence.json --snapshot frozen-snapshot.json
+```
+
+The verifier requires each burn to have one matching payout or one private refund. A payout matches the burn's public destination and amount against the finalized escrow instruction. A refund restores the burned principal to the initiator's private token account. The separate withdrawal fee is retained. The verifier uses archived release coverage and the closed gates to check that a refund has no matching payout in the checked interval. It rejects unresolved burns, extra outcomes, reopened gates and unsupported scoped evidence.
+
+Keep the combined approval message with the exact frozen snapshot. Complete independent reconciliation of balances, supply changes that lack instruction recording, custody, pending operations, and the source and receiving writer state before moving custody or activating the receiver.
+
 ## Local verification
 
 Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.
