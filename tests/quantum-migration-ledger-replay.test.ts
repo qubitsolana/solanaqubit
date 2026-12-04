@@ -14,6 +14,7 @@ import {
   releaseExpiredSourceMigration,
   reserveSourceMigration,
   resumeSourceMigration,
+  SOURCE_MIGRATION_CORROBORATION_VERSIONS,
   settleSourceMigration,
 } from "../src/quantum/source-migration-rehearsal.js";
 import { creditSuccessorReceipt, pinSuccessorReceiptRehearsal, type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
@@ -261,6 +262,9 @@ test("the custody-gated source debit survives retry and rejects unverified custo
   } = await fixture(t, custodyVersions);
   const hold = await reserveSourceMigration(sourceDb, config, rpc, command, target);
   assert.deepEqual(reads.map(({ kind }) => kind), ["custody"]);
+  await assert.rejects(settleSourceMigration(sourceDb, config, rpc, command, target, 0, undefined, { ...rpc }),
+    /Migration corroboration requires rehearsal schema version 12/);
+  assert.deepEqual(reads.map(({ kind }) => kind), ["custody"]);
   assert.equal(hold.observedAbsentSlot, 100);
   const { rows: [held] } = await sourceDb.pool.query(
     "SELECT custody_baseline FROM source_migration_holds WHERE receipt_address=$1", [hold.receiptAddress],
@@ -479,4 +483,82 @@ test("the version 11 upgrade preserves explicit recovery of an open version 10 h
     receiptAddress: hold.receiptAddress, finalizedSlot: 101, clockUnixTimestamp: deadline.toString(),
   });
   assert.deepEqual(await f.source.balance(f.policy, f.asset), { privateAtoms: f.sourceInitial.toString(), reservedAtoms: "0" });
+});
+
+test("the witness must independently confirm expiry before the rehearsal releases a hold", async (t) => {
+  const f = await fixture(t, resumableVersions);
+  const hold = await reserveSourceMigration(f.sourceDb, f.config, f.rpc, f.command, f.target);
+  const db = new Database(DATABASE, f.sourceSchema, SOURCE_MIGRATION_CORROBORATION_VERSIONS);
+  t.after(() => db.close());
+  await db.migrate();
+  const deadline = BigInt(f.command.expiresAt);
+  const read = f.rpc.getAccountInfoAndContext;
+  const laterRpc = {
+    ...f.rpc,
+    async getAccountInfoAndContext(address: PublicKey, options?: GetAccountInfoConfig | string) {
+      const result = await read(address, options);
+      return { ...result, context: { slot: result.context.slot + 1 } };
+    },
+  };
+  f.observe(101, false);
+  const primary = clockObserver(f.rpc, hold.receiptAddress, deadline);
+  const witness = clockObserver(laterRpc, hold.receiptAddress, deadline + 1n);
+  await assert.rejects(resumeSourceMigration(f.sourceDb, primary, hold.receiptAddress), /schema versions do not match/);
+  await assert.rejects(resumeSourceMigration(db, primary, hold.receiptAddress), /independent finalized RPC witness/);
+  await assert.rejects(resumeSourceMigration(db, primary, hold.receiptAddress, 0, primary), /independent finalized RPC witness/);
+  await assert.rejects(resumeSourceMigration(
+    db, primary, hold.receiptAddress, 0, { ...witness, async getGenesisHash() { return "different-local-chain"; } },
+  ), /wrong network/);
+  await assert.rejects(resumeSourceMigration(
+    db, primary, hold.receiptAddress, 0, clockObserver(f.rpc, hold.receiptAddress, deadline + 1n),
+  ), /Clock observations disagree/);
+  await assert.rejects(resumeSourceMigration(
+    db, primary, hold.receiptAddress, 0, clockObserver(laterRpc, hold.receiptAddress, deadline - 1n),
+  ), /Clock observations disagree/);
+  assert.deepEqual(await resumeSourceMigration(
+    db, clockObserver(f.rpc, hold.receiptAddress, deadline - 1n), hold.receiptAddress, 0, witness,
+  ), { state: "reserved", hold, reason: "awaiting_submission" });
+  assert.deepEqual(await f.source.balance(f.policy, f.asset), { privateAtoms: "5", reservedAtoms: hold.amount });
+  const { rows: before } = await db.pool.query("SELECT receipt_address FROM source_migration_outcomes");
+  assert.deepEqual(before, []);
+  await assert.rejects(db.pool.query(
+    `INSERT INTO source_migration_outcomes (receipt_address, finalized_slot, outcome, clock_unix_timestamp)
+     VALUES ($1, $2, 'expired', $3)`, [hold.receiptAddress, 101, deadline.toString()],
+  ), { code: "23514", constraint: "source_migration_corroboration_required" });
+
+  const expiry = {
+    receiptAddress: hold.receiptAddress, finalizedSlot: 101, clockUnixTimestamp: deadline.toString(),
+  };
+  // The order of connections does not change the common observation floor.
+  const result = await resumeSourceMigration(db, witness, hold.receiptAddress, 0, primary);
+  assert.deepEqual(result, { state: "expired", expiry });
+  const { rows: after } = await db.pool.query(
+    `SELECT finalized_slot, corroborated_slot, clock_unix_timestamp, corroborated_clock_unix_timestamp
+     FROM source_migration_outcomes WHERE receipt_address=$1`, [hold.receiptAddress],
+  );
+  assert.deepEqual(after, [{
+    finalized_slot: "101", corroborated_slot: "102", clock_unix_timestamp: deadline.toString(),
+    corroborated_clock_unix_timestamp: (deadline + 1n).toString(),
+  }]);
+  assert.deepEqual(await f.source.balance(f.policy, f.asset), { privateAtoms: f.sourceInitial.toString(), reservedAtoms: "0" });
+});
+
+test("a receipt visible to either finalized provider keeps the source hold reserved", async (t) => {
+  const f = await fixture(t, [...SOURCE_MIGRATION_CORROBORATION_VERSIONS]);
+  const hold = await reserveSourceMigration(f.sourceDb, f.config, f.rpc, f.command, f.target);
+  f.observe(101, true);
+  const hidingRpc = {
+    ...f.rpc,
+    async getAccountInfoAndContext(address: PublicKey, options?: GetAccountInfoConfig | string) {
+      const result = await f.rpc.getAccountInfoAndContext(address, options);
+      return { ...result, value: null };
+    },
+  };
+  const deadline = BigInt(f.command.expiresAt);
+  const result = await resumeSourceMigration(
+    f.sourceDb, clockObserver(hidingRpc, hold.receiptAddress, deadline), hold.receiptAddress, 101,
+    clockObserver(f.rpc, hold.receiptAddress, deadline),
+  );
+  assert.deepEqual(result, { state: "reserved", hold, reason: "receipt_needs_verification" });
+  assert.deepEqual(await f.source.balance(f.policy, f.asset), { privateAtoms: "5", reservedAtoms: hold.amount });
 });

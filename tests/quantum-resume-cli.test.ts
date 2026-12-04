@@ -20,6 +20,7 @@ test("migration recovery help runs without database or RPC settings", () => {
   assert.equal(result.status, 0);
   assert.match(result.stdout, /--schema .*--receipt/);
   assert.match(result.stdout, /not_found/);
+  assert.match(result.stdout, /MIGRATION_WITNESS_RPC_URL/);
   assert.equal(result.stderr, "");
 });
 
@@ -52,4 +53,26 @@ test("invalid operator configuration does not disclose endpoint credentials", ()
   assert.match(badRpc.stderr, /Set MIGRATION_RPC_URL/);
   assert.doesNotMatch(badRpc.stderr, /private-rpc-password/);
   assert.equal(badRpc.stdout, "");
+});
+
+test("migration witness configuration requires a distinct valid RPC origin", () => {
+  const common = {
+    DATABASE_URL: "postgresql://fixture:local-only@127.0.0.1:1/rehearsal",
+    MIGRATION_RPC_URL: "https://localhost:443/primary?token=private-primary-token",
+  };
+  const sameOrigin = run(args, {
+    ...common, MIGRATION_WITNESS_RPC_URL: "https://localhost/witness?token=private-witness-token",
+  });
+  assert.equal(sameOrigin.status, 2);
+  assert.equal(sameOrigin.stdout, "");
+  assert.match(sameOrigin.stderr, /distinct primary and witness RPC origins/);
+  assert.doesNotMatch(sameOrigin.stderr, /private-primary-token|private-witness-token/);
+
+  for (const endpoint of ["", "https://operator:private-witness-password@localhost:444/"]) {
+    const invalid = run(args, { ...common, MIGRATION_WITNESS_RPC_URL: endpoint });
+    assert.equal(invalid.status, 2);
+    assert.equal(invalid.stdout, "");
+    assert.match(invalid.stderr, /Set MIGRATION_WITNESS_RPC_URL/);
+    assert.doesNotMatch(invalid.stderr, /private-witness-password/);
+  }
 });
