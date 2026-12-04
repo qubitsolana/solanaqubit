@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { Fault } from "../src/domain.js";
 import { SettlementWorker, type SettlementRail } from "../src/settlement.js";
 import { fixture } from "./support.js";
 
@@ -148,6 +149,127 @@ test("workers lease a payout exclusively and persist signed bytes before broadca
   assert.equal(prepared, 1);
   assert.equal(broadcasts, 1);
 });
+
+for (const lateFailure of ["broadcast timeout", "receipt conflict"] as const) {
+  test(`an expired worker cannot undo a released payout after a ${lateFailure}`, async (t) => {
+    const f = await fixture();
+    t.after(() => f.close());
+    const owner = f.alice.publicKey.toBase58();
+    const id = "withdraw:expired-lease";
+    await f.ledger.deposit(
+      {
+        id: "deposit:expired-lease",
+        mint: f.mint,
+        owner,
+        recipient: owner,
+        amount: "100",
+      },
+      "receipt-expired-lease",
+    );
+    await f.ledger.withdraw({
+      id,
+      mint: f.mint,
+      owner,
+      recipient: owner,
+      amount: "40",
+    });
+
+    let signalStall!: () => void;
+    let resumeStall!: () => void;
+    const stalled = new Promise<void>((resolve) => {
+      signalStall = resolve;
+    });
+    const resumed = new Promise<void>((resolve) => {
+      resumeStall = resolve;
+    });
+    let landed = false;
+    const rail: SettlementRail = {
+      async payoutExists() {
+        if (!landed && lateFailure === "receipt conflict") {
+          signalStall();
+          await resumed;
+          throw new Fault(
+            "receipt_conflict",
+            "The observed receipt did not match.",
+            409,
+          );
+        }
+        return landed;
+      },
+      async prepare() {
+        return {
+          encoded: "durable-wire",
+          signature: "original-signature",
+          lastValidHeight: 100,
+        };
+      },
+      async broadcast() {
+        signalStall();
+        await resumed;
+        throw new Error("The RPC did not return a submission result.");
+      },
+      async blockHeight() {
+        return 10;
+      },
+      async finalizedHead() {
+        return { slot: 10, blockHeight: 10 };
+      },
+    };
+    const signer = {
+      publicKey: owner,
+      async sign() {
+        return new Uint8Array(64);
+      },
+    };
+    const previous = new SettlementWorker(f.db, f.ledger, rail, signer).tick();
+    try {
+      await Promise.race([
+        stalled,
+        previous.then(() =>
+          assert.fail("The old worker did not reach the stalled RPC"),
+        ),
+      ]);
+      await f.db.pool.query(
+        "UPDATE payout_jobs SET lease_until=now()-interval '1 second' WHERE id=$1",
+        [id],
+      );
+      landed = true;
+      const replacement = new SettlementWorker(f.db, f.ledger, rail, signer);
+      assert.equal(await replacement.tick(), true);
+      assert.equal(
+        (await f.ledger.operations(owner)).find((op) => op.id === id)?.status,
+        "released",
+      );
+    } finally {
+      resumeStall();
+      await previous;
+    }
+
+    const operation = (await f.ledger.operations(owner)).find(
+      (op) => op.id === id,
+    );
+    assert.equal(operation?.status, "released");
+    assert.equal(operation?.error, null);
+    const job = await f.db.pool.query(
+      "SELECT phase FROM payout_jobs WHERE id=$1",
+      [id],
+    );
+    assert.equal(job.rows[0]?.phase, "released");
+    assert.deepEqual(await f.ledger.balance(owner, f.mint), {
+      privateAtoms: "60",
+      reservedAtoms: "0",
+    });
+    assert.equal((await f.ledger.audit())[0]?.balanced, true);
+    const entries = await f.db.pool.query(
+      "SELECT event_type FROM journal WHERE operation_id=$1 ORDER BY sequence",
+      [id],
+    );
+    assert.deepEqual(entries.rows.map((row) => row.event_type), [
+      "reserve",
+      "settle",
+    ]);
+  });
+}
 
 test("a potentially submitted payout is refunded only after finalized expiry and an absent receipt", async (t) => {
   const f = await fixture();
