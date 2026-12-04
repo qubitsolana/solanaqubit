@@ -6,6 +6,15 @@ export interface QuantumSponsorship {
   complete(planId: string): Promise<void>;
 }
 
+export function assertQuantumSponsorshipLimits(
+  perPlan: bigint,
+  limits: Record<"enroll" | "recover", bigint>,
+  feeReserve: bigint,
+): void {
+  if (perPlan <= 0n || feeReserve < 0n || limits.enroll < perPlan || limits.recover < perPlan)
+    throw new Error("Invalid quantum sponsorship budget");
+}
+
 /** Durable budgets govern operator-paid storage, never user deposit amounts. */
 export class QuantumSponsorBudget implements QuantumSponsorship {
   constructor(
@@ -16,8 +25,7 @@ export class QuantumSponsorBudget implements QuantumSponsorship {
     private readonly feeReserve: bigint,
     private readonly now: () => Date = () => new Date(),
   ) {
-    if (perPlan <= 0n || feeReserve < 0n || limits.enroll < perPlan || limits.recover < perPlan)
-      throw new Error("Invalid quantum sponsorship budget");
+    assertQuantumSponsorshipLimits(perPlan, limits, feeReserve);
   }
   async reserve(planId: string, kind: "enroll" | "recover"): Promise<void> {
     const day = this.now().toISOString().slice(0, 10);

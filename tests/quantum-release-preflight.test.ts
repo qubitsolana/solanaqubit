@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   Keypair,
   PublicKey,
@@ -16,10 +19,13 @@ import {
 } from "../src/quantum/release-preflight.js";
 import { discriminator } from "../src/vault.js";
 import { RecoveryKey, keyFingerprint } from "../src/quantum/crypto.js";
+import { SOL_ASSET } from "../src/quantum/messages.js";
+import { checkQuantumStartup } from "../src/quantum/startup.js";
 import { KEY_SPACE } from "../src/quantum/vault.js";
 import { assertSolanaGenesis, SOLANA_GENESIS } from "../src/network.js";
 
 const rpcMainnetGenesis = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+type FixtureRpcContext = { slot?: unknown } | null;
 
 function fixture() {
   const program = Keypair.generate().publicKey;
@@ -98,10 +104,11 @@ function fixture() {
         { ...account, data: Buffer.from(account.data) },
       ]),
     );
-  const seen: { commitment?: unknown; minContextSlot?: number }[] = [];
+  const seen: { provider: number; commitment?: unknown; minContextSlot?: number }[] = [];
   const sources = [cloneEntries(), cloneEntries()];
   let genesis = [rpcMainnetGenesis, rpcMainnetGenesis];
-  let slot = 103;
+  const programContexts: FixtureRpcContext[] = [{ slot: 100 }, { slot: 100 }];
+  const snapshotContexts: FixtureRpcContext[] = [{ slot: 103 }, { slot: 103 }];
   const rpcs = sources.map((accounts, i) => ({
     provider: `Provider ${i + 1}`,
     connection: {
@@ -110,9 +117,9 @@ function fixture() {
         return genesis[i]!;
       },
       async getAccountInfoAndContext(address: PublicKey, commitment: unknown) {
-        seen.push({ commitment });
+        seen.push({ provider: i + 1, commitment });
         return {
-          context: { slot: 100 },
+          context: programContexts[i],
           value: accounts.get(address.toBase58()) ?? null,
         };
       },
@@ -120,9 +127,9 @@ function fixture() {
         addresses: PublicKey[],
         options: { commitment: string; minContextSlot: number },
       ) {
-        seen.push(options);
+        seen.push({ provider: i + 1, ...options });
         return {
-          context: { slot },
+          context: snapshotContexts[i],
           value: addresses.map(
             (address) => accounts.get(address.toBase58()) ?? null,
           ),
@@ -143,8 +150,11 @@ function fixture() {
     wrongGenesis: (value = "not-mainnet") => {
       genesis = [rpcMainnetGenesis, value];
     },
-    staleSlot: () => {
-      slot = 99;
+    setProgramContext: (context: FixtureRpcContext) => {
+      programContexts[1] = context;
+    },
+    setSnapshotContext: (context: FixtureRpcContext) => {
+      snapshotContexts[1] = context;
     },
   };
 }
@@ -167,6 +177,109 @@ test("release preflight verifies immutable exact program and pinned config throu
     ),
   );
   assert.ok(!JSON.stringify(result).includes("never-report-this"));
+});
+
+test("release preflight rejects malformed finalized slot evidence before trusting the accounts", async () => {
+  const malformedContexts = [null, {}, { slot: -1 }, { slot: 100.5 }, { slot: NaN },
+    { slot: Number.MAX_SAFE_INTEGER + 1 }, { slot: "100" }];
+  for (const context of malformedContexts) {
+    const f = fixture();
+    f.setProgramContext(context);
+    await assert.rejects(verifyQuantumRelease(f.manifest, f.binary, f.rpcs), /Release RPC 2: .*invalid finalized program slot/);
+    assert.deepEqual(f.seen.filter(({ provider }) => provider === 2), [{ provider: 2, commitment: "finalized" }]);
+
+    const g = fixture();
+    g.setSnapshotContext(context);
+    await assert.rejects(verifyQuantumRelease(g.manifest, g.binary, g.rpcs), /Release RPC 2: .*stale finalized snapshot/);
+    assert.deepEqual(g.seen.filter(({ provider }) => provider === 2).at(-1), {
+      provider: 2, commitment: "finalized", minContextSlot: 100,
+    });
+  }
+
+  const zero = fixture();
+  zero.setProgramContext({ slot: 0 });
+  zero.setSnapshotContext({ slot: 0 });
+  const release = await verifyQuantumRelease(zero.manifest, zero.binary, zero.rpcs);
+  assert.equal(release.observations[1]?.finalizedSlot, 0);
+});
+
+test("mainnet startup rejects operator changes after both providers verify the release", async (t) => {
+  const f = fixture();
+  const directory = await mkdtemp(join(tmpdir(), "qubit-release-startup-"));
+  const manifestFile = join(directory, "manifest.json");
+  const binaryFile = join(directory, "vault.so");
+  const settings = Object.entries({
+    ZER0_QUANTUM_ASSETS: JSON.stringify([{ mint: SOL_ASSET, symbol: "SOL", decimals: 9 }]),
+    ZER0_QUANTUM_PROGRAM_ID: f.manifest.programId,
+    ZER0_QUANTUM_CONFIG_ID: f.manifest.configId,
+    ZER0_QUANTUM_DOMAIN: f.manifest.domain,
+    ZER0_QUANTUM_ENROLL_DAILY_BUDGET_LAMPORTS: "10000000",
+    ZER0_QUANTUM_RECOVERY_DAILY_BUDGET_LAMPORTS: "10000000",
+    ZER0_QUANTUM_FEE_RESERVE_LAMPORTS: "10000000",
+    ZER0_QUANTUM_RELEASE_MANIFEST: manifestFile,
+    ZER0_QUANTUM_RELEASE_BINARY: binaryFile,
+    ZER0_QUANTUM_PRIMARY_PROVIDER: f.rpcs[0].provider,
+    ZER0_QUANTUM_FALLBACK_PROVIDER: f.rpcs[1].provider,
+  });
+  const previous = settings.map(([key]) => [key, process.env[key]] as const);
+  t.after(async () => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(directory, { recursive: true, force: true });
+  });
+  await Promise.all([
+    writeFile(manifestFile, JSON.stringify(f.manifest), { mode: 0o600 }),
+    writeFile(binaryFile, f.binary, { mode: 0o600 }),
+  ]);
+  for (const [key, value] of settings) process.env[key] = value;
+
+  const differentKey = RecoveryKey.generate();
+  const differentPublicKey = Buffer.from(differentKey.publicKey);
+  differentKey.destroy();
+  const accountReads: string[] = [];
+  const rentQuotes: number[] = [];
+  let changed: "epoch" | "key" | undefined;
+  const primary = {
+    ...f.rpcs[0].connection,
+    async getAccountInfo(address: PublicKey, commitment: string) {
+      assert.equal(commitment, "finalized");
+      const id = address.toBase58();
+      accountReads.push(id);
+      const account = f.sources[0]!.get(id);
+      assert.ok(account);
+      const data = Buffer.from(account.data);
+      if (changed === "epoch" && id === f.config) data.writeBigUInt64LE(4n, 105);
+      if (changed === "key" && id === f.operator) {
+        differentPublicKey.copy(data, 80);
+        Buffer.from(keyFingerprint(differentPublicKey)).copy(data, 40);
+      }
+      return { ...account, data };
+    },
+    async getMinimumBalanceForRentExemption(bytes: number) {
+      rentQuotes.push(bytes);
+      return 1000;
+    },
+  } as Connection;
+  const run = () => checkQuantumStartup("mainnet-beta", primary, async () => f.rpcs[1].connection as Connection);
+  const verified = await run();
+  assert.ok(isVerifiedQuantumRelease(verified.release));
+  assert.deepEqual(Buffer.from(verified.publicKey), Buffer.from(f.manifest.operatorPublicKey, "base64"));
+  assert.deepEqual(accountReads, [f.config, f.operator]);
+  assert.deepEqual(rentQuotes, [KEY_SPACE, 2747, 145]);
+
+  for (const mismatch of ["epoch", "key"] as const) {
+    changed = mismatch;
+    accountReads.length = 0;
+    rentQuotes.length = 0;
+    const seenBefore = f.seen.length;
+    await assert.rejects(run(), { message: "Quantum vault operator differs from the verified release." });
+    assert.deepEqual(accountReads, mismatch === "epoch" ? [f.config] : [f.config, f.operator]);
+    assert.deepEqual(rentQuotes, []);
+    assert.deepEqual(f.seen.slice(seenBefore).filter(({ minContextSlot }) => minContextSlot === 100)
+      .map(({ provider }) => provider).sort(), [1, 2]);
+  }
 });
 
 test("cluster guards require full RPC hashes and keep public networks out of local mode", async () => {
@@ -339,7 +452,7 @@ test("release preflight fails closed for untrusted artifacts, network, provider 
     /HTTPS/,
   );
   const f = fixture();
-  f.staleSlot();
+  f.setSnapshotContext({ slot: 99 });
   await assert.rejects(
     verifyQuantumRelease(f.manifest, f.binary, f.rpcs),
     /stale finalized/,

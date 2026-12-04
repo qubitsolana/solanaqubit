@@ -163,6 +163,11 @@ export async function verifyQuantumRelease(
             program,
             "finalized",
           );
+          const programSlot = programResponse.context?.slot;
+          demand(
+            Number.isSafeInteger(programSlot) && programSlot >= 0,
+            "Release RPC returned an invalid finalized program slot.",
+          );
           const deployed = programResponse.value;
           demand(
             deployed &&
@@ -177,12 +182,12 @@ export async function verifyQuantumRelease(
             [programData, config, operatorRecord],
             {
               commitment: "finalized",
-              minContextSlot: programResponse.context.slot,
+              minContextSlot: programSlot,
             },
           );
+          const finalizedSlot = snapshot.context?.slot;
           demand(
-            Number.isSafeInteger(snapshot.context.slot) &&
-              snapshot.context.slot >= programResponse.context.slot,
+            Number.isSafeInteger(finalizedSlot) && finalizedSlot >= programSlot,
             "Release RPC returned a stale finalized snapshot.",
           );
           const code = account(snapshot.value[0], UPGRADEABLE_LOADER).data;
@@ -231,7 +236,7 @@ export async function verifyQuantumRelease(
           );
           return {
             ...endpoints[i]!,
-            finalizedSlot: snapshot.context.slot,
+            finalizedSlot,
           };
         } catch (error) {
           // RPC transport errors may contain API-key URLs; never propagate them.
