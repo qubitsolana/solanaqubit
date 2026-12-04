@@ -46,27 +46,25 @@ function tokenBalance(account: AccountInfo<Buffer>, config: PublicKey, mint: Pub
       !data.subarray(0, 32).equals(mint.toBuffer()) ||
       !data.subarray(32, 64).equals(config.toBuffer()))
     throw new Error("Invalid classic SPL custody account.");
+  if (data.readUInt32LE(72) !== 0 || data.readBigUInt64LE(121) !== 0n ||
+      data.readUInt32LE(129) !== 0)
+    throw new Error("Classic SPL custody has a delegate or close authority.");
   return data.readBigUInt64LE(64);
 }
 
-async function inspect(
-  connection: CustodyRpc,
+export function migrationCustodyPlan(
   deployment: SuccessorReceiptRehearsal,
-  input: QuantumCommand,
-  reviewedTarget: MigrationTarget,
-  minContextSlot: number,
+  command: QuantumCommand,
+  target: MigrationTarget,
 ) {
   if (deployment.mode !== "rehearsal")
     throw new Error("Migration custody observation requires rehearsal mode.");
-  slot(minContextSlot);
   const { genesisHash } = deployment;
   assertSolanaGenesis("localnet", genesisHash);
   const sourceProgram = address(deployment.sourceProgramId);
   const sourceConfig = address(deployment.sourceConfigId);
   const successorProgram = address(deployment.successorProgramId);
   const successorConfig = address(deployment.successorConfigId);
-  const command = structuredClone(input);
-  const target = structuredClone(reviewedTarget);
   const mint = address(command.asset);
   const native = command.asset === SOL_ASSET;
   const [sourceSol, sourceBump] = PublicKey.findProgramAddressSync(
@@ -87,6 +85,26 @@ async function inspect(
     encodeCommand(command).toString("hex"),
   ]);
   const receiptKey = outboundReceiptAddress(sourceProgram, sourceConfig, command.nonce);
+  return {
+    genesisHash, planHash, sourceProgram, sourceConfig, successorProgram, successorConfig,
+    mint, native, sourceVault, sourceBump, successorVault, receiptKey,
+  };
+}
+
+async function inspect(
+  connection: CustodyRpc,
+  deployment: SuccessorReceiptRehearsal,
+  input: QuantumCommand,
+  reviewedTarget: MigrationTarget,
+  minContextSlot: number,
+) {
+  slot(minContextSlot);
+  const command = structuredClone(input);
+  const target = structuredClone(reviewedTarget);
+  const {
+    genesisHash, planHash, sourceProgram, sourceConfig, successorProgram, successorConfig,
+    mint, native, sourceVault, sourceBump, successorVault, receiptKey,
+  } = migrationCustodyPlan(deployment, command, target);
   const read: { snapshot?: MigrationCustodySnapshot } = {};
   const receipt = await findFinalizedMigrationReceipt({
     getGenesisHash: () => connection.getGenesisHash(),
@@ -150,11 +168,13 @@ export async function verifyMigrationCustodyTransfer(
   command: QuantumCommand,
   target: MigrationTarget,
   baseline: MigrationCustodySnapshot,
+  minContextSlot = 0,
 ) {
   const before = structuredClone(baseline);
   slot(before.finalizedSlot);
+  slot(minContextSlot);
   const { snapshot: after, receipt } = await inspect(
-    connection, deployment, command, target, before.finalizedSlot + 1,
+    connection, deployment, command, target, Math.max(before.finalizedSlot + 1, minContextSlot),
   );
   if (before.genesisHash !== after.genesisHash || before.planHash !== after.planHash ||
       before.asset !== after.asset || before.receiptAddress !== after.receiptAddress ||

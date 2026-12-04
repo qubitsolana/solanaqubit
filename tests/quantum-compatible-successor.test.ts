@@ -181,7 +181,7 @@ test(
       f.operatorRecord, command, f.sign(f.operator, command),
     );
     const suffix = randomBytes(6).toString("hex");
-    const sourceDb = new Database(DATABASE, `qubit_source_rehearsal_${suffix}`, [1, 2, 6]);
+    const sourceDb = new Database(DATABASE, `qubit_source_rehearsal_${suffix}`, [1, 2, 6, 7, 8]);
     const successorDb = new Database(DATABASE, `qubit_successor_rehearsal_${suffix}`, [1, 2, 5]);
     t.after(async () => {
       try {
@@ -255,6 +255,15 @@ test(
     const debit = await settleSourceMigration(
       sourceDb, deployment, f.bank, command, target, custody.after.finalizedSlot,
     );
+    const { rows: [recorded] } = await sourceDb.pool.query(
+      `SELECT h.custody_baseline, o.custody_result FROM source_migration_holds h
+       JOIN source_migration_outcomes o USING (receipt_address) WHERE h.receipt_address=$1`,
+      [hold.receiptAddress],
+    );
+    assert.deepEqual(recorded, {
+      custody_baseline: before,
+      custody_result: custody.after,
+    });
     const resumedSource = new Database(DATABASE, sourceDb.schema, sourceDb.migrationVersions);
     const resumedSuccessor = new Database(DATABASE, successorDb.schema, successorDb.migrationVersions);
     t.after(() => Promise.all([resumedSource.close(), resumedSuccessor.close()]));

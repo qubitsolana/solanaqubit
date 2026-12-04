@@ -46,9 +46,15 @@ The [cross-ledger rehearsal](../tests/quantum-migration-ledger-replay.test.ts) u
 
 The [source program rehearsal](../tests/quantum-agility-migration.test.ts) runs the compiled vault in LiteSVM. It verifies custody changes and receipts emitted by the source program for SOL and classic SPL migrations. The successor program metadata in this fixture is synthetic. This checks source execution and custody reconciliation in simulation.
 
+### Keep custody evidence through a restart
+
+Apply `[1, 2, 6, 7, 8]` to a dedicated source rehearsal schema. `reserveSourceMigration` saves both pool balances and finalized receipt absence with the hold. `settleSourceMigration` reads the same accounts at a later finalized slot and requires the exact source decrease and successor increase. It commits the after snapshot with the debit. A retry rechecks the exact receipt and uses the stored custody results, so later pool changes cannot overwrite the original evidence.
+
+Version 8 preserves legacy rows for inspection. Rows without custody evidence cannot authorize settlement or a successor credit. An expired legacy hold can still be released when the finalized Clock and receipt absence support release. The two snapshots measure net changes in a controlled rehearsal. Offsetting movements or unrelated pool activity require separate transaction or custody records to reconcile.
+
 ## Rehearse a withdrawal from a compatible successor
 
-The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.
+The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. The source records version 8 custody evidence. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.
 
 Before signing, `verifyReviewedMigrationSuccessor` checks the reviewed executable, domain, canonical vault, and both sealed key records in one finalized account read. Pin the owner fingerprint from the intended recovery key and the operator fingerprint from the separate operator review. A classic SPL vault must have no delegate or custom close authority.
 

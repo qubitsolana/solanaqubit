@@ -1,25 +1,33 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { test } from "node:test";
-import { PublicKey, type GetAccountInfoConfig, type GetMultipleAccountsConfig } from "@solana/web3.js";
+import { test, type TestContext } from "node:test";
+import { PublicKey, SYSVAR_CLOCK_PUBKEY, type GetAccountInfoConfig, type GetMultipleAccountsConfig } from "@solana/web3.js";
 import { Database } from "../src/database.js";
 import { Ledger } from "../src/ledger.js";
 import { MIGRATE, type QuantumCommand } from "../src/quantum/messages.js";
 import { encodeMigrationTarget, migrationTargetHash, type MigrationTarget } from "../src/quantum/migration.js";
 import { captureMigrationCustodyBefore, verifyMigrationCustodyTransfer } from "../src/quantum/migration-custody.js";
-import { pinSourceMigrationRehearsal, reserveSourceMigration, settleSourceMigration } from "../src/quantum/source-migration-rehearsal.js";
+import { creditReviewedSlhMigrationSuccessor } from "../src/quantum/migration-successor-binding.js";
+import {
+  pinSourceMigrationRehearsal,
+  readSettledSourceMigration,
+  releaseExpiredSourceMigration,
+  reserveSourceMigration,
+  settleSourceMigration,
+} from "../src/quantum/source-migration-rehearsal.js";
 import { creditSuccessorReceipt, pinSuccessorReceiptRehearsal, type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
 import { outboundReceiptAddress } from "../src/quantum/vault.js";
 import { discriminator, tokenAddress, TOKEN_PROGRAM } from "../src/vault.js";
 
 const DATABASE = "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate";
 const key = (n: number) => new PublicKey(Buffer.alloc(32, n));
+const custodyVersions = [1, 2, 6, 7, 8];
 
-test("an interrupted successor credit resumes after source settlement without duplicating liabilities", async (t) => {
+async function fixture(t: TestContext, sourceVersions = [1, 2, 6]) {
   const suffix = randomBytes(6).toString("hex");
   const sourceSchema = `qubit_source_rehearsal_${suffix}`;
   const successorSchema = `qubit_successor_rehearsal_${suffix}`;
-  const sourceDb = new Database(DATABASE, sourceSchema, [1, 2, 6]);
+  const sourceDb = new Database(DATABASE, sourceSchema, sourceVersions);
   const successorDb = new Database(DATABASE, successorSchema, [1, 2, 5]);
   t.after(async () => {
     try {
@@ -97,10 +105,27 @@ test("an interrupted successor credit resumes after source settlement without du
   const receipt = { executable: false, owner: key(1), data, lamports: 1, rentEpoch: 0 };
   let slot = 100;
   let present = false;
-  function checkFinality(options: GetAccountInfoConfig | GetMultipleAccountsConfig | string | undefined) {
+  let sourceAtoms = sourceInitial;
+  let successorAtoms = successorInitial;
+  function observe(
+    finalizedSlot: number,
+    hasReceipt: boolean,
+    sourceBalance = hasReceipt ? sourceInitial - amount : sourceInitial,
+    successorBalance = hasReceipt ? successorInitial + amount : successorInitial,
+  ) {
+    slot = finalizedSlot;
+    present = hasReceipt;
+    sourceAtoms = sourceBalance;
+    successorAtoms = successorBalance;
+  }
+  const reads: { kind: "receipt" | "custody"; minContextSlot: number | undefined }[] = [];
+  function recordFinalizedRead(
+    kind: "receipt" | "custody",
+    options: GetAccountInfoConfig | GetMultipleAccountsConfig | string | undefined,
+  ) {
     assert.ok(options && typeof options === "object");
     assert.equal(options.commitment, "finalized");
-    assert.ok(slot >= (options.minContextSlot ?? 0));
+    reads.push({ kind, minContextSlot: options.minContextSlot });
   }
   function tokenPool(authority: PublicKey, atoms: bigint) {
     const data = Buffer.alloc(165);
@@ -114,19 +139,19 @@ test("an interrupted successor credit resumes after source settlement without du
     async getGenesisHash() { return config.genesisHash; },
     async getAccountInfoAndContext(address: PublicKey, options?: GetAccountInfoConfig | string) {
       assert.equal(address.toBase58(), receiptAddress.toBase58());
-      checkFinality(options);
+      recordFinalizedRead("receipt", options);
       return { context: { slot }, value: present ? receipt : null };
     },
     async getMultipleAccountsInfoAndContext(addresses: PublicKey[], options?: GetMultipleAccountsConfig | string) {
       assert.deepEqual(addresses.map((address) => address.toBase58()), [
         sourceVault.toBase58(), target.vault, receiptAddress.toBase58(),
       ]);
-      checkFinality(options);
+      recordFinalizedRead("custody", options);
       return {
         context: { slot },
         value: [
-          tokenPool(key(2), present ? sourceInitial - amount : sourceInitial),
-          tokenPool(key(5), present ? successorInitial + amount : successorInitial),
+          tokenPool(key(2), sourceAtoms),
+          tokenPool(key(5), successorAtoms),
           present ? receipt : null,
         ],
       };
@@ -139,6 +164,20 @@ test("an interrupted successor credit resumes after source settlement without du
     assert.equal(sourceBacking + successorBacking + inFlight, sourceInitial + successorInitial);
   };
 
+  return {
+    amount, asset, checkLiabilities, command, config, observe, policy, reads, rpc, source,
+    sourceDb, sourceInitial, sourceSchema, successor, successorDb, successorInitial,
+    successorPolicy, successorSchema, target,
+  };
+}
+
+test("an interrupted successor credit resumes after source settlement without duplicating liabilities", async (t) => {
+  const {
+    amount, asset, checkLiabilities, command, config, observe, policy, rpc, source,
+    sourceDb, sourceInitial, sourceSchema, successor, successorDb, successorInitial,
+    successorPolicy, successorSchema, target,
+  } = await fixture(t);
+
   assert.equal(await creditSuccessorReceipt(successorDb, config, rpc, command, target), null);
   const hold = await reserveSourceMigration(sourceDb, config, rpc, command, target);
   assert.equal(hold.finalizedSlot, null);
@@ -149,8 +188,7 @@ test("an interrupted successor credit resumes after source settlement without du
   );
 
   // The simulated source transfer first becomes observable at a later finalized slot.
-  slot = 101;
-  present = true;
+  observe(101, true);
   const custody = await verifyMigrationCustodyTransfer(rpc, config, command, target, baseline);
   assert.ok(custody);
   const debit = await settleSourceMigration(sourceDb, config, rpc, command, target, custody.after.finalizedSlot);
@@ -172,7 +210,7 @@ test("an interrupted successor credit resumes after source settlement without du
   const resumedSource = new Database(DATABASE, sourceSchema, [1, 2, 6]);
   const resumedSuccessor = new Database(DATABASE, successorSchema, [1, 2, 5]);
   t.after(() => Promise.all([resumedSource.close(), resumedSuccessor.close()]));
-  slot = 102;
+  observe(102, true);
   assert.deepEqual(await settleSourceMigration(resumedSource, config, rpc, command, target, 101), debit);
   const credit = await creditSuccessorReceipt(resumedSuccessor, config, rpc, command, target, 101);
   assert.equal(credit?.receiptAddress, debit?.receiptAddress);
@@ -181,7 +219,7 @@ test("an interrupted successor credit resumes after source settlement without du
   assert.deepEqual(await successor.balance(successorPolicy, asset), { privateAtoms: (successorInitial + amount).toString(), reservedAtoms: "0" });
   await checkLiabilities(5n, successorInitial + amount);
 
-  slot = 105;
+  observe(105, true);
   assert.deepEqual(await Promise.all([
     settleSourceMigration(sourceDb, config, rpc, command, target, 102),
     creditSuccessorReceipt(successorDb, config, rpc, command, target, 102),
@@ -191,4 +229,158 @@ test("an interrupted successor credit resumes after source settlement without du
   await checkLiabilities(5n, successorInitial + amount);
   assert.equal(custody.after.source.atoms, (await source.audit())[0]?.backing);
   assert.equal(custody.after.successor.atoms, (await successor.audit())[0]?.backing);
+});
+
+test("the custody-gated source debit survives retry and rejects unverified custody changes", async (t) => {
+  const {
+    amount, asset, checkLiabilities, command, config, observe, policy, reads, rpc,
+    source, sourceDb, sourceInitial, sourceSchema, successorInitial, target,
+  } = await fixture(t, custodyVersions);
+  const hold = await reserveSourceMigration(sourceDb, config, rpc, command, target);
+  assert.deepEqual(reads.map(({ kind }) => kind), ["custody"]);
+  assert.equal(hold.observedAbsentSlot, 100);
+  const { rows: [held] } = await sourceDb.pool.query(
+    "SELECT custody_baseline FROM source_migration_holds WHERE receipt_address=$1", [hold.receiptAddress],
+  );
+  assert.equal(held.custody_baseline.receiptAddress, hold.receiptAddress);
+  assert.equal(held.custody_baseline.finalizedSlot, 100);
+  assert.equal(held.custody_baseline.source.atoms, sourceInitial.toString());
+  assert.equal(held.custody_baseline.successor.atoms, successorInitial.toString());
+
+  const settle = (db = sourceDb, minContextSlot = 0) =>
+    settleSourceMigration(db, config, rpc, command, target, minContextSlot);
+  const readDebit = (db = sourceDb) => readSettledSourceMigration(db, config, command, target);
+  const assertStillReserved = async () => {
+    assert.equal(await readDebit(), null);
+    assert.deepEqual(await source.balance(policy, asset), {
+      privateAtoms: "5", reservedAtoms: amount.toString(),
+    });
+    assert.deepEqual((await sourceDb.pool.query("SELECT receipt_address FROM source_migration_outcomes")).rows, []);
+    await checkLiabilities(sourceInitial, successorInitial);
+  };
+
+  observe(101, false);
+  assert.equal(await settle(), null);
+  observe(100, true);
+  await assert.rejects(settle(), /stale finalized context/);
+  observe(101, true);
+  await assert.rejects(settle(sourceDb, 102), /stale finalized context/);
+  assert.equal(reads.at(-1)?.minContextSlot, 102);
+  observe(102, true, 5n, successorInitial + amount + 1n);
+  await assert.rejects(settle(), /custody deltas differ/);
+  observe(103, true, 4n, successorInitial + amount);
+  await assert.rejects(settle(), /custody deltas differ/);
+  await assertStillReserved();
+
+  // Interrupt the outcome write before commit, then resume from a fresh pool.
+  await sourceDb.pool.query(`
+    CREATE FUNCTION fail_custody_debit() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'interrupted custody debit'; END; $$;
+    CREATE TRIGGER fail_custody_debit BEFORE INSERT ON source_migration_outcomes
+    FOR EACH ROW EXECUTE FUNCTION fail_custody_debit();`);
+  observe(104, true);
+  await assert.rejects(settle(), /interrupted custody debit/);
+  await assertStillReserved();
+  await sourceDb.pool.query("DROP TRIGGER fail_custody_debit ON source_migration_outcomes");
+  const resumedSource = new Database(DATABASE, sourceSchema, custodyVersions);
+  t.after(() => resumedSource.close());
+  const debit = await settle(resumedSource);
+  assert.ok(debit);
+  assert.equal(debit.finalizedSlot, 104);
+  assert.deepEqual(await readDebit(sourceDb), debit);
+  assert.deepEqual(await source.balance(policy, asset), { privateAtoms: "5", reservedAtoms: "0" });
+  await checkLiabilities(5n, successorInitial, amount);
+  const { rows: outcomes } = await resumedSource.pool.query(
+    "SELECT outcome,custody_result FROM source_migration_outcomes WHERE receipt_address=$1", [hold.receiptAddress],
+  );
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].outcome, "debited");
+  assert.equal(outcomes[0].custody_result.finalizedSlot, 104);
+  assert.equal(outcomes[0].custody_result.source.atoms, "5");
+  assert.equal(outcomes[0].custody_result.successor.atoms, (successorInitial + amount).toString());
+
+  // Later vault activity changes the net deltas. Replays still verify the exact receipt.
+  observe(106, true, 22n, successorInitial + amount - 1n);
+  const seenBeforeReplay = reads.length;
+  assert.deepEqual(await settle(resumedSource, 105), debit);
+  assert.deepEqual(reads.slice(seenBeforeReplay), [{ kind: "receipt", minContextSlot: 105 }]);
+  observe(107, false);
+  await assert.rejects(settle(resumedSource), /previously observed finalized migration receipt is missing/);
+  assert.deepEqual(await readDebit(resumedSource), debit);
+  await checkLiabilities(5n, successorInitial, amount);
+});
+
+test("custody schema upgrades preserve legacy rows without treating them as verified", async (t) => {
+  for (const alreadyDebited of [false, true]) {
+    await t.test(alreadyDebited ? "legacy debit" : "legacy pending hold", async (subtest) => {
+      const {
+        amount, asset, checkLiabilities, command, config, observe, policy, reads, rpc, source,
+        sourceDb, sourceInitial, sourceSchema, successorDb, successorInitial, target,
+      } = await fixture(subtest, [1, 2, 6, 7]);
+      const hold = await reserveSourceMigration(sourceDb, config, rpc, command, target);
+      observe(101, true);
+      if (alreadyDebited) {
+        const legacy = await settleSourceMigration(sourceDb, config, rpc, command, target);
+        assert.equal(legacy?.finalizedSlot, 101);
+      }
+      const upgraded = new Database(DATABASE, sourceSchema, custodyVersions);
+      subtest.after(() => upgraded.close());
+      await upgraded.migrate();
+      const loadOutcome = async () => (await upgraded.pool.query(
+        "SELECT outcome, finalized_slot, custody_result FROM source_migration_outcomes WHERE receipt_address=$1",
+        [hold.receiptAddress],
+      )).rows;
+      const priorOutcome = alreadyDebited ? [{ outcome: "debited", finalized_slot: "101", custody_result: null }] : [];
+      assert.deepEqual(await loadOutcome(), priorOutcome);
+      const { rows: [legacyHold] } = await upgraded.pool.query(
+        "SELECT custody_baseline FROM source_migration_holds WHERE receipt_address=$1", [hold.receiptAddress],
+      );
+      assert.equal(legacyHold.custody_baseline, null);
+
+      const noCustody = /no verified custody (baseline|result)/;
+      const rpcCalls = reads.length;
+      await assert.rejects(settleSourceMigration(upgraded, config, rpc, command, target), noCustody);
+      assert.deepEqual(await loadOutcome(), priorOutcome);
+      assert.equal(reads.length, rpcCalls);
+      if (alreadyDebited) {
+        await assert.rejects(readSettledSourceMigration(upgraded, config, command, target), noCustody);
+        await assert.rejects(creditReviewedSlhMigrationSuccessor(upgraded, successorDb, config, rpc, command, target, {
+          domain: Buffer.alloc(32, 12), ownerKeyRecord: key(13).toBase58(),
+          operatorKeyRecord: key(14).toBase58(), operatorFingerprint: Buffer.alloc(32, 15),
+        }), noCustody);
+        assert.equal(reads.length, rpcCalls);
+        assert.deepEqual(await loadOutcome(), priorOutcome);
+        assert.deepEqual((await successorDb.pool.query("SELECT operation_id FROM successor_receipt_credits")).rows, []);
+        await checkLiabilities(5n, successorInitial, amount);
+        return;
+      }
+
+      assert.deepEqual(await source.balance(policy, asset), { privateAtoms: "5", reservedAtoms: amount.toString() });
+      const clockUnixTimestamp = command.expiresAt;
+      const expiryRpc = {
+        getGenesisHash: rpc.getGenesisHash,
+        async getMultipleAccountsInfoAndContext(addresses: PublicKey[], options?: GetMultipleAccountsConfig) {
+          assert.deepEqual(addresses.map((address) => address.toBase58()), [
+            SYSVAR_CLOCK_PUBKEY.toBase58(), hold.receiptAddress,
+          ]);
+          const { context, value } = await rpc.getAccountInfoAndContext(addresses[1]!, options);
+          const data = Buffer.alloc(40);
+          data.writeBigUInt64LE(BigInt(context.slot));
+          data.writeBigInt64LE(BigInt(clockUnixTimestamp), 32);
+          const clock = { owner: new PublicKey("Sysvar1111111111111111111111111111111111111"), executable: false, data, lamports: 1 };
+          return { context, value: [clock, value] };
+        },
+      };
+      observe(102, true);
+      await assert.rejects(releaseExpiredSourceMigration(upgraded, config, expiryRpc, command, target), /outbound account exists/);
+      assert.deepEqual(await loadOutcome(), []);
+      observe(103, false);
+      assert.deepEqual(await releaseExpiredSourceMigration(upgraded, config, expiryRpc, command, target), {
+        receiptAddress: hold.receiptAddress, finalizedSlot: 103, clockUnixTimestamp,
+      });
+      assert.deepEqual(await loadOutcome(), [{ outcome: "expired", finalized_slot: "103", custody_result: null }]);
+      assert.deepEqual(await source.balance(policy, asset), { privateAtoms: sourceInitial.toString(), reservedAtoms: "0" });
+      await checkLiabilities(sourceInitial, successorInitial);
+    });
+  }
 });
