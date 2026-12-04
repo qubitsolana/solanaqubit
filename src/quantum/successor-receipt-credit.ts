@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { PublicKey, type Connection } from "@solana/web3.js";
 import { type Database, type Tx } from "../database.js";
 import { digest } from "../domain.js";
-import { Ledger } from "../ledger.js";
+import { assertRecordedDeposit, Ledger } from "../ledger.js";
 import { requireIndependentMigrationWitness } from "./migration-corroboration.js";
 import { findFinalizedMigrationReceipt, type VerifiedMigrationReceipt } from "./migration-receipt.js";
 import {
@@ -114,7 +114,9 @@ function prepareCredit(receipt: Omit<VerifiedMigrationReceipt, "finalizedSlot">,
     receipt.amount,
     receipt.targetHash,
   ]);
-  return { receipt, receiptIdentity, operationId, evidenceHash, successorPolicy: canonicalAddress(successorPolicy) };
+  const recipient = canonicalAddress(successorPolicy);
+  const deposit = { id: operationId, owner: recipient, recipient, mint: receipt.asset, amount: receipt.amount };
+  return { receipt, receiptIdentity, operationId, evidenceHash, successorPolicy: recipient, deposit };
 }
 
 type CreditPlan = ReturnType<typeof prepareCredit>;
@@ -122,19 +124,24 @@ type CreditPlan = ReturnType<typeof prepareCredit>;
 async function readCredit(tx: Tx, credit: CreditPlan, permitId?: string): Promise<SuccessorReceiptCredit | null> {
   const { receipt, receiptIdentity, operationId, evidenceHash, successorPolicy } = credit;
   const { rows: [row] } = await tx.query(
-    `SELECT evidence_hash, finalized_slot, operation_id${permitId ? ", source_writer_claim_id" : ""}
+    `SELECT evidence_hash, target_hash, finalized_slot, operation_id${permitId ? ", source_writer_claim_id" : ""}
      FROM successor_receipt_credits
      WHERE genesis_hash=$1 AND source_program_id=$2 AND receipt_address=$3`,
     receiptIdentity,
   );
-  if (!row) return null;
-  if (row.evidence_hash !== evidenceHash || row.operation_id !== operationId)
+  if (!row) {
+    const orphan = await tx.query("SELECT 1 FROM operations WHERE id=$1 OR source_receipt=$1", [operationId]);
+    if (orphan.rowCount) throw new Error("An existing operation has no matching receipt claim.");
+    return null;
+  }
+  if (row.evidence_hash !== evidenceHash || row.target_hash !== receipt.targetHash || row.operation_id !== operationId)
     throw new Error("The migration receipt was already used with different evidence.");
   if (permitId !== undefined && row.source_writer_claim_id !== permitId)
     throw new Error("The recorded successor credit has a different source authorization.");
   const finalizedSlot = Number(row.finalized_slot);
   if (!Number.isSafeInteger(finalizedSlot) || finalizedSlot < 0)
     throw new Error("The successor credit has an invalid finalized slot.");
+  await assertRecordedDeposit(tx, credit.deposit, operationId);
   return { operationId, receiptAddress: receipt.address, successorPolicy, asset: receipt.asset, amount: receipt.amount, finalizedSlot };
 }
 
@@ -148,7 +155,7 @@ async function persistCredit(
     writerAuthorization?: WriterAuthorization;
   },
 ): Promise<SuccessorReceiptCredit> {
-  const { receipt, receiptIdentity, operationId, evidenceHash, successorPolicy } = credit;
+  const { receipt, receiptIdentity, operationId, evidenceHash } = credit;
   const ledger = new Ledger(db, binding[4], canonicalAddress);
   const successorLedgerId = corroboration?.successorLedgerId;
   const authorization = corroboration?.writerAuthorization;
@@ -187,13 +194,7 @@ async function persistCredit(
       const existing = await tx.query("SELECT id FROM operations WHERE id=$1", [operationId]);
       if (existing.rowCount)
         throw new Error("An existing operation has no matching receipt claim.");
-      await ledger.deposit({
-        id: operationId,
-        owner: successorPolicy,
-        recipient: successorPolicy,
-        mint: receipt.asset,
-        amount: receipt.amount,
-      }, operationId, tx);
+      await ledger.deposit(credit.deposit, operationId, tx);
     }
     const existing = await readCredit(tx, credit, authorization?.permitId);
     if (!existing) throw new Error("The successor receipt claim is missing.");
@@ -313,6 +314,8 @@ async function creditCommittedSuccessor(
         if (!prior.retryable) return reconcileAuthorizedCredit(prior.id);
         const recorded = await readRecorded(prior.id);
         if (recorded) return recorded;
+      } else if (await readRecorded()) {
+        throw new Error("The recorded successor credit has no source authorization.");
       }
     } else {
       const recorded = await readRecorded();

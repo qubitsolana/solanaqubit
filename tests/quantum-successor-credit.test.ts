@@ -151,6 +151,25 @@ test("concurrent observers credit one exact receipt and later retries return the
   }]);
 });
 
+test("receipt-only historical credits also require their recorded operation and journal", async (t) => {
+  const f = await fixture(t);
+  const original = await f.credit();
+  assert.ok(original);
+  await f.db.pool.query("UPDATE operations SET amount=amount+1 WHERE id=$1", [original.operationId]);
+  await assert.rejects(f.credit(), /recorded successor operation does not match/i);
+  await f.db.pool.query("UPDATE operations SET amount=$2 WHERE id=$1", [original.operationId, f.command.amount]);
+  await f.db.pool.query("ALTER TABLE journal DISABLE TRIGGER immutable_journal");
+  try {
+    await f.db.pool.query("UPDATE journal SET event_type='reserve' WHERE operation_id=$1", [original.operationId]);
+    await assert.rejects(f.credit(), /recorded successor journal does not match/i);
+  } finally {
+    await f.db.pool.query("UPDATE journal SET event_type='credit' WHERE operation_id=$1", [original.operationId]);
+    await f.db.pool.query("ALTER TABLE journal ENABLE TRIGGER immutable_journal");
+  }
+  assert.deepEqual(await f.credit(), original);
+  assert.deepEqual(await f.counts(), { claims: 1, operations: 1, journal: 1 });
+});
+
 test("an interrupted journal credit rolls back the receipt claim, balance and backing together", async (t) => {
   const f = await fixture(t);
   await f.db.pool.query(`
