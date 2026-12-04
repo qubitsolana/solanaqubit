@@ -21,7 +21,7 @@ export function signed(key: Keypair, message: string): string {
   });
   return sign(null, Buffer.from(message), privateKey).toString("base64");
 }
-export async function fixture() {
+export async function fixture(migrationVersions?: readonly number[]) {
   const url =
     process.env.TEST_DATABASE_URL ??
     "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate";
@@ -37,7 +37,7 @@ export async function fixture() {
   const schema = `test_${randomBytes(8).toString("hex")}`;
   const admin = new Pool({ connectionString: url });
   await admin.query(`CREATE SCHEMA ${schema}`);
-  const db = new Database(url, schema);
+  const db = new Database(url, schema, migrationVersions);
   await db.migrate();
   const alice = Keypair.generate(),
     bob = Keypair.generate(),

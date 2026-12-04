@@ -12,6 +12,15 @@ import {
   type Operation,
 } from "./domain.js";
 
+// A freeze takes an exclusive lock on this row. Money writes and deposit
+// admission hold a shared lock through commit so they cannot cross that fence.
+export async function lockLedgerMode(tx: Tx): Promise<string | undefined> {
+  const state = await tx.query(
+    "SELECT mode FROM deployment_state WHERE singleton FOR SHARE",
+  );
+  return state.rows[0]?.mode;
+}
+
 function view(row: Record<string, any>): Operation {
   return {
     id: row.id,
@@ -63,6 +72,7 @@ export class Ledger {
     amount(c.amount);
     if (kind !== "withdraw" && c.fee && c.fee !== "0")
       throw new Fault("invalid_fee", "Only withdrawals may charge a fee.");
+    const mode = await lockLedgerMode(tx);
     await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
       c.id,
     ]);
@@ -86,10 +96,7 @@ export class Ledger {
         );
       return view(existing.rows[0]);
     }
-    const state = await tx.query(
-      "SELECT mode FROM deployment_state WHERE singleton=true",
-    );
-    if (state.rows[0]?.mode === "frozen")
+    if (!mode || mode === "frozen")
       throw new Fault("frozen", "This ledger is frozen for migration.", 503);
     const asset = await tx.query(
       "SELECT mint FROM assets WHERE mint=$1 FOR UPDATE",

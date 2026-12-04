@@ -1,5 +1,5 @@
 import type { Connection } from "@solana/web3.js";
-import type { Database } from "./database.js";
+import type { Database, Tx } from "./database.js";
 import { Fault } from "./domain.js";
 import type { Ledger } from "./ledger.js";
 import type { VaultClient } from "./vault.js";
@@ -7,6 +7,24 @@ import type { VaultClient } from "./vault.js";
 type DepositRail = Pick<VaultClient, "scanDeposits" | "verifiedDeposit"> & {
   connection: Pick<Connection, "getSignatureStatuses" | "isBlockhashValid">;
 };
+
+export async function assertNoUnresolvedDeposits(tx: Tx): Promise<void> {
+  const unresolved = await tx.query(
+    `SELECT 1 FROM pending_deposits p
+      WHERE p.state='submitted'
+        AND NOT EXISTS (
+          SELECT 1 FROM operations o
+          WHERE o.source_receipt=p.receipt AND o.kind='deposit' AND o.state='credited'
+        )
+      LIMIT 1`,
+  );
+  if (unresolved.rowCount)
+    throw new Fault(
+      "pending_deposits",
+      "Resolve every submitted deposit before migration.",
+      409,
+    );
+}
 
 export class DepositObserver {
   constructor(
