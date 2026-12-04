@@ -16,6 +16,7 @@ import {
 import {
   RECOVER,
   SOL_ASSET,
+  WITHDRAW,
   destinationRecoveryMessage,
   quantumMessage,
   commandJson,
@@ -407,6 +408,83 @@ test("the quantum client uses the deployment selected at construction", async ()
   } finally {
     key.destroy();
   }
+});
+
+test("protected sends reject regular wallets before requesting or signing, and public payout stays explicit", async (t) => {
+  const config = settings();
+  const key = RecoveryKey.generate();
+  t.after(() => key.destroy());
+  const policyFor = (label: string) => PublicKey.findProgramAddressSync(
+    [Buffer.from(label)], new PublicKey(config.programId),
+  )[0].toBase58();
+  const account = { policy: policyFor("sender"), wallet: keyAddress(), epoch: "1", balances: [], operations: [] };
+  const protectedRecipient = policyFor("recipient");
+  const publicRecipient = keyAddress();
+  const amountAtoms = "42";
+  const requests: { path: string; body: unknown }[] = [];
+  const messages = new Map<string, Uint8Array>();
+  const result = { operation: { id: "fixture:payment" } };
+  let signatures = 0;
+  const sign = key.sign.bind(key);
+  key.sign = (message) => {
+    signatures++;
+    return sign(message);
+  };
+  const transport: QuantumTransport = async <T>(path: string, body?: unknown) => {
+    requests.push({ path, body });
+    if (path === "/v3/account") return account as T;
+    if (path === "/v3/intents") {
+      const { action, recipient, asset, amountAtoms } = body as {
+        action: "send" | "withdraw"; recipient: string; asset: string; amountAtoms: string;
+      };
+      if (action === "withdraw") {
+        assert.equal(recipient, publicRecipient);
+        const id = "12345678-1234-1234-1234-123456789abc";
+        const command = {
+          kind: WITHDRAW, policy: account.policy, epoch: account.epoch, nonce: randomBytes(32),
+          asset, amount: amountAtoms, destination: recipient, nextKey: SOL_ASSET, nextKeyHash: new Uint8Array(32),
+          expiresAt: String(Math.floor(Date.now() / 1000) + 300),
+        };
+        const message = quantumMessage(config.programId, config.configId, Buffer.from(config.domain, "base64"), command);
+        messages.set(id, message);
+        return { id, command: commandJson(command), message: toBase64(message), expiresAt: command.expiresAt } as T;
+      }
+      assert.equal(action, "send");
+      assert.equal(recipient, protectedRecipient);
+      const id = "12345678-1234-1234-1234-123456789abd";
+      const expiresAt = new Date(Date.now() + 300_000).toISOString();
+      const message = new TextEncoder().encode(JSON.stringify({
+        purpose: "zer0-quantum-send-v1", programId: config.programId, configId: config.configId,
+        domain: config.domain, policy: account.policy, epoch: account.epoch, id, recipient, asset, amountAtoms, expiresAt,
+      }));
+      messages.set(id, message);
+      return { id, message: toBase64(message), expiresAt } as T;
+    }
+    assert.equal(path, "/v3/intents/execute");
+    const execution = body as { id: string; signature: string };
+    const message = messages.get(execution.id);
+    assert.ok(message);
+    assert.ok(verifyQuantum(key.publicKey, message, Buffer.from(execution.signature, "base64")));
+    return result as T;
+  };
+  const client = new QuantumClient(config, transport);
+  await client.account();
+  requests.length = 0;
+
+  await assert.rejects(client.payment(key, "send", publicRecipient, SOL_ASSET, amountAtoms), {
+    message: "Use a Qubit protected account address for this send. For a regular Solana wallet, choose Payout to Solana.",
+  });
+  await assert.rejects(client.payment(key, "withdraw", protectedRecipient, SOL_ASSET, amountAtoms), /regular Solana wallet/);
+  assert.deepEqual(requests, []);
+  assert.equal(signatures, 0);
+
+  assert.deepEqual(await client.payment(key, "send", protectedRecipient, SOL_ASSET, amountAtoms), result);
+  assert.deepEqual(await client.payment(key, "withdraw", publicRecipient, SOL_ASSET, amountAtoms), result);
+  assert.deepEqual(requests.filter(({ path }) => path === "/v3/intents").map(({ body }) => body), [
+    { action: "send", recipient: protectedRecipient, asset: SOL_ASSET, amountAtoms },
+    { action: "withdraw", recipient: publicRecipient, asset: SOL_ASSET, amountAtoms },
+  ]);
+  assert.equal(signatures, 2);
 });
 
 test("a wallet cannot mutate the reviewed quantum deposit in place", async () => {

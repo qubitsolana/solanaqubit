@@ -345,6 +345,10 @@ export class QuantumClient {
       const account = { ...this.access };
       address(recipient);
       if (action === "withdraw") wallet(recipient);
+      if (action === "send" && PublicKey.isOnCurve(new PublicKey(recipient).toBytes()))
+        throw new Error(
+          "Use a Qubit protected account address for this send. For a regular Solana wallet, choose Payout to Solana.",
+        );
       integer(amountAtoms);
       if (BigInt(amountAtoms) <= 0n)
         throw new Error("Enter a positive amount.");

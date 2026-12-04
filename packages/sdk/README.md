@@ -13,6 +13,8 @@ The clients receive a transport from your application. `PaymentClient` speaks th
 
 `QuantumClient` uses the deployment and asset configuration supplied at construction for every approval. To switch to another verified deployment, create a new client and start a new approval. Existing client instances keep their original configuration for authorization.
 
+Use `payment(key, "send", protectedAccountAddress, mint, amountAtoms)` to move funds to another protected account inside Qubit. To pay a regular Solana wallet, choose Payout to Solana and call `payment(key, "withdraw", walletAddress, mint, amountAtoms)`. The SDK stops a protected send to a regular wallet before requesting an intent or signing.
+
 For recovery after a Solana wallet compromise, call `recover(currentKey, policy, newWallet, replacementKey, { requireNewWallet: true })`. A compatible service checks the destination against the finalized linked wallet before the client asks for a recovery signature. Deliberate key-only rotations can use the existing call without this option.
 
 To verify control of a replacement wallet, pass `{ destinationSigner }` when calling `recover`. The signer exposes `address()` and `signMessage(message)`. It must be connected to the reviewed replacement address and sign the off-chain confirmation for that particular recovery request. The SDK verifies that signature before authorizing the move with the separate recovery key. This option requires service support and also checks that the destination differs from the linked wallet.

@@ -57,6 +57,8 @@ export type QuantumPolicy = {
   nonce: Uint8Array;
 };
 
+export class UnverifiedQuantumPolicyError extends Error {}
+
 export function outboundReceiptAddress(
   program: PublicKey,
   config: PublicKey,
@@ -177,10 +179,10 @@ export class QuantumVault {
         .equals(discriminator("account", "QuantumPolicy")) ||
       !new PublicKey(a.data.subarray(8, 40)).equals(this.config)
     )
-      throw new Error("Quantum account is not verified.");
+      throw new UnverifiedQuantumPolicyError("Quantum account is not verified.");
     const nonce = Uint8Array.from(a.data.subarray(112, 144));
     if (!this.policyAddress(nonce).equals(key))
-      throw new Error("Quantum account address does not match.");
+      throw new UnverifiedQuantumPolicyError("Quantum account address does not match.");
     return {
       policy: {
         address,

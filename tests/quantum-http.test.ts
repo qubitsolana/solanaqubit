@@ -1,11 +1,12 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
-import { Keypair, PublicKey } from "@solana/web3.js";
+import { Keypair, PublicKey, type Connection } from "@solana/web3.js";
 import { RecoveryKey } from "../src/quantum/crypto.js";
-import { destinationRecoveryMessage, parseCommand } from "../src/quantum/messages.js";
+import { SOL_ASSET, destinationRecoveryMessage, parseCommand } from "../src/quantum/messages.js";
 import { createQuantumApplication } from "../src/quantum/server.js";
 import { loadCommand } from "../src/quantum/service.js";
+import { QuantumVault } from "../src/quantum/vault.js";
 import { serviceFixture } from "./quantum-service-support.js";
 import { signed } from "./support.js";
 
@@ -88,6 +89,70 @@ test("quantum HTTP accepts only separate-key authorization and isolates account 
     (await request("/v3/account", undefined, login.body.token)).status,
     401,
   );
+});
+
+test("protected send validates recipients before preparing approval and preserves public payout", async (t) => {
+  const { f, request } = await quantumHttpFixture(t);
+  const sender = await f.enroll();
+  const recipient = await f.enroll();
+  t.after(() => {
+    sender.key.destroy();
+    recipient.key.destroy();
+  });
+
+  const publicWallet = Keypair.generate().publicKey.toBase58();
+  const missing = f.rail.policyAddress(Buffer.alloc(32, 1)).toBase58();
+  const foreign = f.rail.policyAddress(Buffer.alloc(32, 2)).toBase58();
+  const unavailable = f.rail.policyAddress(Buffer.alloc(32, 3)).toBase58();
+  const connection = {
+    async getAccountInfoAndContext(address: PublicKey) {
+      assert.notEqual(address.toBase58(), publicWallet);
+      if (address.toBase58() === unavailable) throw new Error("RPC timed out");
+      return {
+        context: { slot: 100 },
+        value: address.toBase58() === foreign
+          ? { owner: f.rail.config, data: Buffer.alloc(145), executable: false, lamports: 1 }
+          : null,
+      };
+    },
+  } as Connection;
+  const vault = new QuantumVault(
+    connection,
+    f.rail.program.toBase58(),
+    f.rail.config.toBase58(),
+    f.rail.payer.toBase58(),
+    f.rail.submit,
+  );
+  const originalLookup = f.rail.policyWithContext.bind(f.rail);
+  const lookup = t.mock.method(f.rail, "policyWithContext", (address: string) =>
+    address === sender.policy || address === recipient.policy
+      ? originalLookup(address)
+      : vault.policyWithContext(address),
+  );
+  const prepare = (action: "send" | "withdraw", address: string) =>
+    request("/v3/intents", {
+      action, recipient: address, asset: SOL_ASSET, amountAtoms: "1",
+    }, sender.token);
+
+  for (const address of [publicWallet, missing, foreign]) {
+    const result = await prepare("send", address);
+    assert.equal(result.status, 400);
+    assert.equal(result.body.code, "protected_recipient_required");
+    assert.match(result.body.error, /Payout to Solana/);
+  }
+  assert.equal(lookup.mock.calls.some((call) => call.arguments[0] === publicWallet), false);
+
+  const outage = await prepare("send", unavailable);
+  assert.equal(outage.status, 503);
+  assert.equal(outage.body.code, "service_unavailable");
+  assert.equal((await f.db.pool.query("SELECT id FROM quantum_intents")).rowCount, 0);
+
+  const protectedSend = await prepare("send", recipient.policy);
+  assert.equal(protectedSend.status, 200);
+  assert.equal(protectedSend.body.review.recipient, recipient.policy);
+  const payout = await prepare("withdraw", publicWallet);
+  assert.equal(payout.status, 200);
+  assert.equal(payout.body.command.destination, publicWallet);
 });
 
 test("quantum HTTP verifies a different linked wallet only when requested", async (t) => {
