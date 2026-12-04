@@ -177,6 +177,8 @@ export function createQuantumApplication(
           200,
           await service.submitDeposit(token, b.transaction),
         );
+      if (path === "/v3/deposits/status")
+        return send(res, 200, await service.depositStatus(token, b.transaction, b.signature));
       if (path === "/v3/deposits/observe")
         return send(
           res,

@@ -4,6 +4,7 @@ import { test, type TestContext } from "node:test";
 import { PublicKey, SYSVAR_CLOCK_PUBKEY, type Connection, type GetAccountInfoConfig, type GetMultipleAccountsConfig } from "@solana/web3.js";
 import { Pool } from "pg";
 import { Database, type Tx } from "../src/database.js";
+import { digest } from "../src/domain.js";
 import { Ledger } from "../src/ledger.js";
 import { encodeCommand, MIGRATE, SOL_ASSET, type QuantumCommand } from "../src/quantum/messages.js";
 import { encodeMigrationTarget, migrationTargetHash, type MigrationTarget } from "../src/quantum/migration.js";
@@ -864,6 +865,10 @@ test("the source writer permit fences a copied successor and an interrupted cred
     assert.deepEqual(await permits(), []);
     assert.deepEqual(await credits(original), []);
     await original.pool.query(`GRANT INSERT ON successor_receipt_credits TO ${restrictedRole}`);
+    await original.pool.query(`REVOKE SELECT ON journal FROM ${restrictedRole}`);
+    await rejectUnchanged(() => credit(restricted), /receiving writer lacks required credit permissions/i, true);
+    assert.deepEqual(await permits(), []);
+    await original.pool.query(`GRANT SELECT (event_id,operation_id,event_type,entries) ON journal TO ${restrictedRole}`);
     assert.deepEqual(await ready(restricted), writer);
   } finally {
     try {
@@ -1149,6 +1154,17 @@ test("only an acknowledged pre-commit rollback allows another attempt under the 
   await assert.rejects(credit(first, copy), /different receiving writer/i);
   assert.deepEqual(await attempts(first), [oldAttempt]);
 
+  const expectedOperationId = `migration:${digest([deployment.genesisHash, deployment.sourceProgramId, first.receipt])}`;
+  await original.pool.query(
+    `INSERT INTO operations(id,fingerprint,kind,mint,owner,recipient,amount,state,source_receipt)
+     VALUES($1,'incomplete-restore','deposit',$2,$3,$3,$4,'credited',$1)`,
+    [expectedOperationId, SOL_ASSET, target.policy, String(first.amount)],
+  );
+  await assert.rejects(credit(first), /existing operation has no matching receipt claim/i);
+  await assert.rejects(resume(first), /existing operation has no matching receipt claim/i);
+  assert.deepEqual(await attempts(first), [oldAttempt]);
+  await original.pool.query("DELETE FROM operations WHERE id=$1", [expectedOperationId]);
+
   await original.close();
   original = receiverFor(originalName);
   racing = true;
@@ -1160,6 +1176,7 @@ test("only an acknowledged pre-commit rollback allows another attempt under the 
     if (result.status === "rejected") assert.match(String(result.reason), unresolved);
   const recorded = await credit(first);
   assert.ok(recorded);
+  assert.equal(recorded.operationId, expectedOperationId);
   assert.deepEqual(await resume(first), { state: "credited", credit: recorded });
   const [retired, active] = await attempts(first);
   assert.deepEqual(retired, oldAttempt);
@@ -1170,6 +1187,52 @@ test("only an acknowledged pre-commit rollback allows another attempt under the 
     recordSuccessorCreditRollback(tx, oldAttempt.permit_id, oldAttempt.attempt_id)), /superseded/i);
   await assert.rejects(credit(first, copy), /different receiving writer/i);
   assert.equal((await attempts(first)).length, 2);
+
+  const legitimateAttempts = await attempts(first);
+  const alternateMint = key(120).toBase58();
+  await receiverLedger(original).addAsset(alternateMint, "ALT", 6);
+  const { rows: [posted] } = await original.pool.query(
+    "SELECT * FROM operations WHERE id=$1", [recorded.operationId],
+  );
+  const readCount = first.reads.length;
+  for (const [field, wrong] of [
+    ["owner", command.policy], ["recipient", command.policy], ["mint", alternateMint],
+    ["amount", String(first.amount + 1)], ["state", "pending"], ["kind", "send"],
+    ["fee", "1"], ["source_receipt", "fixture:wrong-source-receipt"], ["fingerprint", "fixture:wrong-fingerprint"],
+  ] as const) {
+    try {
+      await original.pool.query(`UPDATE operations SET ${field}=$2 WHERE id=$1`, [recorded.operationId, wrong]);
+      await assert.rejects(credit(first), /recorded successor operation does not match/i);
+      await assert.rejects(resume(first), /recorded successor operation does not match/i);
+      assert.deepEqual(await attempts(first), legitimateAttempts);
+    } finally {
+      await original.pool.query(`UPDATE operations SET ${field}=$2 WHERE id=$1`, [recorded.operationId, posted[field]]);
+    }
+  }
+
+  // Emulate damaged restored rows without changing the amount in either ledger.
+  const eventId = `${recorded.operationId}:credit`;
+  const { rows: [event] } = await original.pool.query("SELECT entries FROM journal WHERE event_id=$1", [eventId]);
+  await original.pool.query("ALTER TABLE journal DISABLE TRIGGER immutable_journal");
+  try {
+    const wrongEntries = [
+      { owner: target.policy, bucket: "available", delta: "1" },
+      { owner: "@vault", bucket: "custody", delta: "-1" },
+    ];
+    await original.pool.query("UPDATE journal SET entries=$2 WHERE event_id=$1", [eventId, JSON.stringify(wrongEntries)]);
+    await assert.rejects(credit(first), /recorded successor journal does not match/i);
+    await original.pool.query("UPDATE journal SET event_id=$2 WHERE event_id=$1", [eventId, `${eventId}:missing`]);
+    await assert.rejects(resume(first), /recorded successor journal does not match/i);
+  } finally {
+    await original.pool.query(
+      "UPDATE journal SET event_id=$1,entries=$2 WHERE event_id IN ($1,$3)",
+      [eventId, JSON.stringify(event.entries), `${eventId}:missing`],
+    );
+    await original.pool.query("ALTER TABLE journal ENABLE TRIGGER immutable_journal");
+  }
+  assert.equal(first.reads.length, readCount);
+  assert.deepEqual(await attempts(first), legitimateAttempts);
+  assert.deepEqual(await credit(first), recorded);
 
   const commitFailure = sample(2);
   await settle(commitFailure);

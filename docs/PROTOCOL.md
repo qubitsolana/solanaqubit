@@ -25,6 +25,7 @@ Legacy wire labels inside message, backup, and program formats are compatibility
 
 The operator manages the ledger and relays transactions. The availability and security of the underlying Solana network and supported token issuers remain part of the custody model.
 
+
 ## Check an interrupted protected payment
 
 When `/v3/config` reports `paymentStatusVersion: 1`, keep the reviewed intent ID before attempting execution. After an interrupted response or a reload, unlock the same protected account and send that ID to `POST /v3/intents/status`. The lookup uses the current session and does not request another signature or execute a payment.
@@ -39,6 +40,12 @@ The status response identifies the current protected account and epoch. A recove
 When configuration advertises `paymentHistoryVersion: 1`, authenticated `GET /v3/intents/recent` lists up to 20 of the account's latest prepared approvals, including approvals from earlier epochs. It returns the review details and intent ID without signing material. Use the exact status endpoint to check whether an approval executed.
 
 Migration 21 adds the expiry seal to the protected schema. Status checks and execution use the database clock and the same account lock. The seal commits before expiry is reported and prevents a delayed or older runtime from recording that intent later.
+
+## Check an interrupted protected deposit
+
+When `depositStatusVersion` is `1`, `POST /v3/deposits/status` accepts the original signed `transaction` and its base58 `signature` under the unlocked protected policy. Keep the signed bytes in the original client session. The service verifies the exact signed message, funding wallet, mint, amount and derived receipt. The check neither broadcasts a transaction nor posts a credit.
+
+`attemptState` reports `finalized_success`, `finalized_failure` or `unresolved` for that signature. `receiptState` reports `not_observed`, `awaiting_credit` or `credited` for the derived vault receipt. `credited` requires the matching operation and immutable journal entry. For finalized attempts, the receipt read uses that attempt's slot as a minimum. A different signed transaction can fund the same receipt. Preserve both fields so receipt credit never implies that the supplied signature succeeded. Receipt absence without a finalized failure leaves the deposit unresolved.
 
 ## Verify a vault migration receipt
 
@@ -180,7 +187,7 @@ The fenced rehearsal can prepare a signing reference with `prepareReviewedMigrat
 
 Use `--fenced-receiver` with both recovery commands. Set `DATABASE_URL` to the authoritative source connection. Source recovery can settle a finalized submission or release an expired hold using source evidence while the receiver is unavailable. For successor recovery, also set `SUCCESSOR_DATABASE_URL` to the separately trusted receiving writer connection. Keep the existing RPC and review-file arguments. Use `--pinned-receiver` for the older version 14/15 pair, or the original commands for earlier rehearsals.
 
-Before recording the one-time authorization for a new credit, successor recovery checks the receiving writer and asset again. The receiver records the source authorization with its credit and journal operation. A retry reconciles an already committed credit when the immutable receipt and operation match. If the earlier authorization exists and the receiving credit cannot be verified, the command stops for investigation. Keep the source authorization record and original receiver available for reconciliation. A restored receiving copy cannot obtain a second authorization while the authoritative source retains the first.
+Before recording the one-time authorization for a new credit, successor recovery checks the receiving writer and asset again. The receiver records the source authorization with its credit and journal operation. A retry confirms an already committed credit only when the receipt, posted operation, and its exact credit journal entry all match. If the earlier authorization exists and the receiving credit cannot be verified, the command stops for investigation. Keep the source authorization record and original receiver available for reconciliation. A restored receiving copy cannot obtain a second authorization while the authoritative source retains the first.
 
 Keep one authoritative source outside the receiver's backup and restore process. The source and receiver roles need permission to read `pg_catalog.pg_control_system()`. Use trusted direct connections and keep PostgreSQL `fsync` enabled. The write transactions require a synchronous WAL commit. A physical copy can retain PostgreSQL identity data, so keep restored copies read-only and preserve the source's authorization history. This rehearsal pins one writer for its lifetime. Review a replacement writer or unresolved credit separately against the original journals and finalized receipts.
 

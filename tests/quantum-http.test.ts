@@ -1,7 +1,8 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
-import { Keypair, PublicKey, type Connection } from "@solana/web3.js";
+import { Keypair, PublicKey, Transaction, type Connection, type SignatureStatus } from "@solana/web3.js";
+import { getBase58Decoder } from "@solana/kit";
 import type { Operation } from "../src/domain.js";
 import { RecoveryKey } from "../src/quantum/crypto.js";
 import { SOL_ASSET, destinationRecoveryMessage, parseCommand } from "../src/quantum/messages.js";
@@ -91,6 +92,122 @@ test("quantum HTTP accepts only separate-key authorization and isolates account 
     (await request("/v3/account", undefined, login.body.token)).status,
     401,
   );
+});
+
+test("protected deposit status verifies the exact signed attempt without submitting or crediting it", async (t) => {
+  const mint = Keypair.generate().publicKey.toBase58();
+  const { f, request } = await quantumHttpFixture(t, [{ mint, symbol: "USDC", decimals: 6 }]);
+  const account = await f.enroll(), other = await f.enroll(), payer = Keypair.generate();
+  t.after(() => { account.key.destroy(); other.key.destroy(); });
+  assert.equal((await request("/v3/config")).body.depositStatusVersion, 1);
+  const vault = new QuantumVault(
+    f.rail.connection, f.rail.program.toBase58(), f.rail.config.toBase58(), f.rail.payer.toBase58(), f.rail.submit,
+  );
+  t.mock.method(f.rail, "depositInstruction", vault.depositInstruction.bind(vault));
+  t.mock.method(f.rail, "receiptAddress", vault.receiptAddress.bind(vault));
+  f.rail.connection.getLatestBlockhash = async () => ({
+    blockhash: Keypair.generate().publicKey.toBase58(), lastValidBlockHeight: 200,
+  });
+  const built = await request("/v3/deposits/build", {
+    asset: mint, amountAtoms: "5000000", payer: payer.publicKey.toBase58(),
+  }, account.token);
+  assert.equal(built.status, 200);
+  const tx = Transaction.from(Buffer.from(built.body.transaction, "base64"));
+  tx.sign(payer);
+  const signature = getBase58Decoder().decode(tx.signature!);
+  const receipt = built.body.receipt as string;
+  const approval = { transaction: tx.serialize().toString("base64"), signature };
+  const otherAttempt = new Transaction({ feePayer: payer.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58() })
+    .add(...tx.instructions);
+  otherAttempt.sign(payer);
+  const otherSignature = getBase58Decoder().decode(otherAttempt.signature!);
+  assert.notEqual(otherSignature, signature);
+  const otherApproval = { transaction: otherAttempt.serialize().toString("base64"), signature: otherSignature };
+  const statusRequest = (token = account.token, review = approval) => request("/v3/deposits/status", review, token);
+  const observedSignatures = new Map<string, SignatureStatus>();
+  let signatureReads = 0;
+  let broadcasts = 0;
+  f.rail.connection.getSignatureStatuses = async (signatures, config) => {
+    signatureReads++;
+    assert.equal(signatures.length, 1);
+    assert.ok([signature, otherSignature].includes(signatures[0]!));
+    assert.equal(config?.searchTransactionHistory, true);
+    return { context: { slot: 44 }, value: [observedSignatures.get(signatures[0]!) ?? null] };
+  };
+  f.rail.connection.sendRawTransaction = async (wire) => {
+    broadcasts++;
+    assert.equal(Buffer.from(wire).toString("base64"), approval.transaction);
+    return signature;
+  };
+  const canonical = { policy: account.policy, asset: mint, amount: "5000000", direction: 0,
+    wallet: payer.publicKey.toBase58(), nonce: tx.instructions[0]!.data.subarray(8, 40) };
+  const receiptReads: (number | undefined)[] = [];
+  let appearsAtFailureSlot = false;
+  let disconnectSession = false;
+  t.mock.method(f.rail, "findReceipt", async (address: string, minContextSlot?: number) => {
+    assert.equal(address, receipt);
+    receiptReads.push(minContextSlot);
+    if (disconnectSession) await f.service.logout(account.token);
+    return appearsAtFailureSlot && minContextSlot === 42 ? canonical : f.receipts.get(address) ?? null;
+  });
+
+  assert.equal((await request("/v3/deposits/status", approval)).status, 401);
+  assert.equal((await statusRequest(other.token)).status, 400);
+  assert.equal((await request("/v3/deposits/status", { ...approval, signature: "1".repeat(64) }, account.token)).status, 400);
+  assert.equal((await request("/v3/deposits/status", undefined, account.token)).status, 404);
+  assert.equal(signatureReads, 0);
+  assert.deepEqual(receiptReads, []);
+  const initial = await statusRequest();
+  assert.equal(initial.status, 200);
+  assert.deepEqual(initial.body, { policy: account.policy, payer: canonical.wallet, receipt, signature,
+    asset: mint, amountAtoms: "5000000", attemptState: "unresolved", receiptState: "not_observed" });
+  assert.equal(broadcasts, 0);
+
+  const liveSubmission = await request("/v3/deposits/submit", approval, account.token);
+  assert.deepEqual(liveSubmission.body, { signature, receipt });
+  assert.equal(broadcasts, 1);
+  observedSignatures.set(signature, { confirmationStatus: "confirmed", slot: 42, confirmations: 1, err: "AccountNotFound" });
+  assert.equal((await statusRequest()).body.attemptState, "unresolved");
+  observedSignatures.set(signature, { confirmationStatus: "finalized", slot: 45, confirmations: null, err: "AccountNotFound" });
+  assert.equal((await statusRequest()).status, 503);
+  observedSignatures.set(signature, { confirmationStatus: "finalized", slot: 42, confirmations: null, err: "AccountNotFound" });
+  const failed = (await statusRequest()).body;
+  assert.equal(failed.attemptState, "finalized_failure");
+  assert.equal(failed.receiptState, "not_observed");
+  assert.equal(receiptReads.at(-1), 42);
+  appearsAtFailureSlot = true;
+  const otherAwaiting = (await statusRequest()).body;
+  assert.equal(otherAwaiting.attemptState, "finalized_failure");
+  assert.equal(otherAwaiting.receiptState, "awaiting_credit");
+  appearsAtFailureSlot = false;
+  f.receipts.set(receipt, { ...canonical, amount: "5000001" });
+  assert.equal((await statusRequest()).status, 503);
+  f.receipts.set(receipt, canonical);
+  assert.equal((await statusRequest()).body.receiptState, "awaiting_credit");
+  assert.equal((await f.service.ledger.balance(account.policy, mint)).privateAtoms, "0");
+  const credited = await request("/v3/deposits/observe", { receipt }, account.token);
+  assert.equal(credited.status, 200);
+  assert.equal((await statusRequest()).body.attemptState, "finalized_failure");
+  assert.equal((await statusRequest()).body.receiptState, "credited");
+  assert.equal((await statusRequest(account.token, otherApproval)).body.attemptState, "unresolved");
+  observedSignatures.set(otherSignature, { confirmationStatus: "finalized", slot: 43, confirmations: null, err: null });
+  const confirmedOtherAttempt = (await statusRequest(account.token, otherApproval)).body;
+  assert.equal(confirmedOtherAttempt.signature, otherSignature);
+  assert.equal(confirmedOtherAttempt.receipt, receipt);
+  assert.equal(confirmedOtherAttempt.attemptState, "finalized_success");
+  assert.equal(confirmedOtherAttempt.receiptState, "credited");
+  assert.equal(receiptReads.at(-1), 43);
+  assert.equal((await f.service.ledger.balance(account.policy, mint)).privateAtoms, "5000000");
+  assert.equal(broadcasts, 1);
+  await f.db.pool.query("UPDATE operations SET owner=$2 WHERE id=$1", [`deposit:${receipt}`, other.policy]);
+  assert.equal((await statusRequest()).status, 503);
+  await f.db.pool.query("UPDATE operations SET owner=$2 WHERE id=$1", [`deposit:${receipt}`, account.policy]);
+  await f.db.pool.query("ALTER TABLE journal DISABLE TRIGGER immutable_journal");
+  await f.db.pool.query("DELETE FROM journal WHERE event_id=$1", [`deposit:${receipt}:credit`]);
+  assert.equal((await statusRequest()).status, 503);
+  await f.db.pool.query("ALTER TABLE journal ENABLE TRIGGER immutable_journal");
+  disconnectSession = true;
+  assert.equal((await statusRequest()).status, 401);
 });
 
 test("protected activity keeps the exact asset and shows mixed transfers only to their authorized accounts", async (t) => {
