@@ -15,6 +15,8 @@ The clients receive a transport from your application. `PaymentClient` speaks th
 
 For recovery after a Solana wallet compromise, call `recover(currentKey, policy, newWallet, replacementKey, { requireNewWallet: true })`. A compatible service checks the destination against the finalized linked wallet before the client asks for a recovery signature. Deliberate key-only rotations can use the existing call without this option.
 
+To verify control of a replacement wallet, pass `{ destinationSigner }` when calling `recover`. The signer exposes `address()` and `signMessage(message)`. It must be connected to the reviewed replacement address and sign the off-chain confirmation for that particular recovery request. The separate recovery key still authorizes the move. This option requires service support and also checks that the destination differs from the linked wallet.
+
 ## Build and package
 
 From the repository root, install the reviewed workspace dependencies and pack only the SDK subpackage. The pack step compiles the shared client modules and emits JavaScript and TypeScript declarations.

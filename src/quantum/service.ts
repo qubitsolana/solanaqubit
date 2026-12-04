@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import { Database, type AdvisoryLockScope, type Tx } from "../database.js";
 import { Ledger } from "../ledger.js";
@@ -10,6 +11,7 @@ import {
   RECOVER,
   WITHDRAW,
   SOL_ASSET,
+  destinationRecoveryMessage,
   quantumMessage,
   type QuantumCommand,
 } from "./messages.js";
@@ -25,6 +27,17 @@ export type StoredCommand = Omit<QuantumCommand, "nonce" | "nextKeyHash"> & {
   nonce: string;
   nextKeyHash: string;
 };
+type StoredPlanCommand = StoredCommand | {
+  command: StoredCommand;
+  destinationProofRequired: true;
+};
+
+function readPlanCommand(stored: StoredPlanCommand) {
+  return "command" in stored
+    ? stored
+    : { command: stored, destinationProofRequired: false };
+}
+
 export const storeCommand = (c: QuantumCommand): StoredCommand => ({
   ...c,
   nonce: Buffer.from(c.nonce).toString("base64"),
@@ -43,6 +56,17 @@ export function bytes(value: unknown, length: number, name = "value"): Buffer {
     throw new Fault("invalid_encoding", `Invalid ${name}.`);
   return decoded;
 }
+function destinationProofKey(address: string): Uint8Array {
+  const key = new PublicKey(address).toBytes();
+  try {
+    const point = ed25519.Point.fromBytes(key);
+    if (!point.isSmallOrder() && point.isTorsionFree()) return key;
+  } catch {
+    // Invalid encodings cannot prove control of a Solana wallet.
+  }
+  throw new Fault("invalid_destination_wallet", "Choose a Solana wallet that can sign a message.");
+}
+
 export function policyIdentity(value: unknown): string {
   if (typeof value !== "string")
     throw new Fault("invalid_policy", "Invalid quantum account.");
@@ -198,8 +222,9 @@ export class QuantumService {
     };
   }
   private publicPlan(row: any) {
-    const command = row.command as StoredCommand;
+    const { command, destinationProofRequired } = readPlanCommand(row.command);
     return {
+      ...(destinationProofRequired ? { destinationProofRequired: true as const } : {}),
       id: row.id,
       policy: row.policy,
       keyRecord: command.nextKey,
@@ -237,19 +262,25 @@ export class QuantumService {
     newWallet: unknown;
     publicKey: unknown;
     requireNewWallet?: unknown;
+    requireDestinationProof?: unknown;
   }) {
-    const { requireNewWallet } = input;
-    if (requireNewWallet !== undefined && typeof requireNewWallet !== "boolean")
+    const { requireNewWallet, requireDestinationProof } = input;
+    if (
+      (requireNewWallet !== undefined && typeof requireNewWallet !== "boolean") ||
+      (requireDestinationProof !== undefined && typeof requireDestinationProof !== "boolean")
+    )
       throw new Fault("invalid_recovery_mode", "Choose a valid recovery mode.");
+    const mustUseNewWallet = requireNewWallet === true || requireDestinationProof === true;
     const policy = policyIdentity(input.policy),
       linked = wallet(input.newWallet),
       publicKey = bytes(input.publicKey, 1312, "public key");
     const state = await this.sync(policy);
-    if (requireNewWallet && linked === state.wallet)
+    if (mustUseNewWallet && linked === state.wallet)
       throw new Fault(
         "same_recovery_wallet",
         "Choose a different Solana wallet from the one currently linked.",
       );
+    if (requireDestinationProof) destinationProofKey(linked);
     const allocation = Keypair.generate();
     const command: QuantumCommand = {
       kind: RECOVER,
@@ -263,8 +294,10 @@ export class QuantumService {
       nextKeyHash: keyFingerprint(publicKey),
       expiresAt: String(Math.floor(Date.now() / 1000) + 600),
     };
-    const plan = await this.insertPlan("recover", policy, publicKey, allocation, command);
-    return requireNewWallet ? { ...plan, newWalletVerified: true as const } : plan;
+    const plan = await this.insertPlan(
+      "recover", policy, publicKey, allocation, command, requireDestinationProof === true,
+    );
+    return mustUseNewWallet ? { ...plan, newWalletVerified: true as const } : plan;
   }
   private async insertPlan(
     kind: string,
@@ -272,6 +305,7 @@ export class QuantumService {
     publicKey: Buffer,
     allocation: Keypair,
     command: QuantumCommand,
+    destinationProofRequired = false,
   ) {
     const id = randomUUID(),
       message = quantumMessage(
@@ -280,6 +314,12 @@ export class QuantumService {
         this.domain,
         command,
       );
+    const stored = storeCommand(command);
+    // Keep required-proof plans distinct from legacy plans so an older service
+    // cannot decode and complete one without checking the destination signature.
+    const storedPlan: StoredPlanCommand = destinationProofRequired
+      ? { command: stored, destinationProofRequired: true }
+      : stored;
     const row = (
       await this.db.pool.query(
         "INSERT INTO quantum_plans(id,kind,policy,public_key,allocation_secret,command,message,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,to_timestamp($8)) RETURNING *",
@@ -289,7 +329,7 @@ export class QuantumService {
           policy,
           publicKey,
           Buffer.from(allocation.secretKey),
-          storeCommand(command),
+          storedPlan,
           message,
           command.expiresAt,
         ],
@@ -301,6 +341,7 @@ export class QuantumService {
     kind: "enroll" | "recover",
     id: unknown,
     signature: unknown,
+    destinationSignature?: unknown,
   ) {
     if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id))
       throw new Fault(
@@ -316,9 +357,24 @@ export class QuantumService {
     ).rows[0];
     if (!row)
       throw new Fault("unknown_plan", "This request was not found.", 404);
+    const stored = readPlanCommand(row.command);
+    const command = loadCommand(stored.command);
+    if (stored.destinationProofRequired) {
+      const proof = bytes(destinationSignature, 64, "destination wallet signature");
+      if (!ed25519.verify(
+        proof,
+        destinationRecoveryMessage(id, row.message, command.destination),
+        destinationProofKey(command.destination),
+        { zip215: false },
+      ))
+        throw new Fault(
+          "invalid_destination_signature",
+          "Sign the recovery request with the destination Solana wallet.",
+          401,
+        );
+    }
     return this.lock(row.policy, async () => {
       const lock = this.db.advisoryLockSignal;
-      const command = loadCommand(row.command);
       const expectedEpoch = (
         BigInt(command.epoch) + (kind === "recover" ? 1n : 0n)
       ).toString();

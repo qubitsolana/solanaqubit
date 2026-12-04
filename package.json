@@ -19,6 +19,7 @@
     "check": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@noble/curves": "1.9.7",
     "@noble/post-quantum": "0.7.1",
     "@solana/web3.js": "1.99.0",
     "buffer": "6.0.3",

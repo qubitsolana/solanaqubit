@@ -11,9 +11,10 @@ import { QuantumClient, type QuantumTransport } from "../src/quantum/client.js";
 import { RecoveryKey } from "../src/quantum/crypto.js";
 import { SOL_ASSET } from "../src/quantum/messages.js";
 import { quantumFixture } from "./quantum-fixture.js";
+import { signed } from "./support.js";
 
 test(
-  "browser client, HTTP, database and compiled vault recover funds to a fresh wallet without the old wallet",
+  "browser client, HTTP, database and compiled vault recover funds after the fresh wallet confirms control",
   { timeout: 180000 },
   async (t) => {
     const f = await quantumFixture(),
@@ -99,13 +100,21 @@ test(
       (await client.account()).balances[0]!.availableAtoms,
       "10000000",
     );
-    const destination = Keypair.generate().publicKey;
+    const replacement = Keypair.generate();
+    const destination = replacement.publicKey;
     await assert.rejects(
       client.recover(key, enrolled.policy, enrolled.wallet, next, { requireNewWallet: true }),
       /Choose a different Solana wallet/,
     );
     assert.equal((await client.account()).wallet, enrolled.wallet);
-    await client.recover(key, enrolled.policy, destination.toBase58(), next, { requireNewWallet: true });
+    await client.recover(key, enrolled.policy, destination.toBase58(), next, {
+      destinationSigner: {
+        address: () => destination.toBase58(),
+        async signMessage(message) {
+          return Buffer.from(signed(replacement, Buffer.from(message).toString("utf8")), "base64");
+        },
+      },
+    });
     assert.equal(
       (
         await fetch(base + "/v3/account", {

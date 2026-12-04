@@ -1,3 +1,4 @@
+import { sha256 } from "@noble/hashes/sha2.js";
 import { PublicKey } from "@solana/web3.js";
 import { Buffer } from "buffer";
 
@@ -153,4 +154,18 @@ export function quantumMessage(
     Buffer.from(domain),
     encodeCommand(command),
   ]);
+}
+
+export function destinationRecoveryMessage(
+  planId: string,
+  signedCommand: Uint8Array,
+  destination: string,
+): Uint8Array {
+  const authorizationHash = Buffer.from(sha256(signedCommand)).toString("hex");
+  return new TextEncoder().encode([
+    "Solana Qubit recovery destination proof v1",
+    `Wallet: ${destination}`,
+    `Recovery request: ${planId}`,
+    `Authorization SHA-256: ${authorizationHash}`,
+  ].join("\n"));
 }
