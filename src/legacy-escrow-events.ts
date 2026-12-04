@@ -1,5 +1,9 @@
 import { PublicKey, SystemProgram } from "@solana/web3.js";
 import { decode58 } from "./encoding.js";
+import {
+  type LegacyArchiveTransactionVersion,
+  readLegacyArchiveTransactionVersion,
+} from "./legacy-archive-transaction-version.js";
 
 export type LegacyEscrowScope = {
   programId: string;
@@ -73,10 +77,9 @@ function bytes(value: unknown, limit: number, reason: string): Buffer {
 function accountKeys(
   message: Record<string, unknown>,
   meta: Record<string, unknown>,
-  version: unknown,
+  version: LegacyArchiveTransactionVersion,
 ): string[] {
   const keys = array(message.accountKeys, "missing compiled account keys").map(publicKey);
-  demand(version === undefined || version === "legacy" || version === 0, "unsupported message version");
   const lookups = message.addressTableLookups === undefined && version !== 0
     ? []
     : array(message.addressTableLookups, "missing address table lookups");
@@ -183,7 +186,8 @@ export function readLegacyEscrowTransaction(
   }
   const envelope = object(record.transaction, "missing transaction envelope");
   const message = object(envelope.message, "missing transaction message");
-  const keys = accountKeys(message, meta, record.version);
+  const version = readLegacyArchiveTransactionVersion(record.version, message, meta);
+  const keys = accountKeys(message, meta, version);
   if (!keys.includes(scope.programId) || !keys.includes(scope.instance) || !keys.includes(scope.mint))
     return null;
   const signature = array(envelope.signatures, "missing transaction signatures")[0];

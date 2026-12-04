@@ -12,8 +12,7 @@ function getBlockRequest(slot: number, transactionDetails: "full" | "none") {
     jsonrpc: "2.0", id: slot, method: "getBlock",
     params: [slot, {
       commitment: "finalized", encoding: "json", transactionDetails,
-      // The compiled escrow and custody transfer decoders support legacy and v0 only.
-      maxSupportedTransactionVersion: 0, rewards: false,
+      maxSupportedTransactionVersion: 1, rewards: false,
     }],
   } as const;
 }

@@ -18,13 +18,13 @@ test("archive requests start with a full finalized upper block and stop at the r
   assert.deepEqual(plan.upperBlock, {
     jsonrpc: "2.0", id: 150, method: "getBlock", params: [150, {
       commitment: "finalized", encoding: "json", transactionDetails: "full",
-      maxSupportedTransactionVersion: 0, rewards: false,
+      maxSupportedTransactionVersion: 1, rewards: false,
     }],
   });
   assert.deepEqual(plan.lowerBlock, {
     jsonrpc: "2.0", id: 138, method: "getBlock", params: [138, {
       commitment: "finalized", encoding: "json", transactionDetails: "none",
-      maxSupportedTransactionVersion: 0, rewards: false,
+      maxSupportedTransactionVersion: 1, rewards: false,
     }],
   });
   assert.deepEqual(plan.walk, { nextSlotField: "result.parentSlot", stopAtSlot: 138, includeLowerInCapture: false });
@@ -39,7 +39,7 @@ test("bank requests keep reviewed account order and identify the exact required 
   assert.deepEqual(plan.block, {
     jsonrpc: "2.0", id: 93, method: "getBlock", params: [93, {
       commitment: "finalized", encoding: "json", transactionDetails: "none",
-      maxSupportedTransactionVersion: 0, rewards: false,
+      maxSupportedTransactionVersion: 1, rewards: false,
     }],
   });
   assert.equal(plan.requiredContextSlot, 93);

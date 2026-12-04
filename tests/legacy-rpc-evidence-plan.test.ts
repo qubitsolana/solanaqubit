@@ -9,7 +9,7 @@ import type { LegacyPaymentMigrationReview } from "../src/legacy-payment-migrati
 import {
   deriveLegacyArchiveCaptureScope, deriveLegacyBankCaptureScope,
 } from "../src/legacy-rpc-evidence-plan.js";
-import { TOKEN_PROGRAM, tokenAddress } from "../src/vault.js";
+import { encode58, TOKEN_PROGRAM, tokenAddress } from "../src/vault.js";
 
 const publicKey = (n: number) => new PublicKey(Buffer.alloc(32, n));
 const key = (n: number) => publicKey(n).toBase58();
@@ -164,4 +164,34 @@ test("plans and normalizes saved custody receipts with exact 64-bit lamports", a
   await writeFile(capturePath, raw.replaceAll('"RAW"', "18e3"));
   assert.throws(() => cli("normalize", "--input", capturePath), (error: unknown) =>
     error instanceof Error && "stderr" in error && /exact account lamports/.test(String(error.stderr)));
+});
+
+test("offline archive normalization preserves an exact v1 fee from the raw RPC integer", async (t) => {
+  const { review } = fixture();
+  const scope = deriveLegacyArchiveCaptureScope(review, "public-cutoff");
+  const dir = await mkdtemp(join(tmpdir(), "qubit-archive-v1-fee-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const reviewPath = join(dir, "review.json");
+  const capturePath = join(dir, "capture.json");
+  const tx = { version: 1, transaction: {
+    signatures: [encode58(Buffer.alloc(64, 7))], message: {
+      accountKeys: [key(6)], instructions: [],
+      transactionConfig: { computeUnitLimit: 40_000, heapSize: null, loadedAccountsDataSizeLimit: 2_000_000, priorityFee: "RAW" },
+    },
+  }, meta: { err: null } };
+  const captures = scope.providers.map((provider) => ({
+    provider,
+    genesis: { jsonrpc: "2.0", id: "genesis", result: scope.genesisHash },
+    blocks: [{ jsonrpc: "2.0", id: scope.upper.slot, result: {
+      blockhash: scope.upper.blockhash, parentSlot: scope.lower.slot, previousBlockhash: scope.lower.blockhash, transactions: [tx],
+    } }],
+  }));
+  await Promise.all([
+    writeFile(reviewPath, JSON.stringify(review)),
+    writeFile(capturePath, JSON.stringify(captures).replaceAll('"RAW"', "18446744073709551615")),
+  ]);
+  const result = JSON.parse(execFileSync(process.execPath, [
+    "build/src/legacy-rpc-evidence-cli.js", "normalize", "public-cutoff", "--review", reviewPath, "--input", capturePath,
+  ], { encoding: "utf8", stdio: "pipe", env: {} }));
+  assert.equal(result[0].blocks[0].transactions[0].transaction.message.transactionConfig.priorityFee, "18446744073709551615");
 });

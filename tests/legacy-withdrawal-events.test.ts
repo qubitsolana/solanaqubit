@@ -133,11 +133,48 @@ test("decodes a historical fee-free withdrawal without private CPI metadata", ()
 
 test("decodes the modern private version-1 withdrawal and exact destination", () => {
   const f = fixture();
-  const tx = f.tx([f.withdrawal(100n, recipient)], null, 1);
-  assert.deepEqual(readLegacyWithdrawalEvents(tx, 808, 6, f.scope), [{
+  const withdrawal = f.withdrawal(100n, recipient);
+  const expected = [{
     ...position, instructionIndex: 0, innerIndex: null,
     initiator: user.toBase58(), recipient: recipient.toBase58(), amount: "100",
-  }]);
+  }];
+  for (const groups of [null, [[f.burn(100n, 2)]]]) {
+    const tx = f.tx([withdrawal], groups, 1);
+    assert.deepEqual(readLegacyWithdrawalEvents(tx, 808, 6, f.scope), expected);
+  }
+});
+
+test("rejects malformed v1 withdrawal configuration and lookup accounts", () => {
+  const f = fixture();
+  const tx = f.tx([f.withdrawal(100n)], null, 1);
+  const { transactionConfig, ...message } = tx.transaction.message;
+  const withMessage = (fields: Record<string, unknown>) => ({
+    ...tx, transaction: { ...tx.transaction, message: { ...message, ...fields } },
+  });
+  for (const fields of [
+    {},
+    { transactionConfig: { ...transactionConfig, computeUnitLimit: "1400000" } },
+    { transactionConfig: { ...transactionConfig, heapSize: -1 } },
+    { transactionConfig: { ...transactionConfig, extraField: null } },
+  ]) {
+    assert.throws(() => readLegacyWithdrawalEvents(withMessage(fields), 808, 6, f.scope), /config/i);
+  }
+  assert.throws(
+    () => readLegacyWithdrawalEvents(withMessage({ transactionConfig, addressTableLookups: [] }), 808, 6, f.scope),
+    /lookup/i,
+  );
+  const loaded = { ...tx, meta: { ...tx.meta, loadedAddresses: { writable: [foreign.toBase58()], readonly: [] } } };
+  assert.throws(() => readLegacyWithdrawalEvents(loaded, 808, 6, f.scope), /loaded/i);
+});
+
+test("private v0 withdrawals still reject otherwise valid lookup metadata", () => {
+  const f = fixture();
+  const tx = f.tx([f.withdrawal(100n)], [[f.burn(100n, 2)]], 0);
+  const lookup = { accountKey: foreign.toBase58(), writableIndexes: [], readonlyIndexes: [0] };
+  const loadedAddresses = { writable: [], readonly: [recipient.toBase58()] };
+  const message = { ...tx.transaction.message, addressTableLookups: [lookup] };
+  const withLookup = { ...tx, transaction: { ...tx.transaction, message }, meta: { ...tx.meta, loadedAddresses } };
+  assert.throws(() => readLegacyWithdrawalEvents(withLookup, 808, 6, f.scope), /private transaction has address table lookups/);
 });
 
 test("checks the recorded principal burn and leaves the fee transfer out of the amount", () => {

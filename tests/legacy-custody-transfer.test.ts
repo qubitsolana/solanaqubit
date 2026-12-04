@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PublicKey, SystemProgram, Transaction as SolanaTransaction } from "@solana/web3.js";
-import { verifyLegacyCustodyQuietInterval, verifyLegacyCustodyTransfer } from "../src/legacy-custody-transfer.js";
+import { ed25519 } from "@noble/curves/ed25519";
+import {
+  AccountRole, address, blockhash, compileTransactionMessage, getCompiledTransactionMessageEncoder,
+} from "@solana/kit";
+import { Keypair, PublicKey, SystemProgram, Transaction as SolanaTransaction } from "@solana/web3.js";
+import {
+  type LegacyCustodyTransferEvidence, verifyLegacyCustodyQuietInterval, verifyLegacyCustodyTransfer,
+} from "../src/legacy-custody-transfer.js";
 import { encode58, tokenAddress } from "../src/vault.js";
 import { legacyTransferUnitFixture, syntheticTransferKey } from "./legacy-custody-transfer-fixture.js";
 
@@ -34,6 +40,63 @@ function appendCredit(f: Fixture, target: PublicKey) {
     f.sign(credit);
     archive.blocks[1]!.transactions.push(credit);
   }
+}
+
+const v1Config = {
+  computeUnitLimit: 200_000, heapSize: null, loadedAccountsDataSizeLimit: 64 * 1024, priorityFee: null,
+};
+
+function appendV1Credit(f: Fixture, target: PublicKey) {
+  const payer = Keypair.fromSeed(Buffer.alloc(32, 235));
+  const recentBlockhash = f.transferBlock.blockhash;
+  const transfer = SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: target, lamports: 1 });
+  const compiled = compileTransactionMessage({
+    version: 1,
+    feePayer: { address: address(payer.publicKey.toBase58()) },
+    lifetimeConstraint: { blockhash: blockhash(recentBlockhash), lastValidBlockHeight: 100n },
+    config: { computeUnitLimit: v1Config.computeUnitLimit, loadedAccountsDataSizeLimit: v1Config.loadedAccountsDataSizeLimit },
+    instructions: [{
+      programAddress: address(transfer.programId.toBase58()),
+      accounts: [
+        { address: address(payer.publicKey.toBase58()), role: AccountRole.WRITABLE_SIGNER },
+        { address: address(target.toBase58()), role: AccountRole.WRITABLE },
+      ],
+      data: transfer.data,
+    }],
+  });
+  const messageBytes = getCompiledTransactionMessageEncoder().encode(compiled);
+  const signature = encode58(ed25519.sign(Uint8Array.from(messageBytes), payer.secretKey.subarray(0, 32)));
+  const { header, staticAccounts, instructionHeaders, instructionPayloads } = compiled;
+  const evidence: LegacyCustodyTransferEvidence = f.evidence;
+  for (const archive of evidence.archives) {
+    archive.blocks[1]!.transactions.push({
+      version: 1, meta: { err: null, innerInstructions: [], preTokenBalances: [], postTokenBalances: [] },
+      transaction: {
+        signatures: [signature],
+        message: {
+          accountKeys: staticAccounts, recentBlockhash, transactionConfig: v1Config,
+          header: {
+            numRequiredSignatures: header.numSignerAccounts,
+            numReadonlySignedAccounts: header.numReadonlySignerAccounts,
+            numReadonlyUnsignedAccounts: header.numReadonlyNonSignerAccounts,
+          },
+          instructions: instructionHeaders.map(({ programAccountIndex }, index) => {
+            const { instructionAccountIndices, instructionData } = instructionPayloads[index]!;
+            return { programIdIndex: programAccountIndex, accounts: instructionAccountIndices,
+              data: encode58(Uint8Array.from(instructionData)), stackHeight: 1 };
+          }),
+        },
+      },
+    });
+  }
+}
+
+function quiet(f: Fixture) {
+  const [first, second] = f.evidence.archives;
+  return verifyLegacyCustodyQuietInterval(f.payment, f.receiver, f.transferBlock, f.review.through, [
+    { ...first, blocks: first.blocks.slice(1) },
+    { ...second, blocks: second.blocks.slice(1) },
+  ]);
 }
 
 test("custody proof binds the exact signed release and full amount above safe-integer range", () => {
@@ -189,4 +252,32 @@ test("activation review extends the finalized transfer without intervening custo
   assert.match(check(), /^[a-f0-9]{64}$/);
   appendCredit(f, tokenAddress(new PublicKey(f.receiver.configId), new PublicKey(f.mint)));
   assert.throws(check, /vault state was writable after the reviewed transfer/i);
+});
+
+test("custody and activation archive scans accept an unrelated signed v1 transfer", () => {
+  const f = legacyTransferUnitFixture("58");
+  appendV1Credit(f, syntheticTransferKey(237));
+  assert.equal(prove(f).mints.length, 1);
+  assert.match(quiet(f), /^[a-f0-9]{64}$/);
+});
+
+test("custody and activation scans reject a signed v1 write to protected vault state", () => {
+  const f = legacyTransferUnitFixture("58");
+  appendV1Credit(f, new PublicKey(f.receiver.configId));
+  assert.throws(() => prove(f), /vault deployment or configuration was writable/i);
+  assert.throws(() => quiet(f), /vault state was writable after the reviewed transfer/i);
+});
+
+test("a legacy-signed custody release cannot be relabeled as v1", () => {
+  const f = legacyTransferUnitFixture("58");
+  const evidence: LegacyCustodyTransferEvidence = f.evidence;
+  for (const [index, archive] of evidence.archives.entries()) {
+    const tx = f.evidence.archives[index]!.blocks[0]!.transactions[0]!;
+    archive.blocks[0]!.transactions[0] = {
+      ...tx, version: 1, transaction: {
+        ...tx.transaction, message: { ...tx.transaction.message, transactionConfig: v1Config },
+      },
+    };
+  }
+  assert.throws(() => prove(f), /custody release must use a legacy message/i);
 });
