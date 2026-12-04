@@ -21,6 +21,7 @@ test("migration recovery help runs without database or RPC settings", () => {
   assert.match(result.stdout, /--schema .*--receipt/);
   assert.match(result.stdout, /not_found/);
   assert.match(result.stdout, /MIGRATION_WITNESS_RPC_URL/);
+  assert.match(result.stdout, /--fenced-receiver/);
   assert.equal(result.stderr, "");
 });
 
@@ -30,6 +31,7 @@ test("migration recovery CLI rejects invalid or repeated options before connecti
     [["--schema", schema, "--receipt", "invalid:receipt"], /canonical migration receipt address/],
     [[...args, "--min-context-slot", "9007199254740992"], /safe integer/],
     [[...args, "--receipt", receipt], /each recovery option once/],
+    [[...args, "--pinned-receiver", "--fenced-receiver"], /Choose either --pinned-receiver or --fenced-receiver/],
     [[...args, "--token=private-argument"], /documented migration recovery options/],
   ] as const) {
     const result = run([...argv]);
@@ -37,6 +39,19 @@ test("migration recovery CLI rejects invalid or repeated options before connecti
     assert.equal(result.stdout, "");
     assert.match(result.stderr, message);
     assert.doesNotMatch(result.stderr, /private-argument/);
+  }
+});
+
+test("fenced source recovery needs a TCP source and a witness", () => {
+  const argv = [...args, "--fenced-receiver"];
+  for (const [source, message] of [
+    ["postgresql:///rehearsal", /Set DATABASE_URL to the authoritative source PostgreSQL TCP connection/],
+    ["postgresql://fixture:local-only@127.0.0.1:1/rehearsal", /Set MIGRATION_WITNESS_RPC_URL for a fenced receiving ledger/],
+  ] as const) {
+    const result = run(argv, { DATABASE_URL: source, MIGRATION_RPC_URL: "https://localhost/primary" });
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, message);
   }
 });
 

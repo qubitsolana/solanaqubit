@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { PublicKey, SYSVAR_CLOCK_PUBKEY, type Connection, type GetAccountInfoConfig, type GetMultipleAccountsConfig } from "@solana/web3.js";
+import { Pool } from "pg";
 import { Database } from "../src/database.js";
 import { Ledger } from "../src/ledger.js";
-import { encodeCommand, MIGRATE, type QuantumCommand } from "../src/quantum/messages.js";
+import { encodeCommand, MIGRATE, SOL_ASSET, type QuantumCommand } from "../src/quantum/messages.js";
 import { encodeMigrationTarget, migrationTargetHash, type MigrationTarget } from "../src/quantum/migration.js";
 import { captureMigrationCustodyBefore, verifyMigrationCustodyTransfer } from "../src/quantum/migration-custody.js";
 import { creditReviewedSlhMigrationSuccessor } from "../src/quantum/migration-successor-binding.js";
@@ -12,20 +13,34 @@ import {
   pinSourceMigrationRehearsal,
   readSettledSourceMigration,
   readSourceMigrationHandoff,
+  recordSourceMigrationSubmission,
   releaseExpiredSourceMigration,
   reserveSourceMigration,
   resumeSourceMigration,
   SOURCE_MIGRATION_CORROBORATION_VERSIONS,
+  SOURCE_MIGRATION_FENCED_WRITER_VERSIONS,
+  SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS,
   settleSourceMigration,
 } from "../src/quantum/source-migration-rehearsal.js";
-import { creditSuccessorReceipt, pinSuccessorReceiptRehearsal, type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
+import {
+  creditSuccessorReceipt,
+  pinSuccessorReceiptRehearsal,
+  readSuccessorMigrationLedgerId,
+  readSuccessorMigrationWriter,
+  resumeReviewedSuccessorByReceipt,
+  SUCCESSOR_FENCED_WRITER_VERSIONS,
+  SUCCESSOR_PINNED_LEDGER_VERSIONS,
+  type SuccessorReceiptRehearsal,
+} from "../src/quantum/successor-receipt-credit.js";
 import { outboundReceiptAddress } from "../src/quantum/vault.js";
 import { discriminator, tokenAddress, TOKEN_PROGRAM } from "../src/vault.js";
+import { successorWriterFixture } from "./quantum-successor-writer-fixture.js";
 
 const DATABASE = "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate";
 const key = (n: number) => new PublicKey(Buffer.alloc(32, n));
 const custodyVersions = [1, 2, 6, 7, 8];
 const resumableVersions = [...custodyVersions, 9, 10, 11];
+const SUCCESSOR_DATABASE = process.env.TEST_SUCCESSOR_DATABASE_URL;
 
 function clockObserver(
   rpc: Pick<Connection, "getGenesisHash" | "getAccountInfoAndContext">,
@@ -563,4 +578,251 @@ test("a receipt visible to either finalized provider keeps the source hold reser
   );
   assert.deepEqual(result, { state: "reserved", hold, reason: "receipt_needs_verification" });
   assert.deepEqual(await f.source.balance(f.policy, f.asset), { privateAtoms: "5", reservedAtoms: hold.amount });
+});
+
+test("the source writer permit fences a copied successor and an interrupted credit", {
+  skip: SUCCESSOR_DATABASE === undefined ? "requires the second disposable PostgreSQL cluster" : false,
+  timeout: 30_000,
+}, async (t) => {
+  const secondOrigin = new URL(SUCCESSOR_DATABASE!);
+  assert.ok(["postgres:", "postgresql:"].includes(secondOrigin.protocol));
+  assert.ok(["127.0.0.1", "localhost"].includes(secondOrigin.hostname));
+  assert.equal(secondOrigin.port, "55440");
+  assert.equal(secondOrigin.pathname, "/zer0_candidate");
+  assert.equal(secondOrigin.search + secondOrigin.hash, "");
+  const suffix = randomBytes(6).toString("hex");
+  const sourceSchema = `qubit_source_rehearsal_${suffix}`;
+  const receiverSchema = `qubit_successor_rehearsal_${suffix}`;
+  const originalDatabase = `qubit_writer_${suffix}`;
+  const cloneDatabase = `qubit_clone_${suffix}`;
+  const withAsyncCommit = (url: URL, schema: string) => {
+    url.searchParams.set("options", `-c search_path=${schema} -c synchronous_commit=off`);
+    return url.toString();
+  };
+  const forDatabase = (database: string) => {
+    const url = new URL(secondOrigin);
+    url.pathname = "/" + database;
+    return withAsyncCommit(url, receiverSchema);
+  };
+  const sourceDb = new Database(
+    withAsyncCommit(new URL(DATABASE), sourceSchema), sourceSchema, SOURCE_MIGRATION_FENCED_WRITER_VERSIONS,
+  );
+  const admin = new Pool({ connectionString: secondOrigin.toString(), statement_timeout: 10_000 });
+  let originalDb: Database | undefined;
+  let cloneDb: Database | undefined;
+  t.after(async () => {
+    try {
+      await Promise.all([originalDb?.close(), cloneDb?.close()]);
+      await admin.query(`DROP DATABASE IF EXISTS ${cloneDatabase}`);
+      await admin.query(`DROP DATABASE IF EXISTS ${originalDatabase}`);
+    } finally {
+      try {
+        await sourceDb.pool.query(`DROP SCHEMA IF EXISTS ${sourceSchema} CASCADE`);
+      } finally {
+        await Promise.all([sourceDb.close(), admin.end()]);
+      }
+    }
+  });
+
+  const f = successorWriterFixture();
+  const { deployment, command, target } = f;
+  const canonical = (address: unknown) => new PublicKey(address as string).toBase58();
+  const receiverLedger = (db: Database) => new Ledger(db, deployment.successorConfigId, canonical);
+  await admin.query(`CREATE DATABASE ${originalDatabase}`);
+  originalDb = new Database(forDatabase(originalDatabase), receiverSchema, SUCCESSOR_FENCED_WRITER_VERSIONS);
+  await Promise.all([sourceDb.migrate(), originalDb.migrate()]);
+  await pinSuccessorReceiptRehearsal(originalDb, deployment);
+  const writer = await readSuccessorMigrationWriter(originalDb, deployment);
+  const { rows: [sourceCluster] } = await sourceDb.pool.query<{ cluster_id: string }>(
+    "SELECT system_identifier::text AS cluster_id FROM pg_catalog.pg_control_system()",
+  );
+  assert.notEqual(writer.clusterId, sourceCluster!.cluster_id);
+  await assert.rejects(pinSourceMigrationRehearsal(sourceDb, deployment, writer.ledgerId, {
+    ...writer, clusterId: sourceCluster!.cluster_id,
+  }), /different primary PostgreSQL clusters/i);
+  await pinSourceMigrationRehearsal(sourceDb, deployment, writer.ledgerId, writer);
+
+  const source = new Ledger(sourceDb, deployment.sourceConfigId, canonical);
+  const successor = receiverLedger(originalDb);
+  await Promise.all([source.addAsset(SOL_ASSET, "SOL", 9), successor.addAsset(SOL_ASSET, "SOL", 9)]);
+  await Promise.all([
+    source.deposit({
+      id: "fixture:writer-source", owner: command.policy, recipient: command.policy,
+      mint: SOL_ASSET, amount: String(f.sourceInitial),
+    }, "fixture:writer-source"),
+    successor.deposit({
+      id: "fixture:writer-successor", owner: target.policy, recipient: target.policy,
+      mint: SOL_ASSET, amount: String(f.successorInitial),
+    }, "fixture:writer-successor"),
+  ]);
+  // TEMPLATE copies the actual receiver schema, data and logical ledger identity.
+  await originalDb.close();
+  originalDb = undefined;
+  await admin.query(`CREATE DATABASE ${cloneDatabase} TEMPLATE ${originalDatabase}`);
+  const reopenOriginal = () => new Database(forDatabase(originalDatabase), receiverSchema, SUCCESSOR_FENCED_WRITER_VERSIONS);
+  let original = originalDb = reopenOriginal();
+  const clone = cloneDb = new Database(forDatabase(cloneDatabase), receiverSchema, SUCCESSOR_FENCED_WRITER_VERSIONS);
+  const copiedWriter = await readSuccessorMigrationWriter(clone, deployment);
+  assert.equal(copiedWriter.ledgerId, writer.ledgerId);
+  assert.equal(copiedWriter.clusterId, writer.clusterId);
+  assert.notEqual(copiedWriter.fingerprint, writer.fingerprint);
+  assert.deepEqual(await readSuccessorMigrationWriter(original, deployment), writer);
+  const databaseOid = async (db: Database) => (await db.pool.query<{ oid: string }>(
+    "SELECT oid::text FROM pg_catalog.pg_database WHERE datname=pg_catalog.current_database()",
+  )).rows[0]!.oid;
+  assert.notEqual(await databaseOid(original), await databaseOid(clone));
+  for (const [db, table] of [[sourceDb, "source_migration_successor_credit_permits"], [original, "journal"]] as const) {
+    assert.equal((await db.pool.query<{ synchronous_commit: string }>("SHOW synchronous_commit"))
+      .rows[0]!.synchronous_commit, "off");
+    await db.pool.query(`
+      CREATE FUNCTION require_durable_fixture_credit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF current_setting('synchronous_commit') <> 'on' THEN
+          RAISE EXCEPTION 'fixture expected synchronous WAL commit for this credit';
+        END IF;
+        RETURN NEW;
+      END; $$;
+      CREATE TRIGGER require_durable_fixture_credit BEFORE INSERT ON ${table}
+      FOR EACH ROW EXECUTE FUNCTION require_durable_fixture_credit();
+    `);
+  }
+
+  async function settle(receipt: typeof f) {
+    const { rpc, witness, command, target, transaction, signature } = receipt;
+    const hold = await reserveSourceMigration(sourceDb, deployment, rpc, command, target);
+    assert.equal(hold.receiptAddress, receipt.receipt);
+    assert.equal(await recordSourceMigrationSubmission(sourceDb, deployment, rpc, command, target, transaction), signature);
+    receipt.finalize();
+    assert.ok(await settleSourceMigration(sourceDb, deployment, rpc, command, target, 0, signature, witness));
+  }
+  const credit = (db: Database, receipt = f) => creditReviewedSlhMigrationSuccessor(
+    sourceDb, db, deployment, receipt.rpc, receipt.command, receipt.target, receipt.review, 0, receipt.witness,
+  );
+  const resume = (db: Database, receipt = f) => resumeReviewedSuccessorByReceipt(
+    sourceDb, db, receipt.rpc, receipt.witness, receipt.receipt, { suite: 2, review: receipt.review },
+  );
+  const permits = async () => (await sourceDb.pool.query<{ receipt_address: string; permit_id: string }>(
+    "SELECT receipt_address, permit_id FROM source_migration_successor_credit_permits ORDER BY receipt_address",
+  )).rows;
+  const credits = async (db: Database) => (await db.pool.query<{ receipt_address: string; source_writer_claim_id: string }>(
+    "SELECT receipt_address, source_writer_claim_id FROM successor_receipt_credits ORDER BY receipt_address",
+  )).rows;
+
+  await settle(f);
+  const readsAfterSettlement = f.reads.length;
+  await assert.rejects(credit(clone), /different receiving writer/i);
+  await assert.rejects(resume(clone), /different receiving writer/i);
+  const oldSource = new Database(DATABASE, sourceSchema, SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS);
+  const oldReceiver = new Database(forDatabase(originalDatabase), receiverSchema, SUCCESSOR_PINNED_LEDGER_VERSIONS);
+  try {
+    await assert.rejects(creditReviewedSlhMigrationSuccessor(
+      oldSource, oldReceiver, deployment, f.rpc, command, target, f.review, 0, f.witness,
+    ), /source migration rehearsal schema versions do not match/i);
+    await assert.rejects(readSuccessorMigrationLedgerId(oldReceiver, deployment),
+      /successor rehearsal schema versions do not match/i);
+    await assert.rejects(readSuccessorMigrationWriter(oldReceiver, deployment), /version 20/i);
+  } finally {
+    await Promise.all([oldSource.close(), oldReceiver.close()]);
+  }
+  assert.equal(f.reads.length, readsAfterSettlement);
+  assert.deepEqual(await permits(), []);
+  assert.deepEqual(await credits(clone), []);
+
+  const atomic = original.atomic.bind(original);
+  let confirmedWithoutResponse: unknown;
+  original.atomic = async (work) => {
+    const result = await atomic(work);
+    if (result && typeof result === "object" && "receiptAddress" in result && result.receiptAddress === f.receipt) {
+      confirmedWithoutResponse = result;
+      throw new Error("fixture lost the acknowledged receiver credit");
+    }
+    return result;
+  };
+  try {
+    await assert.rejects(credit(original), /fixture lost the acknowledged receiver credit/i);
+  } finally {
+    original.atomic = atomic;
+  }
+  assert.ok(confirmedWithoutResponse);
+  await original.close();
+  original = originalDb = reopenOriginal();
+  const readsAfterCredit = f.reads.length;
+  const credited = await credit(original);
+  assert.ok(credited);
+  assert.deepEqual(credited, confirmedWithoutResponse);
+  const originalPermit = (await permits())[0]!;
+  assert.equal(originalPermit.receipt_address, f.receipt);
+  assert.deepEqual(await credits(original), [{ receipt_address: f.receipt, source_writer_claim_id: originalPermit.permit_id }]);
+  assert.deepEqual(await resume(original), { state: "credited", credit: credited });
+  assert.equal(f.reads.length, readsAfterCredit);
+  assert.deepEqual(await permits(), [originalPermit]);
+  assert.deepEqual(await receiverLedger(original).balance(target.policy, SOL_ASSET), {
+    privateAtoms: String(f.successorInitial + f.amount), reservedAtoms: "0",
+  });
+
+  let arrived = 0;
+  let releaseEvidence!: () => void;
+  const evidenceBarrier = new Promise<void>((resolve) => { releaseEvidence = resolve; });
+  const racing = successorWriterFixture(1, async () => {
+    if (++arrived === 4) releaseEvidence();
+    await evidenceBarrier;
+  });
+  await settle(racing);
+  const contenders = await Promise.allSettled([credit(original, racing), resume(original, racing)]);
+  assert.equal(arrived, 4);
+  assert.ok(contenders.some(({ status }) => status === "fulfilled"));
+  const racedCredit = await credit(original, racing);
+  assert.ok(racedCredit);
+  const readCount = racing.reads.length;
+  assert.deepEqual(await resume(original, racing), { state: "credited", credit: racedCredit });
+  assert.equal(racing.reads.length, readCount);
+  for (const [index, outcome] of contenders.entries()) {
+    if (outcome.status === "rejected") {
+      assert.match(String(outcome.reason), /credit authorization.*unresolved/i);
+    } else {
+      assert.deepEqual(outcome.value, index === 0 ? racedCredit : { state: "credited", credit: racedCredit });
+    }
+  }
+  const racePermit = (await permits()).find(({ receipt_address }) => receipt_address === racing.receipt);
+  assert.ok(racePermit);
+
+  const interrupted = successorWriterFixture(2);
+  await settle(interrupted);
+  await original.pool.query(`
+    CREATE FUNCTION fail_writer_credit() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'fixture interrupted writer credit'; END; $$;
+    CREATE TRIGGER fail_writer_credit BEFORE INSERT ON journal
+    FOR EACH ROW EXECUTE FUNCTION fail_writer_credit();
+  `);
+  try {
+    await assert.rejects(credit(original, interrupted), /fixture interrupted writer credit/i);
+  } finally {
+    await original.pool.query("DROP TRIGGER fail_writer_credit ON journal");
+  }
+  const committedPermits = await permits();
+  assert.equal(committedPermits.length, 3);
+  assert.ok(committedPermits.some(({ receipt_address }) => receipt_address === interrupted.receipt));
+  const readsAfterInterruption = interrupted.reads.length;
+  await assert.rejects(credit(original, interrupted), /credit authorization.*unresolved/i);
+  await assert.rejects(resume(original, interrupted), /credit authorization.*unresolved/i);
+  await assert.rejects(credit(clone, interrupted), /different receiving writer/i);
+  assert.equal(interrupted.reads.length, readsAfterInterruption);
+  assert.deepEqual(await permits(), committedPermits);
+  assert.deepEqual(new Map((await credits(original)).map(({ receipt_address, source_writer_claim_id }) =>
+    [receipt_address, source_writer_claim_id])), new Map([
+    [f.receipt, originalPermit.permit_id], [racing.receipt, racePermit.permit_id],
+  ]));
+  assert.deepEqual(await credits(clone), []);
+  const migrationOperations = async (db: Database) => (await db.pool.query<{ id: string }>(
+    "SELECT id FROM operations WHERE id LIKE 'migration:%' ORDER BY id",
+  )).rows;
+  assert.deepEqual((await migrationOperations(original)).map(({ id }) => id),
+    [credited.operationId, racedCredit.operationId].sort());
+  assert.deepEqual(await migrationOperations(clone), []);
+  assert.deepEqual(await receiverLedger(clone).balance(target.policy, SOL_ASSET), {
+    privateAtoms: String(f.successorInitial), reservedAtoms: "0",
+  });
+  assert.deepEqual(await receiverLedger(original).balance(target.policy, SOL_ASSET), {
+    privateAtoms: String(f.successorInitial + f.amount * 2), reservedAtoms: "0",
+  });
 });

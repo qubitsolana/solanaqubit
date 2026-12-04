@@ -7,18 +7,21 @@ import { requireIndependentMigrationWitness } from "./migration-corroboration.js
 import type { SlhRecoveryContinuation } from "./migration-successor-observation.js";
 import { createSignerConnection } from "./signer-rpc.js";
 import {
-  SOURCE_MIGRATION_CORROBORATION_VERSIONS, SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS,
+  SOURCE_MIGRATION_CORROBORATION_VERSIONS, SOURCE_MIGRATION_FENCED_WRITER_VERSIONS,
+  SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS,
 } from "./source-migration-rehearsal.js";
 import {
   resumeReviewedSuccessorByReceipt, SUCCESSOR_CORROBORATION_VERSIONS, SUCCESSOR_PINNED_LEDGER_VERSIONS,
-  type SuccessorCreditReview,
+  SUCCESSOR_FENCED_WRITER_VERSIONS, type SuccessorCreditReview,
 } from "./successor-receipt-credit.js";
 
-const usage = `Usage: npm run --silent quantum:resume-successor -- --source-schema SCHEMA --successor-schema SCHEMA --receipt ADDRESS --review-file FILE [--min-context-slot SLOT] [--pinned-receiver]
+const usage = `Usage: npm run --silent quantum:resume-successor -- --source-schema SCHEMA --successor-schema SCHEMA --receipt ADDRESS --review-file FILE [--min-context-slot SLOT] [--pinned-receiver | --fenced-receiver]
 Resume credit for a stored migration receipt in an isolated successor rehearsal.
 Use the reviewed successor's version 1 JSON file with public key records and fingerprints.
 Set DATABASE_URL and set MIGRATION_RPC_URL and MIGRATION_WITNESS_RPC_URL to independently operated RPC origins.
 Use --pinned-receiver for source version 14 and receiving ledger version 15.
+Use --fenced-receiver for source version 19 and receiver version 20 with separate PostgreSQL TCP clusters.
+Set DATABASE_URL to the authoritative source and SUCCESSOR_DATABASE_URL to the reviewed receiving writer.
 Output is one JSON result with state not_found, awaiting_source, source_expired, awaiting_successor, or credited.`;
 
 const maxReviewBytes = 8192;
@@ -44,6 +47,7 @@ function options() {
         "review-file": { type: "string" },
         "min-context-slot": { type: "string", default: "0" },
         "pinned-receiver": { type: "boolean" },
+        "fenced-receiver": { type: "boolean" },
       },
     });
   } catch {
@@ -53,9 +57,12 @@ function options() {
   if (new Set(names).size !== names.length) throw new InputError("Supply each successor recovery option once.");
   const {
     help, "source-schema": sourceSchema, "successor-schema": successorSchema,
-    receipt, "review-file": reviewFile, "min-context-slot": slot, "pinned-receiver": pinnedReceiver,
+    receipt, "review-file": reviewFile, "min-context-slot": slot,
+    "pinned-receiver": pinnedReceiver, "fenced-receiver": fencedReceiver,
   } = parsed.values;
   if (help) return null;
+  if (pinnedReceiver && fencedReceiver)
+    throw new InputError("Choose either --pinned-receiver or --fenced-receiver.");
   if (!sourceSchema || !/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(sourceSchema))
     throw new InputError("Supply the name of a dedicated source rehearsal schema.");
   if (!successorSchema || !/^qubit_successor_rehearsal_[a-z0-9_]{1,31}$/.test(successorSchema))
@@ -70,7 +77,7 @@ function options() {
   const minContextSlot = Number(slot);
   if (!/^(0|[1-9][0-9]*)$/.test(slot ?? "") || !Number.isSafeInteger(minContextSlot))
     throw new InputError("Supply a nonnegative, safe integer for the minimum finalized slot.");
-  return { sourceSchema, successorSchema, receiptAddress, reviewFile, minContextSlot, pinnedReceiver };
+  return { sourceSchema, successorSchema, receiptAddress, reviewFile, minContextSlot, pinnedReceiver, fencedReceiver };
 }
 
 function exactObject(value: unknown, required: string[], optional: string[] = []): Record<string, unknown> {
@@ -161,13 +168,18 @@ async function readReview(path: string): Promise<SuccessorCreditReview> {
   }
 }
 
-function databaseUrl(): string {
-  const url = process.env.DATABASE_URL;
+function databaseUrl(setting: "DATABASE_URL" | "SUCCESSOR_DATABASE_URL", requireTcp: boolean): string {
+  const url = process.env[setting];
   try {
-    if (!url || !["postgres:", "postgresql:"].includes(new URL(url).protocol)) throw new Error();
+    if (!url) throw new Error();
+    const endpoint = new URL(url);
+    if (!["postgres:", "postgresql:"].includes(endpoint.protocol) || (requireTcp && !endpoint.hostname))
+      throw new Error();
     return url;
   } catch {
-    throw new InputError("Set DATABASE_URL to a PostgreSQL rehearsal connection.");
+    throw new InputError(requireTcp
+      ? `Set ${setting} to its reviewed PostgreSQL TCP connection.`
+      : "Set DATABASE_URL to a PostgreSQL rehearsal connection.");
   }
 }
 
@@ -186,7 +198,8 @@ async function main(): Promise<void> {
     return;
   }
   const review = await readReview(args.reviewFile);
-  const url = databaseUrl();
+  const sourceUrl = databaseUrl("DATABASE_URL", args.fencedReceiver === true);
+  const successorUrl = args.fencedReceiver ? databaseUrl("SUCCESSOR_DATABASE_URL", true) : sourceUrl;
   const primary = rpcConnection("MIGRATION_RPC_URL");
   const witness = rpcConnection("MIGRATION_WITNESS_RPC_URL");
   try {
@@ -194,10 +207,13 @@ async function main(): Promise<void> {
   } catch {
     throw new InputError("Use distinct primary and witness RPC origins.");
   }
-  const source = new Database(url, args.sourceSchema, args.pinnedReceiver
-    ? SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS : SOURCE_MIGRATION_CORROBORATION_VERSIONS);
-  const successor = new Database(url, args.successorSchema, args.pinnedReceiver
-    ? SUCCESSOR_PINNED_LEDGER_VERSIONS : SUCCESSOR_CORROBORATION_VERSIONS);
+  const [sourceVersions, successorVersions] = args.fencedReceiver
+    ? [SOURCE_MIGRATION_FENCED_WRITER_VERSIONS, SUCCESSOR_FENCED_WRITER_VERSIONS]
+    : args.pinnedReceiver
+      ? [SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS, SUCCESSOR_PINNED_LEDGER_VERSIONS]
+      : [SOURCE_MIGRATION_CORROBORATION_VERSIONS, SUCCESSOR_CORROBORATION_VERSIONS];
+  const source = new Database(sourceUrl, args.sourceSchema, sourceVersions);
+  const successor = new Database(successorUrl, args.successorSchema, successorVersions);
   let result;
   try {
     result = await resumeReviewedSuccessorByReceipt(
@@ -210,7 +226,18 @@ async function main(): Promise<void> {
 }
 
 const successorMessages = new Set([
+  "The source authority and receiving writer must retain durable PostgreSQL commits.",
+  "The receiving writer must retain durable PostgreSQL commits.",
   "The source migration is pinned to a different receiving ledger.",
+  "The source migration is pinned to a different receiving writer.",
+  "The source migration requires a pinned receiving writer.",
+  "Source and successor rehearsal schemas must both use receiving-writer fencing.",
+  "The earlier credit authorization is unresolved. Reconcile the original receiving ledger.",
+  "The recorded successor credit has a different source authorization.",
+  "The reviewed receiving ledger must be connected directly to a primary TCP PostgreSQL writer.",
+  "Source authority and receiving writer must use different primary PostgreSQL clusters.",
+  "The source migration receipt already has a different successor credit permit.",
+  "The source migration has no committed corroborated debit for this successor credit permit.",
   "The receiving ledger has no identity for this schema.",
   "Source migration rehearsal schema versions do not match the database.",
   "Successor rehearsal schema versions do not match the database.",

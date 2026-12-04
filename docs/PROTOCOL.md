@@ -128,7 +128,7 @@ The review file uses version `1` and the suite `ml-dsa-44` or `slh-dsa-sha2-128s
 | `awaiting_successor` | Neither finalized receiving observation contains the receipt. Retry against the same receiving ledger. |
 | `credited` | The receiving ledger has a credit for this receipt. Retries return the same operation. |
 
-The command reads the source ledger and submits no transactions. A provider error or conflicting evidence exits with an error and leaves the receiving balance unchanged. An older source debit with no recorded witness cannot create a fresh credit under schema 13. Receipt uniqueness is scoped to the existing pinned successor ledger. Keep using that ledger for recovery.
+For versions 12/13 and 14/15, the command reads the source ledger without changing it. It reconciles existing Solana evidence. A provider error or conflicting evidence exits with an error and leaves the receiving balance unchanged. An older source debit with no recorded witness cannot create a fresh credit under schema 13. Receipt uniqueness is scoped to the existing pinned successor ledger. Keep using that ledger for recovery.
 
 ### Pin the receiving ledger before the first hold
 
@@ -139,6 +139,16 @@ Each new hold and credit stores the receiving ledger ID. Both credit paths check
 Use `--pinned-receiver` with both recovery commands. For earlier rehearsals, continue using their existing schema pair and leave out the flag. Version 14 refuses a source with existing holds, and version 15 refuses a receiver with existing credits.
 
 A receiver backup retains its identity and schema name. Restore it as the same ledger only after fencing the original writer. This scheme protects against crediting a separately initialized receiver. Recovery from a backup still depends on maintaining one active writer.
+
+### Fence new credits to a reviewed receiving writer
+
+For a fresh isolated rehearsal, pair `SOURCE_MIGRATION_FENCED_WRITER_VERSIONS` (source version 19) with `SUCCESSOR_FENCED_WRITER_VERSIONS` (receiver version 20). Use independent primary PostgreSQL clusters reached over TCP. Both connections need access to their cluster identity through `pg_control_system()`. Pin the receiver with `pinSuccessorReceiptRehearsal`, then read its identity with `readSuccessorMigrationWriter(successorDb, deployment)`. Before the first hold, pass the writer to `pinSourceMigrationRehearsal(sourceDb, deployment, writer.ledgerId, writer)`. The source binds the receiving ledger to the reviewed cluster, database, schema, and server address and port.
+
+Use `--fenced-receiver` with both recovery commands. Set `DATABASE_URL` to the authoritative source connection and set `SUCCESSOR_DATABASE_URL` to the separately trusted receiving writer connection for successor recovery. Keep the existing RPC and review-file arguments. Use `--pinned-receiver` for the older version 14/15 pair, or the original commands for earlier rehearsals.
+
+Before attempting a new receiving credit, the command records a one-time authorization for the receipt in the authoritative source ledger. The receiver records that authorization with its credit and journal operation. A retry reconciles the original credit when the immutable receipt and operation match. If the earlier authorization exists and the receiving credit cannot be verified, the command stops for investigation. Keep the source authorization record and original receiver available for reconciliation. A restored receiving copy cannot obtain a second authorization while the authoritative source retains the first.
+
+Keep one authoritative source outside the receiver's backup and restore process. The source and receiver roles need permission to read `pg_catalog.pg_control_system()`. Use trusted direct connections and keep PostgreSQL `fsync` enabled. The write transactions require a synchronous WAL commit. A physical copy can retain PostgreSQL identity data, so keep restored copies read-only and preserve the source's authorization history. This rehearsal pins one writer for its lifetime. Review a replacement writer or unresolved credit separately against the original journals and finalized receipts.
 
 ## Rehearse a withdrawal from a compatible successor
 
