@@ -1092,7 +1092,7 @@ export class QuantumService {
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (signature) DO NOTHING`,
         [signature, policy, state.epoch, receipt, payer, asset, amountAtoms, nonceHash, messageHash],
       );
-    });
+    }, { requireCommitAcknowledgement: true });
     // Read only committed evidence before releasing the signed transaction to RPC.
     const { rows: [saved] } = await this.db.pool.query<DepositAttempt>(
       `SELECT ${depositAttemptColumns} FROM quantum_deposit_attempts WHERE signature=$1`, [signature],

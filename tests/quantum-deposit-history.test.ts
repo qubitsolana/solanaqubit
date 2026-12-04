@@ -135,6 +135,18 @@ test("deposit metadata is committed before relay, immutable, and independent of 
   assert.equal(recoveredBeforeRelay.body.attemptState, "unresolved");
   assert.equal(recoveredBeforeRelay.body.receiptState, "not_observed");
 
+  // An aborted PostgreSQL transaction answers COMMIT with the ROLLBACK command tag.
+  // An already persisted exact row must not let this still authorize another relay.
+  f.db.atomic = (work, options) => atomic(async (db) => {
+    const result = await work(db);
+    if (options?.requireCommitAcknowledgement) await assert.rejects(db.query("SELECT 1/0"), /division by zero/);
+    return result;
+  }, options);
+  assert.equal((await f.submit(first.transaction)).status, 503);
+  f.db.atomic = atomic;
+  assert.deepEqual(relays, []);
+  assert.deepEqual(await attempts(), [saved]);
+
   assert.equal((await f.submit(first.transaction)).status, 503);
   const exactRetries = await Promise.all([f.submit(first.transaction), f.submit(first.transaction)]);
   for (const result of exactRetries) assert.deepEqual(result, { status: 200, body: { signature: first.signature, receipt: first.receipt } });
@@ -180,6 +192,36 @@ test("deposit metadata is committed before relay, immutable, and independent of 
   const operation = (await f.service.account(f.account.token)).operations.find(({ id }) => id === `deposit:${first.receipt}`);
   assert.equal(operation?.signature, `deposit:${first.receipt}`);
   assert.equal(relays.length, 4);
+});
+
+test("deposit relay refuses a database with fsync disabled", async (t) => {
+  const f = await fixture(t);
+  const deposit = await f.build();
+  const atomic = f.db.atomic.bind(f.db);
+  let relays = 0;
+  f.rail.connection.sendRawTransaction = async () => {
+    relays++;
+    return deposit.signature;
+  };
+  const { rows: [settings] } = await f.db.pool.query<{ fsync: string }>("SHOW fsync");
+  if (settings?.fsync === "on") {
+    // Keep the shared CI fixture durable while exercising this one parameter check.
+    f.db.atomic = (work, options) => atomic((db) => work(new Proxy(db, {
+      get(target, property) {
+        if (property !== "query") return Reflect.get(target, property);
+        return (...args: unknown[]) => {
+          const [sql] = args;
+          if (typeof sql === "string" && sql.includes("pg_catalog.current_setting('fsync')"))
+            return target.query("SELECT 'off'::text AS fsync");
+          return Reflect.apply(target.query, target, args);
+        };
+      },
+    })), options);
+  }
+  assert.equal((await f.submit(deposit.transaction)).status, 503);
+  f.db.atomic = atomic;
+  assert.deepEqual((await f.db.pool.query("SELECT signature FROM quantum_deposit_attempts")).rows, []);
+  assert.equal(relays, 0);
 });
 
 test("a new session can check an older attempt after account recovery, without relying on the recent list", async (t) => {

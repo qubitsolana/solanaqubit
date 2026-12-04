@@ -142,9 +142,13 @@ export class Database {
   }
   async atomic<T>(
     work: (tx: Tx) => Promise<T>,
-    options?: { onConfirmedPreCommitRollback(tx: Tx): void },
+    options?: {
+      requireCommitAcknowledgement?: boolean;
+      onConfirmedPreCommitRollback?(tx: Tx): void;
+    },
   ): Promise<T> {
     const lock = this.advisoryLockSignal;
+    const requireAcknowledgement = options?.requireCommitAcknowledgement || options?.onConfirmedPreCommitRollback !== undefined;
     for (let attempt = 0; ; attempt++) {
       lock?.throwIfAborted();
       const tx = await this.pool.connect();
@@ -168,14 +172,14 @@ export class Database {
         assertConnected();
         const begin = await tx.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
         transactionStarted = begin.command === "BEGIN";
-        if (options && !transactionStarted)
+        if (requireAcknowledgement && !transactionStarted)
           throw new Error("Database did not acknowledge the transaction start.");
         assertConnected();
         const result = await work(tx);
         assertConnected();
         commitAttempted = true;
         const commit = await tx.query("COMMIT");
-        if (options && commit.command !== "COMMIT")
+        if (requireAcknowledgement && commit.command !== "COMMIT")
           throw new Error("Database did not acknowledge the transaction commit.");
         return result;
       } catch (error) {
@@ -189,11 +193,13 @@ export class Database {
           }
         }
         assertConnected();
-        if (options) {
+        if (options?.onConfirmedPreCommitRollback) {
           if (transactionStarted && !commitAttempted && rollbackConfirmed)
             options.onConfirmedPreCommitRollback(tx);
           throw error;
         }
+        if (requireAcknowledgement && (!transactionStarted || commitAttempted || !rollbackConfirmed))
+          throw error;
         const code = (error as { code?: string }).code;
         if (!reusable || attempt >= 7 || (code !== "40001" && code !== "40P01"))
           throw error;
