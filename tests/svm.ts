@@ -174,7 +174,9 @@ export function svmConnection(program: PublicKey, artifact = "zer0_vault.so") {
             const instruction = entry.instruction();
             return {
               programIdIndex: instruction.programIdIndex(),
-              accounts: Array.from(instruction.accounts()), data: encode58(instruction.data()),
+              accounts: Array.from(instruction.accounts()),
+              data: encode58(instruction.data()),
+              stackHeight: entry.stackHeight(),
             };
           }),
         }));

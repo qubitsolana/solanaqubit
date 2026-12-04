@@ -164,3 +164,11 @@ docker compose -p qubit-source-test down -v
 ```
 
 The standard local builds use development addresses. The protected program reads an explicit program address at build time for reviewed release binaries.
+
+To rehearse the legacy custody transfer with compiled instructions, provide the reviewed legacy escrow ELF and its independently recorded SHA-256. The test runs both programs in LiteSVM with generated authorities and compares the actual CPI records and token balance changes with the transfer verifier.
+
+```sh
+LEGACY_ESCROW_REHEARSAL_ELF=/path/to/reviewed-escrow.so \
+LEGACY_ESCROW_REHEARSAL_SHA256=REVIEWED_SHA256 \
+node --test build/tests/compiled-legacy-transfer.test.js
+```
