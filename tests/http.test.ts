@@ -55,21 +55,25 @@ test("HTTP wallet flow preserves ownership boundaries and ignores fabricated act
     });
     return { status: res.status, body: (await res.json()) as any };
   }
+  async function signIn(key: Keypair) {
+    const pubkey = key.publicKey.toBase58();
+    const challenge = await request("/auth/wallet-login/challenge", { pubkey });
+    assert.equal(challenge.status, 200);
+    const { status, body } = await request("/auth/wallet-login/verify", {
+      pubkey,
+      nonce: challenge.body.nonce,
+      signature: signed(key, challenge.body.message),
+    });
+    assert.equal(status, 200);
+    return body.token as string;
+  }
   const publicSlot = { jsonrpc: "2.0", id: 1, method: "getSlot" };
   const expectedSlot = { status: 200, body: { jsonrpc: "2.0", id: 1, result: slot } };
   assert.deepEqual(await request("/rpc", publicSlot), expectedSlot);
   assert.equal((await request("/v1/zer0/balances?owner=" + owner)).status, 401);
-  const c = (await request("/auth/wallet-login/challenge", { pubkey: owner }))
-    .body;
-  const login = (
-    await request("/auth/wallet-login/verify", {
-      pubkey: owner,
-      nonce: c.nonce,
-      signature: signed(f.alice, c.message),
-    })
-  ).body;
+  const payerToken = await signIn(f.alice);
   assert.equal(
-    (await request("/auth/wallets", undefined, login.token)).body[0].pubkey,
+    (await request("/auth/wallets", undefined, payerToken)).body[0].pubkey,
     owner,
   );
   assert.equal(
@@ -77,7 +81,7 @@ test("HTTP wallet flow preserves ownership boundaries and ignores fabricated act
       await request(
         "/v1/zer0/balances?owner=" + recipient,
         undefined,
-        login.token,
+        payerToken,
       )
     ).status,
     403,
@@ -98,7 +102,7 @@ test("HTTP wallet flow preserves ownership boundaries and ignores fabricated act
       await request(
         "/v1/zer0/operations",
         { owner, signature: "fake-deposit" },
-        login.token,
+        payerToken,
       )
     ).status,
     404,
@@ -118,13 +122,13 @@ test("HTTP wallet flow preserves ownership boundaries and ignores fabricated act
     await request(
       "/v2/intents",
       { action: "send", recipient, mint: f.mint, amountAtoms: "30" },
-      login.token,
+      payerToken,
     )
   ).body;
   const execution = await request(
     "/v2/intents/execute",
     { id: intent.id, signature: signed(f.alice, intent.message) },
-    login.token,
+    payerToken,
   );
   assert.equal(execution.status, 200);
   assert.equal(execution.body.operation.status, "confirmed");
@@ -132,14 +136,87 @@ test("HTTP wallet flow preserves ownership boundaries and ignores fabricated act
   assert.ok(readSlot.mock.calls.length > 0);
   for (const call of readSlot.mock.calls) assert.deepEqual(call.arguments, ["finalized"]);
   assert.equal(
-    (await request("/v1/zer0/balances?owner=" + owner, undefined, login.token))
+    (await request("/v1/zer0/balances?owner=" + owner, undefined, payerToken))
       .body.privateAtoms,
     "70",
   );
   const noCredit = await request(
     "/v2/deposits/credit",
     { owner, amountAtoms: "999999999" },
-    login.token,
+    payerToken,
   );
   assert.equal(noCredit.status, 404);
+
+  await t.test("payouts are payer-only and internal sends are shared in activity", async () => {
+    const recipientToken = await signIn(f.bob);
+    const payout = await request(
+      "/v2/intents",
+      { action: "withdraw", recipient, mint: f.mint, amountAtoms: "20" },
+      payerToken,
+    );
+    assert.equal(payout.status, 200);
+    const pending = await request(
+      "/v2/intents/execute",
+      { id: payout.body.id, signature: signed(f.alice, payout.body.message) },
+      payerToken,
+    );
+    assert.equal(pending.status, 200);
+    const operation = pending.body.operation;
+    assert.equal(operation.status, "pending");
+    assert.deepEqual(await f.ledger.balance(owner, f.mint), {
+      privateAtoms: "50",
+      reservedAtoms: "20",
+    });
+
+    const activityPath = "/v1/zer0/operations";
+    const destinationLookup = { owner: recipient, signature: operation.id };
+    const internalSend = execution.body.operation;
+    const recipientActivity = {
+      status: 200,
+      body: { operations: [internalSend] },
+    };
+    assert.deepEqual(
+      await request(activityPath, undefined, recipientToken),
+      recipientActivity,
+    );
+    assert.equal(
+      (await request(activityPath, destinationLookup, recipientToken)).status,
+      404,
+    );
+    assert.deepEqual(
+      await request(activityPath, { owner, signature: operation.id }, payerToken),
+      { status: 200, body: { operation } },
+    );
+
+    const released = await f.ledger.settle(
+      operation.id,
+      "fixture-payout-signature",
+    );
+    assert.equal(released.status, "released");
+    assert.deepEqual(
+      await request(activityPath, undefined, recipientToken),
+      recipientActivity,
+    );
+    assert.equal(
+      (await request(activityPath, destinationLookup, recipientToken)).status,
+      404,
+    );
+    assert.deepEqual(
+      await request(
+        activityPath,
+        { owner: recipient, signature: internalSend.id },
+        recipientToken,
+      ),
+      { status: 200, body: { operation: internalSend } },
+    );
+    const payerActivity = await request(activityPath, undefined, payerToken);
+    assert.equal(payerActivity.status, 200);
+    assert.ok(
+      payerActivity.body.operations.some((row: { id: string }) => row.id === internalSend.id),
+    );
+    assert.deepEqual(
+      payerActivity.body.operations.find((row: { id: string }) => row.id === released.id),
+      released,
+    );
+  });
 });

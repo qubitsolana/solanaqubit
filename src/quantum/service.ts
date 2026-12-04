@@ -498,13 +498,13 @@ export class QuantumService {
       );
     return state;
   }
-  private async requireCurrentPaymentSession(
+  private async requireCurrentSession(
     tx: Tx,
     token: unknown,
     state: QuantumSession,
   ) {
     // Use the same account-before-session lock order as sync. Keep both locks
-    // through the intent or journal commit so a recorded recovery wins the race.
+    // until the protected read or write finishes.
     const { rows: [account] } = await tx.query<{
       epoch: string;
       wallet: string;
@@ -532,23 +532,25 @@ export class QuantumService {
   }
   async account(token: unknown) {
     const state = await this.session(token);
-    const balances = await Promise.all(
-      this.assets.map(async (asset) => {
-        const b = await this.ledger.balance(state.policy, asset.mint);
-        return {
+    return this.db.atomic(async (tx) => {
+      await this.requireCurrentSession(tx, token, state);
+      const balances = [];
+      for (const asset of this.assets) {
+        const b = await this.ledger.balance(state.policy, asset.mint, tx);
+        balances.push({
           ...asset,
           availableAtoms: b.privateAtoms,
           reservedAtoms: b.reservedAtoms,
-        };
-      }),
-    );
-    return {
-      policy: state.policy,
-      wallet: state.wallet,
-      epoch: state.epoch,
-      balances,
-      operations: await this.ledger.operations(state.policy),
-    };
+        });
+      }
+      return {
+        policy: state.policy,
+        wallet: state.wallet,
+        epoch: state.epoch,
+        balances,
+        operations: await this.ledger.operations(state.policy, tx),
+      };
+    });
   }
   private asset(value: unknown): QuantumAsset {
     const asset = this.assets.find((a) => a.mint === value);
@@ -619,7 +621,7 @@ export class QuantumService {
       );
     }
     await this.db.atomic(async (tx) => {
-      await this.requireCurrentPaymentSession(tx, token, state);
+      await this.requireCurrentSession(tx, token, state);
       await tx.query(
         "INSERT INTO quantum_intents(id,policy,epoch,action,payload,message,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7)",
         [
@@ -655,7 +657,7 @@ export class QuantumService {
     return this.lock(state.policy, async () => {
       const current = await this.session(token);
       return this.db.atomic(async (tx) => {
-        await this.requireCurrentPaymentSession(tx, token, current);
+        await this.requireCurrentSession(tx, token, current);
         const row = (
           await tx.query(
             "SELECT * FROM quantum_intents WHERE id=$1 AND policy=$2 FOR UPDATE",

@@ -488,3 +488,45 @@ test("a durably observed recovery blocks insertion of a stale payment intent", a
   }
   assert.deepEqual(await paymentState(f, sender.policy), before);
 });
+
+test("an in-flight protected account read rejects a recovered or logged-out session", async (t) => {
+  for (const transition of ["recovery", "logout"] as const) {
+    await t.test(transition, async (subtest) => {
+      const f = await serviceFixture();
+      subtest.after(() => f.close());
+      const previous = await f.enroll();
+      subtest.after(() => previous.key.destroy());
+      const replacement = transition === "recovery" ? RecoveryKey.generate() : previous.key;
+      if (replacement !== previous.key) subtest.after(() => replacement.destroy());
+      await f.credit(previous.policy);
+      const before = await f.service.account(previous.token);
+      assert.equal(before.balances[0]?.availableAtoms, "1000");
+      assert.equal(before.operations.length, 1);
+
+      const hook = afterSessionRead(subtest, f.service, 1, () =>
+        transition === "recovery"
+          ? storeRecoveredFixturePolicy(f, previous.policy, replacement)
+          : f.service.logout(previous.token),
+      );
+      try {
+        await assert.rejects(f.service.account(previous.token), {
+          code: transition === "recovery" ? "stale_session" : "unauthorized",
+          status: 401,
+        });
+        assert.equal(hook.mock.callCount(), 1);
+      } finally {
+        hook.mock.restore();
+      }
+
+      const challenge = await f.service.challenge(previous.policy);
+      const fresh = await f.service.login(
+        challenge.id,
+        Buffer.from(replacement.sign(Buffer.from(challenge.message, "base64"))).toString("base64"),
+      );
+      const account = await f.service.account(fresh.token);
+      assert.equal(account.epoch, transition === "recovery" ? "1" : "0");
+      assert.deepEqual(account.balances, before.balances);
+      assert.deepEqual(account.operations, before.operations);
+    });
+  }
+});
