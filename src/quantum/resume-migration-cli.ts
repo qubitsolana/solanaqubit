@@ -2,11 +2,14 @@ import { parseArgs } from "node:util";
 import { PublicKey } from "@solana/web3.js";
 import { Database } from "../database.js";
 import { createSignerConnection } from "./signer-rpc.js";
-import { resumeSourceMigration, SOURCE_MIGRATION_RESUME_VERSIONS } from "./source-migration-rehearsal.js";
+import {
+  resumeSourceMigration, SOURCE_MIGRATION_CORROBORATION_VERSIONS, SOURCE_MIGRATION_RESUME_VERSIONS,
+} from "./source-migration-rehearsal.js";
 
 const usage = `Usage: npm run --silent quantum:resume-migration -- --schema SCHEMA --receipt ADDRESS [--min-context-slot SLOT]
-Resume a stored hold in an existing isolated version 11 rehearsal.
+Resume a stored hold in an existing isolated migration rehearsal.
 Set DATABASE_URL to the rehearsal database and MIGRATION_RPC_URL to its Solana RPC.
+Set MIGRATION_WITNESS_RPC_URL to a separately operated RPC origin for a version 12 rehearsal.
 Output is one JSON result with state reserved, debited, expired, or not_found.`;
 
 class InputError extends Error {}
@@ -52,6 +55,15 @@ function databaseUrl(): string {
   }
 }
 
+function rpcConnection(setting: "MIGRATION_RPC_URL" | "MIGRATION_WITNESS_RPC_URL") {
+  const endpoint = process.env[setting] ?? "";
+  try {
+    return { connection: createSignerConnection(endpoint), origin: new URL(endpoint).origin };
+  } catch {
+    throw new InputError(`Set ${setting} to an HTTPS or loopback HTTP rehearsal endpoint.`);
+  }
+}
+
 async function main(): Promise<void> {
   const args = options();
   if (!args) {
@@ -59,16 +71,15 @@ async function main(): Promise<void> {
     return;
   }
   const url = databaseUrl();
-  let connection;
-  try {
-    connection = createSignerConnection(process.env.MIGRATION_RPC_URL ?? "");
-  } catch {
-    throw new InputError("Set MIGRATION_RPC_URL to an HTTPS or loopback HTTP rehearsal endpoint.");
-  }
-  const db = new Database(url, args.schema, SOURCE_MIGRATION_RESUME_VERSIONS);
+  const primary = rpcConnection("MIGRATION_RPC_URL");
+  const witness = process.env.MIGRATION_WITNESS_RPC_URL === undefined
+    ? undefined : rpcConnection("MIGRATION_WITNESS_RPC_URL");
+  if (witness?.origin === primary.origin) throw new InputError("Use distinct primary and witness RPC origins.");
+  const versions = witness ? SOURCE_MIGRATION_CORROBORATION_VERSIONS : SOURCE_MIGRATION_RESUME_VERSIONS;
+  const db = new Database(url, args.schema, versions);
   let result;
   try {
-    result = await resumeSourceMigration(db, connection, args.receipt, args.minContextSlot);
+    result = await resumeSourceMigration(db, primary.connection, args.receipt, args.minContextSlot, witness?.connection);
   } finally {
     await db.close();
   }
@@ -80,6 +91,9 @@ const recoveryMessages = new Set([
   "Source migration rehearsal schema versions do not match the database.",
   "This legacy hold requires its original reviewed plan.",
   "The finalized migration succeeded but its required receipt is missing.",
+  "The RPCs did not corroborate the finalized migration transaction.",
+  "The RPCs disagree on finalized migration transaction evidence.",
+  "The finalized Clock observations disagree.",
 ]);
 
 main().catch((error: unknown) => {

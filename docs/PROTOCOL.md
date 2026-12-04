@@ -83,6 +83,14 @@ npm run --silent quantum:resume-migration -- --schema "$REHEARSAL_SCHEMA" --rece
 
 The command returns one JSON object with state `reserved`, `debited`, `expired`, or `not_found`. Add `--min-context-slot` to require that floor on new evidence reads. Exit code `2` means invalid inputs or configuration. Exit code `1` means recovery could not confirm an outcome. Retry using the same receipt address. The command uses the existing ledger and recorded attempts.
 
+### Corroborate terminal outcomes
+
+Version 12 requires a second finalized RPC observation for every new debit or expiry release. Set `MIGRATION_WITNESS_RPC_URL` to a different origin operated independently of `MIGRATION_RPC_URL` when running the command against an existing version 12 schema. Both providers must report the pinned rehearsal genesis.
+
+For a debit, both providers verify the exact transaction, custody amounts, consumed proofs, and receipt. Their finalized receipt slots can differ. The earlier slot is the common evidence floor, and the ledger stores the later slot alongside it. For expiry, both providers must observe a Clock at or after the signed deadline and an absent receipt together. A receipt reported by either provider leaves the funds reserved. The Clock timestamps must agree at the same slot and follow slot order across different observations.
+
+An unavailable or disagreeing provider leaves the hold available for retry with the same receipt address. Recorded terminal outcomes remain readable from the ledger. Earlier schema versions retain their existing evidence requirements.
+
 ## Rehearse a withdrawal from a compatible successor
 
 The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. The source records version 9 transaction evidence even when a later transfer changes the successor pool. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.
