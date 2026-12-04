@@ -470,6 +470,9 @@ export class QuantumService {
           "The account has already recovered.",
           409,
         );
+      // Finish the finalized predecessor while its exact account state is still current.
+      if (kind === "recover" && current!.epoch !== "0")
+        await this.reconcileFinalizedRecovery(current!);
       // Reserve operator storage costs only after verifying the user's signature.
       // Reservations are idempotent and survive crashes and service restarts.
       await this.sponsorship?.reserve(id, kind);

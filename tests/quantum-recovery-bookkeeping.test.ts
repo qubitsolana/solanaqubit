@@ -115,3 +115,78 @@ test("replacement-key sign-in finishes exact finalized recovery bookkeeping afte
     });
   }
 });
+
+test("a valid subsequent recovery reconciles its finalized predecessor before requesting sponsorship", async (t) => {
+  const f = await serviceFixture([1, 2, 3, 4, 21]);
+  t.after(() => f.close());
+  const account = await f.enroll();
+  const replacement = RecoveryKey.generate();
+  const latest = RecoveryKey.generate();
+  t.after(() => {
+    for (const key of [account.key, replacement, latest]) key.destroy();
+  });
+  let available = 2n;
+  const start = () => new QuantumService(
+    f.db, f.rail, f.service.domain, f.service.assets, "localnet",
+    new QuantumSponsorBudget(f.db, 1n, { enroll: 10n, recover: 10n }, async () => available, 1n),
+  );
+  const service = start();
+  const prepare = (runtime: QuantumService, key: RecoveryKey) => runtime.prepareRecovery({
+    policy: account.policy,
+    newWallet: Keypair.generate().publicKey.toBase58(),
+    publicKey: Buffer.from(key.publicKey).toString("base64"),
+  });
+  const first = await prepare(service, replacement);
+  const firstSignature = signQuantum(account.key, first.message);
+  const interrupted = new Error("Synthetic interruption after the first recovery finalized");
+  const recover = t.mock.method(f.rail, "recover");
+  const observed = f.rail.policyWithContext.bind(f.rail);
+  let fail = true;
+  t.mock.method(f.rail, "policyWithContext", async (policy: string) => {
+    const response = await observed(policy);
+    if (fail && response.policy.keyRecord === first.keyRecord) {
+      fail = false;
+      throw interrupted;
+    }
+    return response;
+  });
+  await assert.rejects(service.completePlan("recover", first.id, firstSignature), interrupted);
+
+  const restarted = start();
+  const next = await prepare(restarted, latest);
+  const expired = await prepare(restarted, latest);
+  await f.db.pool.query("UPDATE quantum_plans SET expires_at=now()-interval '1 second' WHERE id=$1", [expired.id]);
+  const firstCompletion = async () => (await f.db.pool.query(
+    `SELECT p.completed_at AS plan,s.completed_at AS sponsor,
+            p.allocation_secret=decode(repeat('00',64),'hex') AS erased
+       FROM quantum_plans p JOIN quantum_sponsor_plans s ON s.plan_id=p.id WHERE p.id=$1`,
+    [first.id],
+  )).rows[0];
+  const incomplete = { plan: null, sponsor: null, erased: false };
+  assert.deepEqual(await firstCompletion(), incomplete);
+  await assert.rejects(restarted.completePlan("recover", next.id, signQuantum(account.key, next.message)), { code: "invalid_signature" });
+  assert.deepEqual(await firstCompletion(), incomplete);
+  await assert.rejects(restarted.completePlan("recover", expired.id, signQuantum(replacement, expired.message)), { code: "expired_plan" });
+  assert.deepEqual(await firstCompletion(), incomplete);
+
+  const nextSignature = signQuantum(replacement, next.message);
+  available = 1n;
+  await assert.rejects(restarted.completePlan("recover", next.id, nextSignature), { code: "sponsor_reserve" });
+  const completed = await firstCompletion();
+  assert.ok(completed.plan);
+  assert.ok(completed.sponsor);
+  assert.equal(completed.erased, true);
+  assert.equal(recover.mock.callCount(), 1);
+  assert.equal((await f.db.pool.query("SELECT 1 FROM quantum_sponsor_plans WHERE plan_id=$1", [next.id])).rowCount, 0);
+
+  available = 2n;
+  const result = await restarted.completePlan("recover", next.id, nextSignature);
+  assert.equal(result.epoch, "2");
+  assert.equal(recover.mock.callCount(), 2);
+  assert.deepEqual(await firstCompletion(), completed);
+  await assert.rejects(restarted.completePlan("recover", first.id, firstSignature), { code: "recovery_changed" });
+  const challenge = await restarted.challenge(account.policy);
+  const access = await restarted.login(challenge.id, signQuantum(latest, challenge.message));
+  assert.equal(access.epoch, "2");
+  assert.equal(access.wallet, result.wallet);
+});

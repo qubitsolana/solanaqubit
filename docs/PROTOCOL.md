@@ -13,6 +13,7 @@ A protected internal send credits another verified Qubit protected account and s
 Recovery authorizes a destination wallet and a replacement key with the existing protected owner key. Recovery advances the policy epoch, which invalidates earlier authorizations. Keep the completed backup with the protected account address and deployment information.
 
 If the service stops recording a recovery after it has finalized, signing in with the replacement key reconciles that exact recovery and releases its sponsorship reservation.
+Authorizing a subsequent recovery also reconciles its finalized predecessor before requesting sponsorship for the new recovery.
 
 The service checks the stored epoch, linked wallet, key record, and active session in the same database transaction that reads protected activity or records a protected payment. Once the service records a finalized recovery, an earlier session cannot read the protected account, prepare a payment, or commit one. The on-chain vault checks the current epoch again when releasing a withdrawal.
 
