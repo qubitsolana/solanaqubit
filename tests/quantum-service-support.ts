@@ -22,10 +22,11 @@ import type { QuantumPolicy } from "../src/quantum/vault.js";
 export async function serviceFixture(
   migrationVersions: readonly number[] = [1, 2, 3, 21],
   assets: QuantumAsset[] = [{ mint: SOL_ASSET, symbol: "SOL", decimals: 9 }],
+  port: 55439 | 55441 = 55439,
 ) {
   const schema = `test_pq_${randomBytes(6).toString("hex")}`;
   const db = new Database(
-    "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate",
+    `postgresql://zer0_candidate:local-test-only@127.0.0.1:${port}/zer0_candidate`,
     schema,
     migrationVersions,
     { isolateQuantumLocks: true },

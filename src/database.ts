@@ -7,6 +7,15 @@ import { AsyncLocalStorage } from "node:async_hooks";
 export type Tx = PoolClient;
 export type AdvisoryLockScope = "account" | "payout";
 
+export async function packagedSchemaMigrations(versions: readonly number[]) {
+  return Promise.all(versions.map(async (version) => {
+    if (!Number.isInteger(version) || version < 1 || version > 999)
+      throw new Error("Invalid migration version");
+    const sql = await readFile(new URL(`../../sql/${String(version).padStart(3, "0")}.sql`, import.meta.url), "utf8");
+    return { version, sql, checksum: createHash("sha256").update(sql).digest("hex") };
+  }));
+}
+
 export class Database {
   readonly pool: Pool;
   private readonly lockPools?: Record<AdvisoryLockScope, Pool>;
@@ -93,33 +102,21 @@ export class Database {
       connection.release(!unlocked);
     }
   }
-  async migrate(): Promise<void> {
-    const migrations = await Promise.all(
-      this.migrationVersions.map(async (version) => {
-        if (!Number.isInteger(version) || version < 1 || version > 999)
-          throw new Error("Invalid migration version");
-        const sql = await readFile(
-          new URL(
-            `../../sql/${String(version).padStart(3, "0")}.sql`,
-            import.meta.url,
-          ),
-          "utf8",
-        );
-        return {
-          version,
-          sql,
-          checksum: createHash("sha256").update(sql).digest("hex"),
-        };
-      }),
-    );
+  async migrate(guard?: { lockTimeoutMs: number; verifyExistingSchema(tx: Tx): Promise<void> }): Promise<void> {
+    const migrations = await packagedSchemaMigrations(this.migrationVersions);
     await this.atomic(async (tx) => {
+      if (guard)
+        await tx.query("SELECT pg_catalog.set_config('lock_timeout',$1,true)", [`${guard.lockTimeoutMs}ms`]);
       await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
         `schema:${this.schema}`,
       ]);
-      await tx.query(`CREATE SCHEMA IF NOT EXISTS ${this.schema}`);
-      await tx.query(
-        "CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY,checksum text NOT NULL)",
-      );
+      if (guard) await guard.verifyExistingSchema(tx);
+      else {
+        await tx.query(`CREATE SCHEMA IF NOT EXISTS ${this.schema}`);
+        await tx.query(
+          "CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY,checksum text NOT NULL)",
+        );
+      }
       for (const { version, sql, checksum } of migrations) {
         const applied = await tx.query(
           "SELECT checksum FROM schema_migrations WHERE version=$1",
@@ -138,13 +135,18 @@ export class Database {
           [version, checksum],
         );
       }
-    });
+    }, guard ? { requireCommitAcknowledgement: true } : undefined);
   }
   async atomic<T>(
     work: (tx: Tx) => Promise<T>,
-    options?: { onConfirmedPreCommitRollback(tx: Tx): void },
+    options?: {
+      requireCommitAcknowledgement?: boolean;
+      onConfirmedPreCommitRollback?(tx: Tx): void;
+      readOnly?: boolean;
+    },
   ): Promise<T> {
     const lock = this.advisoryLockSignal;
+    const requireAcknowledgement = options?.requireCommitAcknowledgement || options?.onConfirmedPreCommitRollback !== undefined;
     for (let attempt = 0; ; attempt++) {
       lock?.throwIfAborted();
       const tx = await this.pool.connect();
@@ -166,16 +168,18 @@ export class Database {
       tx.on("end", onDisconnect);
       try {
         assertConnected();
-        const begin = await tx.query("BEGIN ISOLATION LEVEL SERIALIZABLE");
+        const begin = await tx.query(options?.readOnly
+          ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+          : "BEGIN ISOLATION LEVEL SERIALIZABLE");
         transactionStarted = begin.command === "BEGIN";
-        if (options && !transactionStarted)
+        if (requireAcknowledgement && !transactionStarted)
           throw new Error("Database did not acknowledge the transaction start.");
         assertConnected();
         const result = await work(tx);
         assertConnected();
         commitAttempted = true;
         const commit = await tx.query("COMMIT");
-        if (options && commit.command !== "COMMIT")
+        if (requireAcknowledgement && commit.command !== "COMMIT")
           throw new Error("Database did not acknowledge the transaction commit.");
         return result;
       } catch (error) {
@@ -189,11 +193,13 @@ export class Database {
           }
         }
         assertConnected();
-        if (options) {
+        if (options?.onConfirmedPreCommitRollback) {
           if (transactionStarted && !commitAttempted && rollbackConfirmed)
             options.onConfirmedPreCommitRollback(tx);
           throw error;
         }
+        if (requireAcknowledgement && (!transactionStarted || commitAttempted || !rollbackConfirmed))
+          throw error;
         const code = (error as { code?: string }).code;
         if (!reusable || attempt >= 7 || (code !== "40001" && code !== "40P01"))
           throw error;
