@@ -189,6 +189,8 @@ test("custody proof requires the canonical receiving ATA, mint and exact transfe
 test("both archives must establish source-to-zero and receiver-from-zero balance changes", () => {
   const overpaid = legacyTransferUnitFixture("58");
   overpaid.evidence.archives[1].blocks[0]!.transactions[0]!.meta.postTokenBalances[1]!.uiTokenAmount.amount = "59";
+  assert.throws(() => prove(overpaid), /disagree on custody execution metadata/i);
+  overpaid.evidence.archives[0].blocks[0]!.transactions[0]!.meta.postTokenBalances[1]!.uiTokenAmount.amount = "59";
   assert.throws(() => prove(overpaid), /exact escrow amount/i);
 
   const existing = legacyTransferUnitFixture("58");
@@ -201,7 +203,7 @@ test("both archives must establish source-to-zero and receiver-from-zero balance
 
   const duplicateBalance = legacyTransferUnitFixture("58");
   editBoth(duplicateBalance, (entry) => { entry.meta.postTokenBalances.push(entry.meta.postTokenBalances[1]!); });
-  assert.throws(() => prove(duplicateBalance), /misbound classic SPL custody balance/i);
+  assert.throws(() => prove(duplicateBalance), /duplicate token balance account index/i);
 });
 
 test("the archival window rejects a duplicate signature, unrelated write or extra release", () => {

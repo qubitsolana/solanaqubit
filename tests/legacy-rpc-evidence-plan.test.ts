@@ -175,7 +175,8 @@ test("offline archive normalization preserves an exact v1 fee from the raw RPC i
   const capturePath = join(dir, "capture.json");
   const tx = { version: 1, transaction: {
     signatures: [encode58(Buffer.alloc(64, 7))], message: {
-      accountKeys: [key(6)], instructions: [],
+      accountKeys: [key(6)], instructions: [], recentBlockhash: scope.lower.blockhash,
+      header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 0 },
       transactionConfig: { computeUnitLimit: 40_000, heapSize: null, loadedAccountsDataSizeLimit: 2_000_000, priorityFee: "RAW" },
     },
   }, meta: { err: null } };

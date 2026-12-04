@@ -20,7 +20,9 @@ function transaction(digit: string, err: unknown = null) {
     version: "legacy",
     transaction: {
       signatures: [signature(digit)],
-      message: { accountKeys: [hash("6")], instructions: [] },
+      message: { accountKeys: [hash("6")], instructions: [], recentBlockhash: scope.lower.blockhash,
+        header: { numRequiredSignatures: 1, numReadonlySignedAccounts: 0, numReadonlyUnsignedAccounts: 0 },
+      },
     },
     meta: { err, innerInstructions: [] },
   };
