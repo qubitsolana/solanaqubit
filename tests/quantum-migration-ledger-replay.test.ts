@@ -1032,7 +1032,7 @@ test("only an acknowledged pre-commit rollback allows another attempt under the 
       await Promise.all([sourceDb.close(), admin.end()]);
     }
   });
-  const openingFunds = 450;
+  const openingFunds = 600;
   const sample = (prior = 0) => successorWriterFixture(prior, undefined, openingFunds);
   const historical = sample();
   let racing = false;
@@ -1328,33 +1328,63 @@ test("only an acknowledged pre-commit rollback allows another attempt under the 
   await assert.rejects(resume(sourceProofFailure), unresolved);
   assert.deepEqual(await attempts(sourceProofFailure), failedMarkerAttempts);
 
-  const sourceProofAckLost = sample(8);
-  await settle(sourceProofAckLost);
-  await rejectReceiverJournal();
-  const originalSourceAtomic = sourceDb.atomic.bind(sourceDb);
-  sourceDb.atomic = (work, options) => {
-    let restore: (() => void) | undefined;
-    let recording = false;
-    return originalSourceAtomic((tx) => {
-      const query = tx.query;
-      restore = () => { tx.query = query; };
-      tx.query = function (this: Tx, ...args: unknown[]) {
-        if (typeof args[0] === "string" && args[0].includes("INSERT INTO source_migration_successor_credit_rollbacks"))
-          recording = true;
-        const result = Reflect.apply(query, this, args);
-        if (recording && args[0] === "COMMIT")
-          return Promise.resolve(result).then(() => { throw new Error("fixture lost the acknowledged source rollback marker"); });
+  async function expectSourceCommitFault(
+    writes: "attempts" | "rollbacks",
+    fault: "aborted" | "lost",
+    operation: () => Promise<unknown>,
+  ) {
+    const atomic = sourceDb.atomic.bind(sourceDb);
+    const lost = new Error("fixture lost the acknowledged source commit");
+    let observedCommand: string | undefined;
+    sourceDb.atomic = (work, options) => {
+      let restore: (() => void) | undefined;
+      let recording = false;
+      return atomic(async (tx) => {
+        const query = tx.query;
+        restore = () => { tx.query = query; };
+        tx.query = function (this: Tx, ...args: unknown[]) {
+          if (typeof args[0] === "string" && args[0].includes(`INSERT INTO source_migration_successor_credit_${writes}`))
+            recording = true;
+          const result = Reflect.apply(query, this, args);
+          if (recording && args[0] === "COMMIT")
+            return Promise.resolve(result).then((reply: { command: string }) => {
+              observedCommand = reply.command;
+              if (fault === "lost") throw lost;
+              return reply;
+            });
+          return result;
+        } as typeof tx.query;
+        const result = await work(tx);
+        if (recording && fault === "aborted")
+          await assert.rejects(tx.query("SELECT 1 / 0"), { code: "22012" });
         return result;
-      } as typeof tx.query;
-      return work(tx);
-    }, options).finally(() => restore?.());
-  };
-  try {
-    await assert.rejects(credit(sourceProofAckLost), /lost the acknowledged source rollback marker/);
-  } finally {
-    sourceDb.atomic = originalSourceAtomic;
-    await allowReceiverJournal();
+      }, options).finally(() => restore?.());
+    };
+    try {
+      await assert.rejects(operation, fault === "aborted"
+        ? /database did not acknowledge the transaction commit/i : lost);
+      assert.equal(observedCommand, fault === "aborted" ? "ROLLBACK" : "COMMIT");
+    } finally {
+      sourceDb.atomic = atomic;
+    }
   }
+
+  const sourceProofAckLost = sample(8);
+  const sourceProofAborted = sample(9);
+  for (const [receipt, fault] of [[sourceProofAckLost, "lost"], [sourceProofAborted, "aborted"]] as const) {
+    await settle(receipt);
+    await rejectReceiverJournal();
+    try {
+      await expectSourceCommitFault("rollbacks", fault, () => credit(receipt));
+    } finally {
+      await allowReceiverJournal();
+    }
+  }
+  const [unrecordedRollback] = await attempts(sourceProofAborted);
+  assert.equal(unrecordedRollback?.rolled_back, false);
+  await assert.rejects(resume(sourceProofAborted), unresolved);
+  assert.deepEqual(await attempts(sourceProofAborted), [unrecordedRollback]);
+
   const storedSourceProof = (await attempts(sourceProofAckLost))[0]!;
   assert.ok(storedSourceProof.rolled_back);
   const creditedFromSourceProof = await resume(sourceProofAckLost);
@@ -1366,13 +1396,45 @@ test("only an acknowledged pre-commit rollback allows another attempt under the 
   assert.equal(retryAttempts[1]?.permit_id, storedSourceProof.permit_id);
   assert.equal(retryAttempts[1]?.rolled_back, false);
 
+  const sourceGrantAborted = sample(10);
+  const sourceGrantAckLost = sample(11);
+  const balanceBeforeSourceFaults = await receiverLedger(original).balance(target.policy, SOL_ASSET);
+  const receiverAtomic = original.atomic.bind(original);
+  let receiverWriteAttempts = 0;
+  original.atomic = (work, options) => {
+    if (options?.onConfirmedPreCommitRollback) receiverWriteAttempts++;
+    return receiverAtomic(work, options);
+  };
+  try {
+    for (const [receipt, fault] of [[sourceGrantAborted, "aborted"], [sourceGrantAckLost, "lost"]] as const) {
+      await settle(receipt);
+      await expectSourceCommitFault("attempts", fault, () => credit(receipt));
+    }
+    assert.equal(await readPermit(sourceGrantAborted), undefined);
+    assert.deepEqual(await attempts(sourceGrantAborted), []);
+    const [persistedGrant] = await attempts(sourceGrantAckLost);
+    assert.equal(persistedGrant?.permit_id, await readPermit(sourceGrantAckLost));
+    assert.equal(persistedGrant?.attempt_number, "1");
+    assert.equal(persistedGrant?.rolled_back, false);
+    await assert.rejects(resume(sourceGrantAckLost), unresolved);
+    assert.deepEqual(await attempts(sourceGrantAckLost), [persistedGrant]);
+    assert.equal(receiverWriteAttempts, 0);
+    assert.deepEqual(await receiverLedger(original).balance(target.policy, SOL_ASSET), balanceBeforeSourceFaults);
+  } finally {
+    original.atomic = receiverAtomic;
+  }
+  const creditedAfterAbortedGrant = await resume(sourceGrantAborted);
+  assert.equal(creditedAfterAbortedGrant.state, "credited");
+  assert.deepEqual(await resume(sourceGrantAborted), creditedAfterAbortedGrant);
+  assert.equal((await attempts(sourceGrantAborted)).length, 1);
+
   assert.deepEqual(await receiverLedger(original).balance(target.policy, SOL_ASSET), {
-    privateAtoms: String(historical.successorInitial + first.amount * 3), reservedAtoms: "0",
+    privateAtoms: String(historical.successorInitial + first.amount * 4), reservedAtoms: "0",
   });
   assert.deepEqual(await receiverLedger(copy).balance(target.policy, SOL_ASSET), {
     privateAtoms: String(historical.successorInitial), reservedAtoms: "0",
   });
   assert.deepEqual(await new Ledger(sourceDb, deployment.sourceConfigId, canonical).balance(command.policy, SOL_ASSET), {
-    privateAtoms: String(openingFunds - first.amount * 9), reservedAtoms: "0",
+    privateAtoms: String(openingFunds - first.amount * 12), reservedAtoms: "0",
   });
 });
