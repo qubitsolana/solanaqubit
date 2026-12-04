@@ -1,5 +1,4 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { ed25519 } from "@noble/curves/ed25519.js";
 import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import { Database, type AdvisoryLockScope, type Tx } from "../database.js";
 import { Ledger } from "../ledger.js";
@@ -12,7 +11,9 @@ import {
   WITHDRAW,
   SOL_ASSET,
   destinationRecoveryMessage,
+  destinationRecoveryWalletKey,
   quantumMessage,
+  verifyDestinationRecoverySignature,
   type QuantumCommand,
 } from "./messages.js";
 import type { QuantumPolicy, QuantumVault } from "./vault.js";
@@ -57,14 +58,10 @@ export function bytes(value: unknown, length: number, name = "value"): Buffer {
   return decoded;
 }
 function destinationProofKey(address: string): Uint8Array {
-  const key = new PublicKey(address).toBytes();
-  try {
-    const point = ed25519.Point.fromBytes(key);
-    if (!point.isSmallOrder() && point.isTorsionFree()) return key;
-  } catch {
-    // Invalid encodings cannot prove control of a Solana wallet.
-  }
-  throw new Fault("invalid_destination_wallet", "Choose a Solana wallet that can sign a message.");
+  const key = destinationRecoveryWalletKey(address);
+  if (!key)
+    throw new Fault("invalid_destination_wallet", "Choose a Solana wallet that can sign a message.");
+  return key;
 }
 
 export function policyIdentity(value: unknown): string {
@@ -361,11 +358,10 @@ export class QuantumService {
     const command = loadCommand(stored.command);
     if (stored.destinationProofRequired) {
       const proof = bytes(destinationSignature, 64, "destination wallet signature");
-      if (!ed25519.verify(
+      if (!verifyDestinationRecoverySignature(
         proof,
         destinationRecoveryMessage(id, row.message, command.destination),
         destinationProofKey(command.destination),
-        { zip215: false },
       ))
         throw new Fault(
           "invalid_destination_signature",

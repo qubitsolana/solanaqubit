@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { ed25519 } from "@noble/curves/ed25519";
 import { Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import {
   RecoveryKey,
@@ -224,17 +225,20 @@ test("recovery requires an open replacement key through approval", async (t) => 
 });
 
 test("opt-in recovery gets the replacement wallet signature before authorizing the move", async (t) => {
-  for (const scenario of ["confirmed", "missing requirement", "wallet changed"] as const) {
-    await t.test(scenario, async () => {
+  for (const scenario of [
+    "confirmed", "missing requirement", "wallet changed", "wrong signer", "wrong message", "adapter mutates message",
+  ] as const) {
+    await t.test(scenario, async (subtest) => {
       const config = settings();
       const key = RecoveryKey.generate();
       const next = RecoveryKey.generate();
-      t.after(() => {
+      subtest.after(() => {
         key.destroy();
         next.destroy();
       });
       const policy = keyAddress();
-      const newWallet = keyAddress();
+      const replacementSeed = Buffer.alloc(32, 74);
+      const newWallet = Keypair.fromSeed(replacementSeed).publicKey.toBase58();
       const planId = "12345678-1234-1234-1234-123456789abc";
       const fingerprint = keyFingerprint(next.publicKey);
       const command = {
@@ -250,7 +254,8 @@ test("opt-in recovery gets the replacement wallet signature before authorizing t
         expiresAt: String(Math.floor(Date.now() / 1000) + 300),
       };
       const message = quantumMessage(config.programId, config.configId, Buffer.from(config.domain, "base64"), command);
-      const walletSignature = randomBytes(64);
+      const walletMessage = destinationRecoveryMessage(planId, message, newWallet);
+      const walletSignature = ed25519.sign(walletMessage, replacementSeed);
       const events: string[] = [];
       const sign = key.sign.bind(key);
       key.sign = (data) => {
@@ -262,8 +267,15 @@ test("opt-in recovery gets the replacement wallet signature before authorizing t
         address: () => connected,
         signMessage: async (data: Uint8Array) => {
           events.push("wallet");
-          assert.deepEqual(data, destinationRecoveryMessage(planId, message, newWallet));
+          assert.deepEqual(data, walletMessage);
           if (scenario === "wallet changed") connected = keyAddress();
+          if (scenario === "wrong signer") return ed25519.sign(data, Buffer.alloc(32, 75));
+          if (scenario === "wrong message") return ed25519.sign(Uint8Array.of(...data, 0), replacementSeed);
+          if (scenario === "adapter mutates message") {
+            const last = data.length - 1;
+            data[last] = data[last]! ^ 1;
+            return ed25519.sign(data, replacementSeed);
+          }
           return walletSignature;
         },
       };
@@ -299,8 +311,11 @@ test("opt-in recovery gets the replacement wallet signature before authorizing t
       } else if (scenario === "missing requirement") {
         await assert.rejects(recover(), /require confirmation/);
         assert.deepEqual(events, ["prepare"]);
-      } else {
+      } else if (scenario === "wallet changed") {
         await assert.rejects(recover(), /replacement wallet changed/);
+        assert.deepEqual(events, ["prepare", "wallet"]);
+      } else {
+        await assert.rejects(recover(), /replacement wallet signature could not be verified/i);
         assert.deepEqual(events, ["prepare", "wallet"]);
       }
     });
