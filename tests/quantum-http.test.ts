@@ -1,7 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
-import { Keypair, PublicKey, Transaction, type Connection, type SignatureStatus } from "@solana/web3.js";
+import { Keypair, PublicKey, SystemProgram, Transaction, type AccountInfo, type Connection, type SignatureStatus } from "@solana/web3.js";
 import { getBase58Decoder } from "@solana/kit";
 import type { Operation } from "../src/domain.js";
 import { RecoveryKey } from "../src/quantum/crypto.js";
@@ -10,11 +10,12 @@ import { createQuantumApplication } from "../src/quantum/server.js";
 import { loadCommand, type QuantumAsset } from "../src/quantum/service.js";
 import { QuantumVault } from "../src/quantum/vault.js";
 import { QuantumWorker } from "../src/quantum/worker.js";
+import { tokenAddress, TOKEN_PROGRAM } from "../src/vault.js";
 import { serviceFixture } from "./quantum-service-support.js";
 import { signed } from "./support.js";
 
-async function quantumHttpFixture(t: TestContext, assets?: QuantumAsset[]) {
-  const f = await serviceFixture(undefined, assets);
+async function quantumHttpFixture(t: TestContext, assets?: QuantumAsset[], versions?: readonly number[]) {
+  const f = await serviceFixture(versions, assets);
   t.after(() => f.close());
   const server = createQuantumApplication(f.service, "http://localhost:3000");
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -38,6 +39,14 @@ async function quantumHttpFixture(t: TestContext, assets?: QuantumAsset[]) {
     return { status: response.status, body: (await response.json()) as any };
   };
   return { f, request, server };
+}
+
+function classicReceivingAccount(owner: PublicKey, mint: PublicKey): AccountInfo<Buffer> {
+  const data = Buffer.alloc(165);
+  mint.toBuffer().copy(data);
+  owner.toBuffer().copy(data, 32);
+  data[108] = 1;
+  return { data, executable: false, owner: TOKEN_PROGRAM, lamports: 2_000_000 };
 }
 
 test("quantum HTTP accepts only separate-key authorization and isolates account data", async (t) => {
@@ -219,6 +228,10 @@ test("protected activity keeps the exact asset and shows mixed transfers only to
   const payer = await f.enroll();
   const payee = await f.enroll();
   const other = await f.enroll();
+  f.rail.connection.getMultipleAccountsInfoAndContext = async () => ({
+    context: { slot: 100 },
+    value: [null, classicReceivingAccount(new PublicKey(payee.wallet), new PublicKey(tokenMint))],
+  });
   t.after(() => {
     for (const account of [payer, payee, other]) account.key.destroy();
   });
@@ -292,6 +305,185 @@ test("protected activity keeps the exact asset and shows mixed transfers only to
   const status = await request("/v3/intents/status", { id: payout.id }, payer.token);
   assert.equal(status.status, 200);
   assert.equal(status.body.operation.mint, tokenMint);
+});
+
+test("protected SPL payouts require a live canonical receiving account before review and before reserve", async (t) => {
+  const mint = Keypair.generate().publicKey;
+  const recipient = Keypair.generate().publicKey;
+  const { f, request } = await quantumHttpFixture(t, [
+    { mint: SOL_ASSET, symbol: "SOL", decimals: 9 },
+    { mint: mint.toBase58(), symbol: "FIXTURE", decimals: 6 },
+  ]);
+  const payer = await f.enroll();
+  t.after(() => payer.key.destroy());
+  await f.credit(payer.policy);
+  const depositId = "fixture:protected-spl-payout";
+  await f.service.ledger.deposit({
+    id: depositId, owner: payer.policy, recipient: payer.policy, mint: mint.toBase58(), amount: "1000",
+  }, depositId);
+  const active = classicReceivingAccount(recipient, mint);
+  const frozen = { ...active, data: Buffer.from(active.data) };
+  frozen.data[108] = 2;
+  let tokenAccount: AccountInfo<Buffer> | null = null;
+  let walletAccount: AccountInfo<Buffer> | null = null;
+  let available = true;
+  let logOutAfterLookup = false;
+  let lookups = 0;
+  f.rail.connection.getMultipleAccountsInfoAndContext = async (keys, config) => {
+    lookups++;
+    assert.deepEqual(keys, [recipient, tokenAddress(recipient, mint)]);
+    assert.deepEqual(config, { commitment: "finalized" });
+    if (!available) throw new Error("Synthetic RPC failure");
+    if (logOutAfterLookup) await f.service.logout(payer.token);
+    return { context: { slot: 101 }, value: [walletAccount, tokenAccount] };
+  };
+  const prepared = (asset = mint.toBase58()) => request("/v3/intents", {
+    action: "withdraw", recipient: recipient.toBase58(), asset, amountAtoms: "100",
+  }, payer.token);
+  const approval = (plan: { id: string; message: string }) => ({
+    id: plan.id, signature: Buffer.from(payer.key.sign(Buffer.from(plan.message, "base64"))).toString("base64"),
+  });
+  const execute = (payload: ReturnType<typeof approval>) => request("/v3/intents/execute", payload, payer.token);
+  const expectReviewFailure = async (code: string, status = 400) => {
+    const reply = await prepared();
+    assert.equal(reply.status, status);
+    assert.equal(reply.body.code, code);
+  };
+  await expectReviewFailure("receiving_account_missing");
+  tokenAccount = frozen;
+  await expectReviewFailure("receiving_account_frozen");
+  tokenAccount = classicReceivingAccount(recipient, Keypair.generate().publicKey);
+  await expectReviewFailure("invalid_receiving_account");
+  tokenAccount = { ...active, owner: SystemProgram.programId };
+  await expectReviewFailure("invalid_receiving_account");
+  tokenAccount = active;
+  walletAccount = { owner: SystemProgram.programId, data: Buffer.alloc(1), executable: false, lamports: 1 };
+  await expectReviewFailure("invalid_destination");
+  walletAccount = null;
+  available = false;
+  await expectReviewFailure("receiving_account_unverified", 503);
+  assert.equal((await f.db.pool.query("SELECT id FROM quantum_intents")).rowCount, 0);
+
+  available = true;
+  const review = await prepared();
+  assert.equal(review.status, 200);
+  const payout = approval(review.body);
+  const priorLookups = lookups;
+  const invalid = await execute({ ...payout, signature: Buffer.alloc(2420).toString("base64") });
+  assert.equal(invalid.status, 401);
+  assert.equal(lookups, priorLookups);
+  tokenAccount = null;
+  assert.equal((await execute(payout)).body.code, "receiving_account_missing");
+  tokenAccount = frozen;
+  assert.equal((await execute(payout)).body.code, "receiving_account_frozen");
+  const status = await request("/v3/intents/status", { id: payout.id }, payer.token);
+  assert.equal(status.body.state, "open");
+  assert.equal((await f.db.pool.query("SELECT id FROM payout_jobs")).rowCount, 0);
+  assert.equal((await f.db.pool.query("SELECT id FROM quantum_payouts")).rowCount, 0);
+  assert.deepEqual(await f.service.ledger.balance(payer.policy, mint.toBase58()), { privateAtoms: "1000", reservedAtoms: "0" });
+
+  tokenAccount = active;
+  const queued = await execute(payout);
+  assert.equal(queued.status, 200);
+  assert.equal(queued.body.operation.status, "pending");
+  const afterQueue = lookups;
+  tokenAccount = frozen;
+  assert.deepEqual(await execute(payout), queued);
+  assert.equal(lookups, afterQueue);
+  assert.equal((await f.db.pool.query("SELECT id FROM payout_jobs")).rowCount, 1);
+  assert.deepEqual(await f.service.ledger.balance(payer.policy, mint.toBase58()), { privateAtoms: "900", reservedAtoms: "100" });
+
+  const sol = await prepared(SOL_ASSET);
+  assert.equal(sol.status, 200);
+  assert.equal((await execute(approval(sol.body))).status, 200);
+  assert.equal(lookups, afterQueue);
+  tokenAccount = active;
+  const unused = approval((await prepared()).body);
+  await f.db.pool.query("UPDATE quantum_intents SET expires_at=now()-interval '1 second' WHERE id=$1", [unused.id]);
+  const beforeExpiryRetry = lookups;
+  tokenAccount = null;
+  assert.equal((await execute(unused)).body.code, "expired_intent");
+  assert.equal(lookups, beforeExpiryRetry);
+
+  tokenAccount = active;
+  const interrupted = approval((await prepared()).body);
+  logOutAfterLookup = true;
+  assert.equal((await execute(interrupted)).status, 401);
+  assert.equal((await f.db.pool.query("SELECT id FROM operations WHERE id=$1", [interrupted.id])).rowCount, 0);
+});
+
+test("legacy protected schema supports SOL and applies SPL preflight without an expiry seal", async (t) => {
+  const mint = Keypair.generate().publicKey;
+  const { f, request } = await quantumHttpFixture(t, [
+    { mint: SOL_ASSET, symbol: "SOL", decimals: 9 },
+    { mint: mint.toBase58(), symbol: "FIXTURE", decimals: 6 },
+  ], [1, 2, 3]);
+  const payer = await f.enroll();
+  const recipient = await f.enroll();
+  t.after(() => { payer.key.destroy(); recipient.key.destroy(); });
+  assert.deepEqual((await f.db.pool.query("SELECT version FROM schema_migrations ORDER BY version")).rows,
+    [1, 2, 3].map(version => ({ version })));
+  const config = await request("/v3/config");
+  assert.equal(config.body.paymentStatusVersion, undefined);
+  assert.equal(config.body.paymentHistoryVersion, undefined);
+  await f.credit(payer.policy);
+  const depositId = "fixture:legacy-spl-payout";
+  await f.service.ledger.deposit({
+    id: depositId, owner: payer.policy, recipient: payer.policy, mint: mint.toBase58(), amount: "1000",
+  }, depositId);
+
+  const owner = new PublicKey(recipient.wallet);
+  const active = classicReceivingAccount(owner, mint);
+  let tokenAccount: AccountInfo<Buffer> | null = active;
+  let lookups = 0;
+  f.rail.connection.getMultipleAccountsInfoAndContext = async (keys) => {
+    lookups++;
+    assert.deepEqual(keys, [owner, tokenAddress(owner, mint)]);
+    return { context: { slot: 101 }, value: [null, tokenAccount] };
+  };
+  const prepare = async (action: "send" | "withdraw", asset: string) => {
+    const reply = await request("/v3/intents", {
+      action, asset, recipient: action === "send" ? recipient.policy : recipient.wallet, amountAtoms: "100",
+    }, payer.token);
+    assert.equal(reply.status, 200);
+    return {
+      id: reply.body.id as string,
+      signature: Buffer.from(payer.key.sign(Buffer.from(reply.body.message, "base64"))).toString("base64"),
+    };
+  };
+  const execute = (approval: Awaited<ReturnType<typeof prepare>>) =>
+    request("/v3/intents/execute", approval, payer.token);
+
+  const sent = await execute(await prepare("send", SOL_ASSET));
+  assert.equal(sent.status, 200);
+  assert.equal(sent.body.operation.status, "confirmed");
+  const sol = await execute(await prepare("withdraw", SOL_ASSET));
+  assert.equal(sol.status, 200);
+  assert.equal(sol.body.operation.status, "pending");
+  assert.equal(lookups, 0);
+  assert.deepEqual(await f.service.ledger.balance(payer.policy, SOL_ASSET), { privateAtoms: "800", reservedAtoms: "100" });
+
+  const plan = await prepare("withdraw", mint.toBase58());
+  tokenAccount = null;
+  assert.equal((await execute(plan)).body.code, "receiving_account_missing");
+  assert.deepEqual(await f.service.ledger.balance(payer.policy, mint.toBase58()), { privateAtoms: "1000", reservedAtoms: "0" });
+  tokenAccount = active;
+  const queued = await execute(plan);
+  assert.equal(queued.status, 200);
+  assert.equal(queued.body.operation.status, "pending");
+  assert.equal(lookups, 3);
+  tokenAccount = null;
+  assert.deepEqual(await execute(plan), queued);
+  assert.equal(lookups, 3);
+  assert.deepEqual(await f.service.ledger.balance(payer.policy, mint.toBase58()), { privateAtoms: "900", reservedAtoms: "100" });
+
+  tokenAccount = active;
+  const expired = await prepare("withdraw", mint.toBase58());
+  await f.db.pool.query("UPDATE quantum_intents SET expires_at=now()-interval '1 second' WHERE id=$1", [expired.id]);
+  assert.equal((await execute(expired)).body.code, "expired_intent");
+  assert.equal(lookups, 4);
+  assert.equal((await request("/v3/intents/status", { id: expired.id }, payer.token)).status, 404);
+  assert.equal((await f.db.pool.query("SELECT id FROM payout_jobs")).rowCount, 2);
 });
 
 test("protected send validates recipients before preparing approval and preserves public payout", async (t) => {

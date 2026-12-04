@@ -10,6 +10,8 @@ A protected account holds funds in a separate vault. The owner creates and backs
 
 A protected internal send credits another verified Qubit protected account and stays in the operator-managed journal. A payout to a regular wallet uses a public Solana transaction. The payout identifies the sending protected account, destination wallet and amount, along with the transaction timing. The sending protected account also records its linked Solana wallet publicly. Balances and transfers inside Qubit stay in the Qubit journal.
 
+Protected SPL payouts check the recipient's canonical token account before review and again before reserving funds for a signed approval. A missing, invalid, or frozen token account prevents that attempt from reserving funds. Check the original approval by its ID after an interrupted request. An accepted payout still settles against its finalized receipt.
+
 Recovery authorizes a destination wallet and a replacement key with the existing protected owner key. Recovery advances the policy epoch, which invalidates earlier authorizations. Keep the completed backup with the protected account address and deployment information.
 
 If the service stops recording a recovery after it has finalized, signing in with the replacement key reconciles that exact recovery and releases its sponsorship reservation.
