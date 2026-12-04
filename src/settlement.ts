@@ -26,6 +26,7 @@ export class SettlementWorker {
     readonly signer: MessageSigner,
   ) {}
   async tick(): Promise<boolean> {
+    const lease = randomUUID();
     const job = await this.db.atomic(async (tx) => {
       const r = await tx.query(
         "SELECT p.*,o.mint,o.recipient,o.amount FROM payout_jobs p JOIN operations o USING(id) WHERE p.phase IN ('reserved','prepared','submitted') AND (p.lease_until IS NULL OR p.lease_until<now()) ORDER BY p.updated_at LIMIT 1 FOR UPDATE OF p SKIP LOCKED",
@@ -34,7 +35,7 @@ export class SettlementWorker {
       const j = r.rows[0];
       await tx.query(
         "UPDATE payout_jobs SET lease_owner=$2,lease_until=now()+interval '30 seconds',attempts=attempts+1 WHERE id=$1",
-        [j.id, this.owner],
+        [j.id, lease],
       );
       return j;
     });
@@ -63,7 +64,7 @@ export class SettlementWorker {
           // Rebuild with the SAME payout ID; never invent another withdrawal.
           await this.db.pool.query(
             "UPDATE payout_jobs SET phase='reserved',signed_transaction=null,signature=null,last_valid_height=null WHERE id=$1 AND lease_owner=$2",
-            [job.id, this.owner],
+            [job.id, lease],
           );
           return true;
         }
@@ -79,7 +80,7 @@ export class SettlementWorker {
             "UPDATE payout_jobs SET phase='prepared',signed_transaction=$3,signature=$4,last_valid_height=$5,updated_at=now() WHERE id=$1 AND lease_owner=$2 AND lease_until>now() AND phase='reserved'",
             [
               job.id,
-              this.owner,
+              lease,
               prepared.encoded,
               prepared.signature,
               prepared.lastValidHeight,
@@ -104,30 +105,45 @@ export class SettlementWorker {
         throw new Error("RPC returned a mismatched signature");
       await this.db.pool.query(
         "UPDATE payout_jobs SET phase='submitted',updated_at=now() WHERE id=$1 AND lease_owner=$2",
-        [job.id, this.owner],
+        [job.id, lease],
       );
     } catch (error) {
       // No timeout, RPC failure, or ambiguous send is treated as a refund.
-      const conflict = (error as { code?: string }).code === "receipt_conflict";
-      if (conflict)
-        await this.db.pool.query(
-          "UPDATE payout_jobs SET phase='manual_review' WHERE id=$1",
+      const conflict =
+        (error as { code?: string } | null)?.code === "receipt_conflict";
+      await this.db.atomic(async (tx) => {
+        // Follow the ledger's lock order. Another worker may have reconciled
+        // the payout while this RPC was outstanding.
+        const operation = await tx.query(
+          "SELECT state FROM operations WHERE id=$1 FOR UPDATE",
           [job.id],
         );
-      await this.db.pool.query(
-        "UPDATE operations SET reason=$2,state=$3,updated_at=now() WHERE id=$1",
-        [
-          job.id,
-          conflict
-            ? "Settlement receipt conflict. Operator review is required."
-            : "Payout confirmation is temporarily unavailable. Funds remain reserved while it is checked.",
-          conflict ? "manual_review" : "pending",
-        ],
-      );
+        if (operation.rows[0]?.state !== "pending") return;
+        const jobLease = await tx.query(
+          "SELECT id FROM payout_jobs WHERE id=$1 AND lease_owner=$2 AND lease_until>clock_timestamp() AND phase IN ('reserved','prepared','submitted') FOR UPDATE",
+          [job.id, lease],
+        );
+        if (!jobLease.rowCount) return;
+        if (conflict)
+          await tx.query(
+            "UPDATE payout_jobs SET phase='manual_review' WHERE id=$1",
+            [job.id],
+          );
+        await tx.query(
+          "UPDATE operations SET reason=$2,state=$3,updated_at=now() WHERE id=$1",
+          [
+            job.id,
+            conflict
+              ? "Settlement receipt conflict. Operator review is required."
+              : "Payout confirmation is temporarily unavailable. Funds remain reserved while it is checked.",
+            conflict ? "manual_review" : "pending",
+          ],
+        );
+      });
     } finally {
       await this.db.pool.query(
         "UPDATE payout_jobs SET lease_owner=null,lease_until=null WHERE id=$1 AND lease_owner=$2",
-        [job.id, this.owner],
+        [job.id, lease],
       );
     }
     return true;
