@@ -14,7 +14,7 @@ import {
   ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction,
   type GetMultipleAccountsConfig, type GetVersionedTransactionConfig, type TransactionResponse,
 } from "@solana/web3.js";
-import { Database } from "../src/database.js";
+import { Database, type Tx } from "../src/database.js";
 import { Ledger } from "../src/ledger.js";
 import { RecoveryKey, keyFingerprint, verifyQuantum } from "../src/quantum/crypto.js";
 import {
@@ -44,6 +44,7 @@ import {
   checkSourceMigrationReceivingReadiness,
   pinSourceMigrationRehearsal,
   prepareReviewedMigrationAdmission,
+  recordSourceMigrationSigningAdmission,
   readSettledSourceMigration,
   recordSourceMigrationSubmission,
   reserveSourceMigration,
@@ -52,6 +53,7 @@ import {
   SOURCE_MIGRATION_CORROBORATION_VERSIONS,
   SOURCE_MIGRATION_FENCED_WRITER_VERSIONS,
   SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS,
+  SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS,
   type SourceMigrationHold,
 } from "../src/quantum/source-migration-rehearsal.js";
 import {
@@ -91,6 +93,43 @@ const recoveryCli = fileURLToPath(new URL("../src/quantum/resume-migration-cli.j
 const successorCli = fileURLToPath(new URL("../src/quantum/resume-successor-cli.js", import.meta.url));
 
 type RecordedTransaction = TransactionResponse & { version: "legacy" };
+
+async function expectMigrationCommitFault(
+  db: Database,
+  fault: "aborted" | "lost",
+  operation: () => Promise<unknown>,
+) {
+  const atomic = db.atomic.bind(db);
+  const lost = new Error("fixture lost the migration commit response");
+  let observedCommand: string | undefined;
+  db.atomic = (work, options) => {
+    if (!options?.requireCommitAcknowledgement) return atomic(work, options);
+    let restore: (() => void) | undefined;
+    return atomic(async (tx) => {
+      const result = await work(tx);
+      if (fault === "aborted") await assert.rejects(tx.query("SELECT 1 / 0"), { code: "22012" });
+      const query = tx.query;
+      restore = () => { tx.query = query; };
+      tx.query = function (this: Tx, ...args: unknown[]) {
+        const reply = Reflect.apply(query, this, args);
+        if (args[0] !== "COMMIT") return reply;
+        return Promise.resolve(reply).then((value: { command: string }) => {
+          observedCommand = value.command;
+          if (fault === "lost") throw lost;
+          return value;
+        });
+      } as typeof tx.query;
+      return result;
+    }, options).finally(() => restore?.());
+  };
+  try {
+    await assert.rejects(operation, fault === "aborted"
+      ? /database did not acknowledge the transaction commit/i : lost);
+    assert.equal(observedCommand, fault === "aborted" ? "ROLLBACK" : "COMMIT");
+  } finally {
+    db.atomic = atomic;
+  }
+}
 
 async function serveMigrationEvidence(
   t: TestContext,
@@ -303,8 +342,12 @@ const rehearsals = [
     title: "a compiled migration and payout use one credit authorization across fenced PostgreSQL writers",
     handoff: true, pinnedReceiver: true, fencedWriter: true,
   },
+  {
+    title: "a compiled migration journals the exact signed relay before releasing the operator proof",
+    handoff: true, pinnedReceiver: true, fencedWriter: true, signingAdmission: true,
+  },
 ];
-for (const { title, handoff, pinnedReceiver, fencedWriter = false } of rehearsals) test(
+for (const { title, handoff, pinnedReceiver, fencedWriter = false, signingAdmission = false } of rehearsals) test(
   title,
   {
     timeout: 180_000,
@@ -315,6 +358,7 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false } of rehearsal
   async (t) => {
     const receivingDatabase = fencedWriter ? checkedSuccessorDatabase() : DATABASE;
     const receiverFlags = fencedWriter ? ["--fenced-receiver"] : pinnedReceiver ? ["--pinned-receiver"] : [];
+    if (signingAdmission) receiverFlags.push("--confirmed-rollback", "--signing-admission");
     const f = await quantumFixture();
     const {
       successor, policy, keyRecord, operatorRecord, user, operator, sign, programDataAddress, target, review, deployment, elf,
@@ -339,7 +383,8 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false } of rehearsal
       nextKeyHash: migrationTargetHash(target), expiresAt: f.expiry(),
     };
     const suffix = randomBytes(6).toString("hex");
-    const sourceVersions = fencedWriter ? SOURCE_MIGRATION_FENCED_WRITER_VERSIONS
+    const sourceVersions = signingAdmission ? SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS
+      : fencedWriter ? SOURCE_MIGRATION_FENCED_WRITER_VERSIONS
       : pinnedReceiver ? SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS
       : handoff ? SOURCE_MIGRATION_CORROBORATION_VERSIONS : [1, 2, 6, 7, 8, 9];
     const successorVersions = fencedWriter ? SUCCESSOR_FENCED_WRITER_VERSIONS
@@ -454,9 +499,12 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false } of rehearsal
       assert.equal((await prepareAdmission(receivingWriterDb)).reference, admission.reference);
       assert.deepEqual(admission.message, quantumMessage(deployment.sourceProgramId, deployment.sourceConfigId, f.domain, command));
     }
-    const operatorSignature = admission ? f.operator.sign(admission.message) : f.sign(f.operator, command);
-    if (admission) assert.ok(verifyQuantum(f.operator.publicKey, admission.message, operatorSignature));
-    const operatorProof = await f.vault.proof(f.operatorRecord, command, operatorSignature);
+    async function publishOperatorProof(vault = f.vault, message = admission?.message) {
+      const signature = message ? f.operator.sign(message) : f.sign(f.operator, command);
+      if (message) assert.ok(verifyQuantum(f.operator.publicKey, message, signature));
+      return vault.proof(f.operatorRecord, command, signature);
+    }
+    const operatorProof = signingAdmission ? new PublicKey(admission!.operatorProof) : await publishOperatorProof();
     const instruction = migrationInstruction(f.vault, command, ownerProof, operatorProof, target);
     if (admission) {
       assert.equal(migrationInstructionCommitment(instruction), admission.instructionHash);
@@ -535,16 +583,67 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false } of rehearsal
           assert.equal(placeholder.lamports, prefundLamports);
           f.bank.expireBlockhash();
           const block = await f.bank.getLatestBlockhash();
-          const signAttempt = (microLamports: number) => {
+          const signAttempt = (microLamports: number, reviewedInstruction = migrationInstructions[1]!) => {
             const tx = new Transaction({
               feePayer: f.payer.publicKey, recentBlockhash: block.blockhash,
-            }).add(ComputeBudgetProgram.setComputeUnitPrice({ microLamports }), ...migrationInstructions);
+            }).add(ComputeBudgetProgram.setComputeUnitPrice({ microLamports }), migrationInstructions[0]!, reviewedInstruction);
             tx.sign(f.payer);
             return { raw: tx.serialize(), signature: encode58(tx.signature!) };
           };
           const abandoned = signAttempt(1);
           const broadcast = signAttempt(2);
           assert.notEqual(abandoned.signature, broadcast.signature);
+          const stage = (bytes: Uint8Array) =>
+            recordSourceMigrationSubmission(sourceDb, deployment, f.bank, command, target, bytes, receivingWriterDb);
+          const broadcastStaged = async () => (await sourceDb.pool.query(
+            "SELECT 1 FROM source_migration_submission_attempts WHERE receipt_address=$1 AND signature=$2",
+            [hold.receiptAddress, broadcast.signature],
+          )).rowCount === 1;
+          if (signingAdmission && receivingWriterDb && otherSuccessorDb) {
+            const journal = (bytes: Uint8Array, receiver = receivingWriterDb, review = signingReview) =>
+              recordSourceMigrationSigningAdmission(sourceDb, receiver, deployment, f.bank, command, target, review, bytes);
+            assert.equal(await f.connection.getAccountInfo(operatorProof, "finalized"), null);
+            await assert.rejects(stage(broadcast.raw), /exact durable signing admission/i);
+            await assert.rejects(journal(broadcast.raw, otherSuccessorDb), /different receiving/i);
+            const stale = { ...signingReview, minContextSlot: Number(f.bank.svm.getClock().slot) + 1 };
+            await assert.rejects(journal(broadcast.raw, receivingWriterDb, stale), /observation is.*stale/i);
+            const changed = migrationInstruction(f.vault, command, ownerProof, operatorProof, target);
+            changed.data[0]! ^= 1;
+            await assert.rejects(journal(signAttempt(2, changed).raw), /signed migration instruction differs/i);
+            assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_signing_admissions")).rowCount, 0);
+
+            await expectMigrationCommitFault(sourceDb, "aborted", () => journal(broadcast.raw));
+            assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_signing_admissions")).rowCount, 0);
+            await expectMigrationCommitFault(sourceDb, "lost", () => journal(broadcast.raw));
+            assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_signing_admissions")).rowCount, 1);
+            assert.equal(await f.connection.getAccountInfo(operatorProof, "finalized"), null);
+
+            const recorded = await journal(broadcast.raw);
+            assert.equal(recorded.signature, broadcast.signature);
+            assert.equal(recorded.receiptAddress, hold.receiptAddress);
+            assert.equal(recorded.wireHash, hash(broadcast.raw).toString("hex"));
+            assert.deepEqual(recorded.message, admission?.message);
+            assert.equal(recorded.operatorProof, operatorProof.toBase58());
+            assert.deepEqual(await journal(broadcast.raw), recorded);
+            await assert.rejects(stage(broadcast.raw), /finalized migration proof/i);
+            await assert.rejects(stage(abandoned.raw), /exact durable signing admission/i);
+            await journal(abandoned.raw);
+            assert.equal((await sourceDb.pool.query("SELECT 1 FROM source_migration_signing_admissions")).rowCount, 2);
+
+            // Keep the already signed migration blockhash usable during the separate proof uploads.
+            const publishingVault = new QuantumVault(
+              f.connection, deployment.sourceProgramId, deployment.sourceConfigId, f.payer.publicKey.toBase58(),
+              async (instructions, extra = []) => {
+                const tx = new Transaction({ feePayer: f.payer.publicKey, recentBlockhash: block.blockhash }).add(...instructions);
+                tx.sign(f.payer, ...extra);
+                return f.bank.sendRawTransaction(tx.serialize());
+              },
+            );
+            assert.ok((await publishOperatorProof(publishingVault, recorded.message)).equals(operatorProof));
+            await assert.rejects(stage(signAttempt(3).raw), /exact durable signing admission/i);
+            await expectMigrationCommitFault(sourceDb, "aborted", () => stage(broadcast.raw));
+            assert.equal(await broadcastStaged(), false);
+          }
           const stagedDuringRead = await resumeSourceMigration(sourceDb, {
             ...sourceRpc,
             async getMultipleAccountsInfoAndContext(keys: PublicKey[]) {
@@ -560,6 +659,12 @@ for (const { title, handoff, pinnedReceiver, fencedWriter = false } of rehearsal
           }, hold.receiptAddress, 0, witnessRpc);
           assert.ok(stagedDuringRead?.state === "reserved");
           assert.equal(stagedDuringRead.reason, "awaiting_finality");
+          if (signingAdmission) {
+            await expectMigrationCommitFault(sourceDb, "lost", () => stage(broadcast.raw));
+            assert.equal(await broadcastStaged(), true);
+            await expectMigrationCommitFault(sourceDb, "aborted", () => stage(broadcast.raw));
+            assert.equal(await broadcastStaged(), true);
+          }
           for (const attempt of [abandoned, broadcast, abandoned]) {
             assert.equal(
               await recordSourceMigrationSubmission(

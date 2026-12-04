@@ -209,6 +209,12 @@ The immutable receipt permit stays on the authoritative source. Before the recei
 
 A disconnected connection, an unacknowledged rollback, a commit error, or a crash before the rollback record commits can leave the attempt unresolved. If the source committed the rollback record before losing its reply, the next request can use that durable record. Resume unknown attempts by checking the exact existing credit and keep the original receiver and authoritative source journal for investigation. Use these tools only on the isolated rehearsal ledgers.
 
+### Journal the signed relay before publishing the operator proof
+
+Source version 24 adds the durable signing admission. Resolve open holds before upgrading a version 22 rehearsal. Pair `SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS` with the same version 20 receiving ledger and add `--signing-admission` to both recovery commands alongside the two fenced-source flags.
+
+After the owner proof finalizes, prepare the reviewed instruction and sign the relay transaction with the intended Solana payer. Call `recordSourceMigrationSigningAdmission` with the exact bytes before publishing the operator proof. It rechecks the pending hold, owner authorization, and receiving writer. The source synchronously commits the wire hash, signature, signing reference, and its reviewed context, then returns the approved operator message. This rehearsal accepts static transaction accounts. Once the operator proof finalizes, `recordSourceMigrationSubmission` verifies both proofs and requires that durable admission for the exact wire. A re-signed transaction must obtain its own admission. The on-chain proof and payer rules still govern relay, so a finalized transaction outside the recorded attempt set requires reconciliation.
+
 ## Rehearse a withdrawal from a compatible successor
 
 The [compatible successor fixture](../tests/quantum-compatible-successor.test.ts) uses two independently built vaults in the same LiteSVM bank and two isolated PostgreSQL ledgers. It initializes the successor, enrolls fresh keys, reserves the source amount, and migrates under the reviewed successor commitment. The source records version 9 transaction evidence even when a later transfer changes the successor pool. Both ledgers reconcile against the actual migration receipt. The successor credits the receipt once and requires its own owner and operator proofs for the payout.
