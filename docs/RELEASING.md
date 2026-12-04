@@ -55,6 +55,10 @@ Use `--artifact /path/to/reviewed.so` in place of `--from-chain` to compare a lo
 
 ## Roll out the protected runtime
 
+Run the candidate with `node build/src/quantum/cli.js --preflight` before stopping the active worker. It uses finalized RPC reads to verify the configured vault and fee budget, and authenticates a public descriptor from the separate signer. On mainnet, both providers must agree with the reviewed release, and the signer key and scope must match that release and the configured assets. Check database access, the payer and the HTTP listener separately during staging.
+
+For a fresh installation, run `node build/src/quantum/cli.js --migrate` with the reviewed chain settings and the isolated database connection before starting the signer. This prepares the tables the signer needs to authorize withdrawals. Then start the signer and run preflight. Normal startup checks the chain and signer before applying migrations and registering assets.
+
 For the protected payout worker upgrade that separates account and payout locks, drain and stop the old worker before starting the replacement. The two versions use different advisory lock keys. The replacement resumes from durable payout reservations and finalized receipts.
 
 The protected runtime polls deposits and payouts independently. It bounds individual RPC requests, stops both pollers on shutdown, and waits for active work and HTTP requests before closing the database. A submission whose outcome is still unknown stays reserved for receipt reconciliation after restart.
