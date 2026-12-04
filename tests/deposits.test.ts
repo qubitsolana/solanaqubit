@@ -66,6 +66,42 @@ test("failed and expired public deposits show a reason without creating private 
   });
 });
 
+test("activity reads the deposit before or after credit without losing the row", async (t) => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const owner = f.alice.publicKey.toBase58();
+  const receipt = "activity-snapshot-receipt";
+  const signature = "activity-snapshot-signature";
+  const command = {
+    id: `deposit:${receipt}`, owner, recipient: owner, mint: f.mint, amount: "10",
+  };
+  await f.db.pool.query(
+    "INSERT INTO pending_deposits(receipt,owner,mint,amount,signature) VALUES($1,$2,$3,$4,$5)",
+    [receipt, owner, f.mint, command.amount, signature],
+  );
+  const originalQuery = f.db.pool.query;
+  let creditCommitted = false;
+  const activityRead = t.mock.method(f.db.pool, "query", async (...args: unknown[]) => {
+    const result = await Reflect.apply(originalQuery, f.db.pool, args);
+    if (!creditCommitted) {
+      creditCommitted = true;
+      await f.ledger.deposit(command, receipt);
+    }
+    return result;
+  });
+
+  const submitted = await f.ledger.operations(owner);
+  activityRead.mock.restore();
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0]?.signature, signature);
+  assert.equal(submitted[0]?.status, "submitted");
+  const credited = await f.ledger.operations(owner);
+  assert.equal(credited.length, 1);
+  assert.equal(credited[0]?.id, submitted[0]?.id);
+  assert.equal(credited[0]?.signature, signature);
+  assert.equal(credited[0]?.status, "credited");
+});
+
 test("a landed deposit is credited from a post-expiry receipt, even when the status cache is empty", async (t) => {
   const f = await fixture();
   t.after(() => f.close());
