@@ -7,10 +7,16 @@ import {
   legacyDepositCutoverApprovalMessage,
   verifyLegacyDepositCutover,
 } from "./legacy-deposit-cutover.js";
+import {
+  type LegacyWithdrawalCutoverEvidence,
+  type LegacyWithdrawalCutoverReview,
+  legacyWithdrawalCutoverApprovalMessage,
+  verifyLegacyWithdrawalCutover,
+} from "./legacy-withdrawal-cutover.js";
 
 const usage =
-  "Usage: node build/src/check-legacy-deposit-cutover.js --review FILE --evidence FILE [--snapshot FILE]\n" +
-  "Check two finalized escrow archives against the reviewed cutoff and private mint transactions.";
+  "Usage: node build/src/check-legacy-deposit-cutover.js --review FILE --evidence FILE [--withdrawals] [--snapshot FILE]\n" +
+  "Check legacy deposit evidence, or verify both deposits and terminal withdrawals with --withdrawals.";
 
 async function readJson<T>(path: string): Promise<T> {
   try {
@@ -27,6 +33,7 @@ async function main() {
       review: { type: "string" },
       evidence: { type: "string" },
       snapshot: { type: "string" },
+      withdrawals: { type: "boolean" },
     },
     tokens: true,
   });
@@ -37,14 +44,17 @@ async function main() {
   const names = tokens.filter((token) => token.kind === "option").map(({ name }) => name);
   if (!values.review || !values.evidence || new Set(names).size !== names.length)
     throw new Error(usage);
-  const [review, evidence] = await Promise.all([
-    readJson<LegacyDepositCutoverReview>(values.review),
-    readJson<LegacyDepositCutoverEvidence>(values.evidence),
+  const [review, evidence, snapshot] = await Promise.all([
+    readJson<unknown>(values.review),
+    readJson<unknown>(values.evidence),
+    values.snapshot ? readJson<Snapshot>(values.snapshot) : undefined,
   ]);
-  const result = verifyLegacyDepositCutover(review, evidence);
-  const approvalMessage = values.snapshot
-    ? legacyDepositCutoverApprovalMessage(result, await readJson<Snapshot>(values.snapshot))
-    : undefined;
+  const result = values.withdrawals
+    ? verifyLegacyWithdrawalCutover(review as LegacyWithdrawalCutoverReview, evidence as LegacyWithdrawalCutoverEvidence)
+    : verifyLegacyDepositCutover(review as LegacyDepositCutoverReview, evidence as LegacyDepositCutoverEvidence);
+  const approvalMessage = snapshot && (result.format === "qubit-legacy-payment-cutoff-v1"
+    ? legacyWithdrawalCutoverApprovalMessage(result, snapshot)
+    : legacyDepositCutoverApprovalMessage(result, snapshot));
   console.log(JSON.stringify({ ...result, approvalMessage }));
 }
 

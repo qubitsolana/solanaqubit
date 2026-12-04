@@ -2,6 +2,15 @@ import { createHash } from "node:crypto";
 import { PublicKey } from "@solana/web3.js";
 import { type Snapshot, snapshotMessage } from "./migration.js";
 import {
+  type LegacyMintGateReview,
+  type LegacyMintGateWitness,
+  address,
+  byPosition,
+  checkMintGate,
+  position,
+  validSlot,
+} from "./legacy-mint-gate.js";
+import {
   type LegacyArchiveWitness,
   type LegacyBlockAnchor,
   verifyLegacyCutoverArchive,
@@ -18,16 +27,7 @@ import {
   readLegacyEscrowEvents,
 } from "./legacy-escrow-events.js";
 
-type EventPosition = Pick<LegacyEscrowEvent,
-  "slot" | "transactionIndex" | "instructionIndex" | "innerIndex" | "signature"
->;
-
-type MintReview = LegacyDepositCreditExpectation & {
-  mint: string;
-  escrowTokenProgram: string;
-  escrowDecimals: number;
-  pause: EventPosition;
-};
+type MintReview = LegacyDepositCreditExpectation & LegacyMintGateReview;
 
 export type LegacyDepositCutoverReview = {
   escrow: Omit<LegacyEscrowScope, "mint"> & { releaseSha256: string };
@@ -36,88 +36,19 @@ export type LegacyDepositCutoverReview = {
   mints: MintReview[];
 };
 
-type GateWitness = {
-  provider: string;
-  mint: string;
-  slot: number;
-  owner: string;
-  address: string;
-  data: string;
-};
-
 export type LegacyDepositCutoverEvidence = {
   archives: readonly [LegacyArchiveWitness, LegacyArchiveWitness];
-  gates: GateWitness[];
+  gates: LegacyMintGateWitness[];
   escrowCommittedSlot: number;
   channel: LegacyDepositCutoverReview["channel"] & { credits: LegacyCreditEvidence[] };
 };
 
 const sha256 = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const ordered = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
-const validSlot = (value: number) => Number.isSafeInteger(value) && value >= 0;
-const position = ({ slot, transactionIndex, instructionIndex, innerIndex, signature }: EventPosition) =>
-  [slot, transactionIndex, instructionIndex, innerIndex, signature] as const;
-const byPosition = (a: EventPosition, b: EventPosition) =>
-  a.slot - b.slot ||
-  a.transactionIndex - b.transactionIndex ||
-  a.instructionIndex - b.instructionIndex ||
-  (a.innerIndex ?? -1) - (b.innerIndex ?? -1);
-
-function address(value: string): PublicKey {
-  const key = new PublicKey(value);
-  if (key.toBase58() !== value) throw new Error("Expected a canonical Solana address.");
-  return key;
-}
-
 function eventRecord(event: LegacyEscrowEvent) {
   return event.kind === "deposit"
     ? ["deposit", ...position(event), event.user, event.recipient, event.amount] as const
     : ["gate", ...position(event), event.depositsBlocked, event.withdrawalsBlocked] as const;
-}
-
-function checkMintGate(
-  mint: MintReview,
-  review: LegacyDepositCutoverReview,
-  evidence: LegacyDepositCutoverEvidence,
-  events: LegacyEscrowEvent[],
-  archivedSlots: ReadonlySet<number>,
-) {
-  const [pda, bump] = PublicKey.findProgramAddressSync([
-    Buffer.from("allowed_mint"),
-    address(review.escrow.instance).toBuffer(),
-    address(mint.mint).toBuffer(),
-  ], address(review.escrow.programId));
-  const tokenProgram = address(mint.escrowTokenProgram).toBuffer();
-  const observations = evidence.gates.filter((item) => item.mint === mint.mint);
-  if (observations.length !== review.archive.providers.length)
-    throw new Error("Each reviewed mint needs one gate read from each archive provider.");
-  let gateData: string | undefined;
-  return review.archive.providers.map((provider) => {
-    const matches = observations.filter((item) => item.provider === provider);
-    const gate = matches[0];
-    if (
-      matches.length !== 1 || !gate ||
-      !validSlot(gate.slot) || gate.slot < mint.pause.slot || !archivedSlots.has(gate.slot) ||
-      gate.address !== pda.toBase58() || gate.owner !== review.escrow.programId ||
-      typeof gate.data !== "string"
-    )
-      throw new Error("A finalized mint gate read is missing, stale, or misbound.");
-    const gateAtSlot = events.findLast((event) => event.kind === "gate" && event.slot <= gate.slot);
-    const data = Buffer.from(gate.data, "base64");
-    if (
-      gateAtSlot?.kind !== "gate" || !gateAtSlot.depositsBlocked ||
-      data.length !== 54 || data.toString("base64") !== gate.data ||
-      data[0] !== 2 || data[1] !== bump || data[2] !== 1 ||
-      data[3] !== Number(gateAtSlot.withdrawalsBlocked) || data[4] !== mint.escrowDecimals ||
-      !data.subarray(5, 37).equals(tokenProgram)
-    )
-      throw new Error("The pinned mint account does not match its archived deposit pause.");
-    const digest = sha256(data);
-    if (gateData !== undefined && gateData !== digest)
-      throw new Error("The archive providers disagree on the paused mint account.");
-    gateData = digest;
-    return [provider, gate.slot, digest] as const;
-  });
 }
 
 export function verifyLegacyDepositCutover(
@@ -209,7 +140,7 @@ export function verifyLegacyDepositCutover(
       escrowMint: [mint.escrowTokenProgram, mint.escrowDecimals],
       recipientMint: [mint.channelMint, mint.mintAuthority, mint.tokenProgram],
       pause: position(mint.pause),
-      gates: checkMintGate(mint, review, evidence, events, archivedSlots),
+      gates: checkMintGate(mint, review.escrow, review.archive.providers, evidence.gates, events, archivedSlots, false),
       events: events.map(eventRecord),
       credits: matchedCredits,
     };

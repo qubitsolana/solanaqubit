@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { ComputeBudgetProgram, Keypair, PublicKey, SystemProgram } from "@solana/web3.js";
 import {
   legacyDepositEventId,
+  readLegacyMintSourceEvent,
   verifyLegacyDepositCredit,
+  verifyLegacyWithdrawalRemint,
 } from "../src/legacy-deposit-credit.js";
 import { ASSOCIATED_PROGRAM, encode58, tokenAddress, TOKEN_PROGRAM } from "../src/vault.js";
 
@@ -177,4 +179,105 @@ test("credit rejects mismatched destination, authority, token program, mint and 
     () => verifyLegacyDepositCredit(f.deposit, f.evidence, { ...f.expected, mintAuthority: f.other }),
     /MintTo differs/,
   );
+});
+
+function remintFixture(tokenProgram = token2022, loadedDestination = false) {
+  const f = fixture(tokenProgram, loadedDestination);
+  const withdrawal = { ...f.deposit, initiator: f.deposit.recipient, recipient: f.other };
+  const remintMarker = `private_channel:remint:${legacyDepositEventId(withdrawal)}`;
+  f.memo.data = encode58(Buffer.from(remintMarker));
+  return { ...f, withdrawal, remintMarker };
+}
+
+test("a withdrawal remint uses the real source memo and credits the burn initiator", () => {
+  for (const tokenProgram of [TOKEN_PROGRAM.toBase58(), token2022]) {
+    for (const loadedDestination of [false, true]) {
+      const f = remintFixture(tokenProgram, loadedDestination);
+      assert.notEqual(f.withdrawal.initiator, f.withdrawal.recipient);
+      assert.equal(
+        verifyLegacyWithdrawalRemint(f.withdrawal, f.evidence, f.expected),
+        f.privateSignature,
+      );
+      const recorded = readLegacyMintSourceEvent(f.result);
+      assert.equal(recorded?.kind, "remint");
+      assert.equal(recorded?.sourceEventId, f.evidence.sourceEventId);
+      assert.throws(() => verifyLegacyDepositCredit(f.deposit, f.evidence, f.expected), /exactly one top-level memo/);
+    }
+  }
+
+  const f = remintFixture();
+  const verify = () => verifyLegacyWithdrawalRemint(f.withdrawal, f.evidence, f.expected);
+  const destinationIndex = f.mintTo.accounts[1]!;
+  const initiatorAta = f.result.transaction.message.accountKeys[destinationIndex]!;
+  f.result.transaction.message.accountKeys[destinationIndex] = tokenAddress(
+    new PublicKey(f.withdrawal.recipient),
+    new PublicKey(f.expected.channelMint),
+    new PublicKey(f.expected.tokenProgram),
+  ).toBase58();
+  assert.throws(verify, /MintTo differs/);
+  f.result.transaction.message.accountKeys[destinationIndex] = initiatorAta;
+  assert.throws(
+    () => verifyLegacyWithdrawalRemint({ ...f.withdrawal, amount: "156" }, f.evidence, f.expected),
+    /MintTo differs/,
+  );
+  assert.throws(
+    () => verifyLegacyWithdrawalRemint({ ...f.withdrawal, innerIndex: null }, f.evidence, f.expected),
+    /different source event/,
+  );
+  f.mintTo.accounts[2] = 4;
+  assert.throws(verify, /MintTo differs/);
+});
+
+test("remint verification accepts the initiator ATA helper without recorded CPI", () => {
+  const f = remintFixture();
+  const { message } = f.result.transaction;
+  const ataProgramIndex = message.accountKeys.push(ASSOCIATED_PROGRAM.toBase58()) - 1;
+  const systemIndex = message.accountKeys.push(SystemProgram.programId.toBase58()) - 1;
+  const initiatorIndex = message.accountKeys.push(f.withdrawal.initiator) - 1;
+  const ata = {
+    programIdIndex: ataProgramIndex,
+    accounts: [0, 5, initiatorIndex, 1, systemIndex, 2],
+    data: encode58(Uint8Array.of(1)),
+  };
+  message.instructions.unshift(ata);
+  const evidence = {
+    ...f.evidence, transaction: { ...f.result, meta: { ...f.meta, innerInstructions: null } },
+  };
+  const verify = () => verifyLegacyWithdrawalRemint(f.withdrawal, evidence, f.expected);
+  assert.equal(verify(), f.privateSignature);
+  ata.accounts[2] = 4;
+  assert.throws(verify, /unreviewed remint instruction/);
+  ata.accounts[2] = initiatorIndex;
+  message.instructions.push({ programIdIndex: 4, accounts: [0], data: "2" });
+  assert.throws(verify, /unreviewed remint instruction/);
+});
+
+test("the private archive scan ignores failed and unrelated records and rejects malformed remints", () => {
+  const ordinary = fixture();
+  assert.equal(readLegacyMintSourceEvent(ordinary.result)?.kind, "deposit");
+  ordinary.memo.data = encode58(Buffer.from("Unrelated memo ".repeat(25)));
+  assert.equal(readLegacyMintSourceEvent(ordinary.result), undefined);
+  const f = remintFixture();
+  const read = () => readLegacyMintSourceEvent(f.result);
+  f.meta.err = { InstructionError: [1, "InvalidInstructionData"] };
+  assert.equal(read(), undefined);
+  f.meta.err = undefined;
+  assert.throws(read, /no final result/);
+  f.meta.err = null;
+
+  const { instructions } = f.result.transaction.message;
+  instructions.push({ ...f.memo, data: encode58(Buffer.from(f.marker)) });
+  assert.throws(read, /Ambiguous deposit or remint markers/);
+  instructions.pop();
+  f.memo.data = encode58(Buffer.from("private_channel:remint:0"));
+  assert.throws(read, /canonical top-level remint marker/);
+  f.memo.data = encode58(Buffer.from(f.remintMarker));
+  instructions.pop();
+  assert.throws(read, /exactly one top-level MintTo/);
+  instructions.push(f.mintTo);
+  f.meta.innerInstructions.push({ index: 1, instructions: [f.mintTo] });
+  assert.throws(read, /exactly one top-level MintTo/);
+  f.meta.innerInstructions.pop();
+  f.mintTo.accounts[2] = 4;
+  assert.throws(read, /does not contain an authorized MintTo/);
 });
