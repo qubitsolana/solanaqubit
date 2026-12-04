@@ -10,6 +10,8 @@ A protected account holds funds in a separate vault. The owner creates and backs
 
 A protected internal send credits another verified Qubit protected account and stays in the operator-managed journal. A payout to a regular wallet uses a public Solana transaction. The payout identifies the sending protected account, destination wallet and amount, along with the transaction timing. The sending protected account also records its linked Solana wallet publicly. Balances and transfers inside Qubit stay in the Qubit journal.
 
+Protected SPL payouts check the recipient's canonical token account before review and again before reserving funds for a signed approval. A missing, invalid, or frozen token account prevents that attempt from reserving funds. Check the original approval by its ID after an interrupted request. An accepted payout still settles against its finalized receipt.
+
 Recovery authorizes a destination wallet and a replacement key with the existing protected owner key. Recovery advances the policy epoch, which invalidates earlier authorizations. Keep the completed backup with the protected account address and deployment information.
 
 If the service stops recording a recovery after it has finalized, signing in with the replacement key reconciles that exact recovery and releases its sponsorship reservation.
@@ -18,6 +20,8 @@ Authorizing a subsequent recovery also reconciles its finalized predecessor befo
 The service checks the stored epoch, linked wallet, key record, and active session in the same database transaction that reads protected activity or records a protected payment. Once the service records a finalized recovery, an earlier session cannot read the protected account, prepare a payment, or commit one. The on-chain vault checks the current epoch again when releasing a withdrawal.
 
 Recovery can proceed while a payout worker waits for a signer or Solana. The worker checks the finalized policy again before staging proofs and before submitting the payout. If recovery advanced the epoch, the worker checks for a receipt at or after that finalized slot. A matching receipt settles the withdrawal. Verified absence releases the reservation back to the protected balance.
+
+For a queued protected SPL payout, the worker verifies the receiving account against finalized state at or after its authorization check. It checks before asking the operator to sign, before staging proofs, and before relaying. A receiving-account problem leaves the same payout pending with its reservation and a specific reason. A finalized transfer receipt can still settle it. Expiry or recovery follows the existing receipt and reservation rules.
 
 Protected accounts are opt-in. A separate deposit funds the new balance. The application can continue to offer ordinary wallet-based payments alongside protected accounts.
 

@@ -11,13 +11,120 @@ import { QuantumWorker } from "../src/quantum/worker.js";
 import { QuantumVault } from "../src/quantum/vault.js";
 import { loadCommand, storeCommand } from "../src/quantum/service.js";
 import { quantumMessage } from "../src/quantum/messages.js";
-import { encode58 } from "../src/vault.js";
+import { encode58, tokenAddress, TOKEN_PROGRAM } from "../src/vault.js";
 
 function gate() {
   let open!: () => void;
   const promise = new Promise<void>((resolve) => { open = resolve; });
   return { promise, open };
 }
+
+test("queued protected SPL payouts recheck the finalized token account before each release step", async (t) => {
+  const cases = [
+    { step: "before signer", observation: "missing", signs: 0, proofs: 0, reason: /needs a Solana token account/ },
+    { step: "after signer", observation: "frozen", signs: 1, proofs: 0, reason: /token account is frozen/ },
+    { step: "after proofs", observation: "missing", signs: 1, proofs: 2, reason: /needs a Solana token account/ },
+    { step: "stale bank", observation: "stale", signs: 0, proofs: 0, reason: /could not verify/ },
+  ] as const;
+  for (const example of cases) await t.test(example.step, async (subtest) => {
+    const mint = Keypair.generate().publicKey;
+    const f = await serviceFixture(undefined, [{ mint: mint.toBase58(), symbol: "TEST", decimals: 6 }]);
+    subtest.after(() => f.close());
+    const account = await f.enroll(), recipient = Keypair.generate().publicKey;
+    subtest.after(() => account.key.destroy());
+    const fundingReceipt = Keypair.generate().publicKey.toBase58();
+    f.receipts.set(fundingReceipt, {
+      policy: account.policy, asset: mint.toBase58(), amount: "1000", direction: 0,
+      wallet: account.wallet, nonce: Buffer.alloc(32, 1),
+    });
+    await f.service.observeDeposit(fundingReceipt, account.policy);
+    let observation: "available" | "missing" | "frozen" | "stale" = "available";
+    const accountReads: (number | undefined)[] = [];
+    f.rail.connection.getMultipleAccountsInfoAndContext = async (keys, config) => {
+      assert.deepEqual(keys, [recipient, tokenAddress(recipient, mint)]);
+      assert.notEqual(typeof config, "string");
+      const opts = typeof config === "string" ? undefined : config;
+      assert.equal(opts?.commitment, "finalized");
+      accountReads.push(opts?.minContextSlot);
+      const bank = opts?.minContextSlot ?? 100;
+      const data = Buffer.alloc(165);
+      mint.toBuffer().copy(data);
+      recipient.toBuffer().copy(data, 32);
+      data[108] = observation === "frozen" ? 2 : 1;
+      return { context: { slot: observation === "stale" ? bank - 1 : bank }, value: [null,
+        observation === "missing" ? null : { data, executable: false, owner: TOKEN_PROGRAM, lamports: 1 }] };
+    };
+    const intent = await f.service.prepareIntent(account.token, {
+      action: "withdraw", recipient: recipient.toBase58(), asset: mint.toBase58(), amountAtoms: "100",
+    });
+    await f.service.executeIntent(account.token, intent.id,
+      Buffer.from(account.key.sign(Buffer.from(intent.message, "base64"))).toString("base64"));
+    const command = loadCommand(intent.command);
+    const address = f.rail.receiptAddress(command.nonce, "out").toBase58();
+    const { slot } = await f.rail.policyWithContext(account.policy);
+    accountReads.length = 0;
+    if (example.step === "before signer" || example.step === "stale bank") observation = example.observation;
+    let signs = 0, proofs = 0, submits = 0;
+    const proof = f.rail.proof.bind(f.rail), submit = f.rail.submit.bind(f.rail);
+    f.rail.proof = async (...args) => {
+      const result = await proof(...args);
+      if (++proofs === 2 && example.step === "after proofs") observation = example.observation;
+      return result;
+    };
+    subtest.mock.method(f.rail, "submit", async (...args: Parameters<typeof f.rail.submit>) => {
+      submits++;
+      return submit(...args);
+    });
+    const worker = new QuantumWorker(f.service, {
+      publicKey: f.operator.publicKey,
+      async sign(message) {
+        if (++signs === 1 && example.step === "after signer") observation = example.observation;
+        return f.operator.sign(message);
+      },
+    });
+    const job = async () => (await f.db.pool.query(
+      "SELECT phase,state,reason FROM payout_jobs JOIN operations USING(id) WHERE id=$1", [intent.id],
+    )).rows[0];
+    assert.equal(await worker.tick(), true);
+    const blocked = await job();
+    assert.equal(blocked.phase, "reserved");
+    assert.equal(blocked.state, "pending");
+    assert.match(blocked.reason, example.reason);
+    assert.deepEqual(await f.service.ledger.balance(account.policy, mint.toBase58()), {
+      privateAtoms: "900", reservedAtoms: "100",
+    });
+    assert.deepEqual([signs, proofs, submits], [example.signs, example.proofs, 0]);
+    assert.equal(accountReads.length, example.step === "after proofs" ? 3 : example.step === "after signer" ? 2 : 1);
+    assert.ok(accountReads.every((observed) => observed === slot));
+    if (example.step === "stale bank") {
+      // A stale receiving bank never refunds by itself. Finalized expiry can.
+      f.rail.clockWithContext = async () => ({ unixTimestamp: Number(command.expiresAt), slot: slot + 1 });
+      assert.equal(await worker.tick(), true);
+      assert.equal((await job()).phase, "refunded");
+      assert.deepEqual(await f.service.ledger.balance(account.policy, mint.toBase58()), {
+        privateAtoms: "1000", reservedAtoms: "0",
+      });
+      assert.equal(accountReads.length, 1);
+    } else if (example.step === "after proofs") {
+      // Finalized receipt settlement is checked before any account-read gate.
+      f.receipts.set(address, { policy: account.policy, asset: mint.toBase58(), amount: "100", direction: 1,
+        wallet: recipient.toBase58(), nonce: command.nonce });
+      assert.equal(await worker.tick(), true);
+      assert.equal((await job()).phase, "released");
+      assert.equal(submits, 0);
+      assert.equal(accountReads.length, 3);
+    } else {
+      observation = "available";
+      assert.equal(await worker.tick(), true);
+      assert.equal((await job()).phase, "released");
+      assert.equal(submits, 1);
+    }
+    assert.equal(await worker.tick(), false);
+    assert.deepEqual((await f.db.pool.query(
+      "SELECT event_type FROM journal WHERE operation_id=$1 ORDER BY sequence", [intent.id],
+    )).rows.map(({ event_type }) => event_type), ["reserve", example.step === "stale bank" ? "refund" : "settle"]);
+  });
+});
 
 test("a lower RPC epoch cannot refund a live post-recovery payout", async (t) => {
   const f = await serviceFixture();
