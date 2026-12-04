@@ -19,7 +19,7 @@ import {
   migrationTargetHash,
   type MigrationTarget,
 } from "../src/quantum/migration.js";
-import { verifyFinalizedMigrationTransaction } from "../src/quantum/migration-transaction-custody.js";
+import { FinalizedMigrationAttemptFailed, migrationSubmissionSignature, verifyFinalizedMigrationTransaction, verifyMigrationSubmission } from "../src/quantum/migration-transaction-custody.js";
 import { encodeCommand, MIGRATE, SOL_ASSET, writeU64, type QuantumCommand } from "../src/quantum/messages.js";
 import { type SuccessorReceiptRehearsal } from "../src/quantum/successor-receipt-credit.js";
 import { QuantumVault } from "../src/quantum/vault.js";
@@ -173,6 +173,10 @@ function fixture(options: {
   let transactionAvailable = true;
   const rpc = {
     async getGenesisHash() { return deployment.genesisHash; },
+    async getAddressLookupTable(address: PublicKey) {
+      assert.ok(address.equals(table.key));
+      return { context: { slot: observation.slot }, value: table };
+    },
     async getTransaction(signature: string, options?: GetVersionedTransactionConfig) {
       transactions.push({ signature, options });
       return transactionAvailable ? response : null;
@@ -183,15 +187,39 @@ function fixture(options: {
       return { context: { slot: observation.slot }, value: observation.value };
     },
   };
+  const signedTransaction = tx.serialize();
   return {
     deployment, command, signature, source, successor, sourceIndex, successorIndex, initialSource,
     initialSuccessor, amount, meta, observation, receipt, ownerProof, operatorProof, response, rpc, transactions, receipts,
+    signedTransaction,
     hideTransaction() { transactionAvailable = false; },
+    stage: (raw = signedTransaction) => verifyMigrationSubmission(rpc, {
+      deployment, command, target, signedTransaction: raw, observedAbsentSlot: 100,
+    }),
     verify: (minContextSlot?: number) => verifyFinalizedMigrationTransaction(rpc, {
       deployment, command, target, signature, observedAbsentSlot: 100, minContextSlot,
     }),
   };
 }
+
+test("stages only exact signed migration bytes with verified and unused proofs", async () => {
+  for (const options of [{}, { spl: true, v0: true }]) {
+    const f = fixture(options);
+    assert.equal(migrationSubmissionSignature(f.signedTransaction), f.signature);
+    await assert.rejects(f.stage(), /receipt already exists/);
+    f.observation.value[0] = null;
+    f.ownerProof.data[2746] = 0;
+    f.operatorProof.data[2746] = 0;
+    assert.equal(await f.stage(), f.signature);
+    assert.deepEqual(f.receipts.at(-1), { commitment: "finalized", minContextSlot: 100 });
+    await assert.rejects(f.stage(Uint8Array.from([...f.signedTransaction, 0])), /noncanonical/);
+    const changed = Uint8Array.from(f.signedTransaction);
+    changed[1]! ^= 1;
+    await assert.rejects(f.stage(changed), /does not match its signatures/);
+    f.ownerProof.data[104 + 33]! ^= 1;
+    await assert.rejects(f.stage(), /complete reviewed command/);
+  }
+});
 
 test("finalized migration custody ties exact SOL pool deltas to an identified transaction and receipt", async () => {
   const f = fixture();
@@ -232,7 +260,11 @@ test("returns no evidence until both transaction and receipt are visible at fina
 test("rejects a failed, misidentified, stale, or unrelated migration transaction", async () => {
   const failed = fixture();
   failed.meta.err = "AccountNotFound";
-  await assert.rejects(failed.verify());
+  await assert.rejects(failed.verify(), FinalizedMigrationAttemptFailed);
+  const failedLookup = fixture({ spl: true, v0: true });
+  failedLookup.meta.err = "AccountNotFound";
+  failedLookup.meta.loadedAddresses = undefined;
+  await assert.rejects(failedLookup.verify(), FinalizedMigrationAttemptFailed);
   const otherId = fixture();
   otherId.response.transaction.signatures[0] = failed.signature;
   await assert.rejects(otherId.verify());

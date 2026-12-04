@@ -34,6 +34,8 @@ import {
 } from "../src/quantum/migration.js";
 import {
   pinSourceMigrationRehearsal,
+  readSettledSourceMigration,
+  recordSourceMigrationSubmission,
   reserveSourceMigration,
   settleSourceMigration,
 } from "../src/quantum/source-migration-rehearsal.js";
@@ -52,8 +54,10 @@ const LOADER = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest();
 const DATABASE = "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate";
 
-test(
-  "compiled vaults and two ledgers reconcile a real migration and a payout requiring the successor keys",
+for (const handoff of [false, true]) test(
+  handoff
+    ? "compiled vaults resume a staged migration across database connections before credit and payout"
+    : "compiled vaults and two ledgers reconcile a real migration and a payout requiring the successor keys",
   {
     timeout: 180_000,
     skip: SUCCESSOR_ELF
@@ -185,7 +189,8 @@ test(
       f.operatorRecord, command, f.sign(f.operator, command),
     );
     const suffix = randomBytes(6).toString("hex");
-    const sourceDb = new Database(DATABASE, `qubit_source_rehearsal_${suffix}`, [1, 2, 6, 7, 8, 9]);
+    const sourceVersions = handoff ? [1, 2, 6, 7, 8, 9, 10] : [1, 2, 6, 7, 8, 9];
+    const sourceDb = new Database(DATABASE, `qubit_source_rehearsal_${suffix}`, sourceVersions);
     const successorDb = new Database(DATABASE, `qubit_successor_rehearsal_${suffix}`, [1, 2, 5]);
     t.after(async () => {
       try {
@@ -221,12 +226,22 @@ test(
       f.bank, deployment, command, target, Math.max(hold.observedAbsentSlot, reviewed.finalizedSlot),
     );
     f.bank.svm.warpToSlot(f.bank.svm.getClock().slot + 1n);
-    const migrate = () => f.submit([
+    const migrationInstructions = [
       ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
       migrationInstruction(f.vault, command, ownerProof, operatorProof, target),
-    ]);
+    ];
+    const migrate = () => f.submit(migrationInstructions);
     // Capture the balances around the actual signed transaction in the local bank.
     const records = new Map<string, TransactionResponse & { version: "legacy" }>();
+    const transactionReads: string[] = [];
+    const sourceRpc = {
+      ...f.bank,
+      async getTransaction(signature: string, options?: GetVersionedTransactionConfig) {
+        assert.equal(options?.commitment, "finalized");
+        transactionReads.push(signature);
+        return records.get(signature) ?? null;
+      },
+    };
     const send = f.bank.sendRawTransaction.bind(f.bank);
     const capture = t.mock.method(f.bank, "sendRawTransaction", async (raw: Buffer) => {
       const tx = Transaction.from(raw);
@@ -248,7 +263,56 @@ test(
     const unrelatedLamports = 1_000;
     const [migrationSignature, migrationCu, unrelatedSignature] = await (async () => {
       try {
-        const signature = await migrate();
+        let signature: string;
+        if (handoff) {
+          await assert.rejects(
+            settleSourceMigration(sourceDb, deployment, sourceRpc, command, target),
+            /record a signed migration transaction/i,
+          );
+          const receiptPda = new PublicKey(hold.receiptAddress);
+          const prefundLamports = await f.bank.getMinimumBalanceForRentExemption(0);
+          assert.ok(prefundLamports > 0);
+          await f.submit([SystemProgram.transfer({
+            fromPubkey: f.payer.publicKey, toPubkey: receiptPda, lamports: prefundLamports,
+          })]);
+          const placeholder = await f.connection.getAccountInfo(receiptPda);
+          assert.ok(placeholder);
+          assert.ok(placeholder.owner.equals(SystemProgram.programId));
+          assert.equal(placeholder.data.length, 0);
+          assert.equal(placeholder.lamports, prefundLamports);
+          f.bank.expireBlockhash();
+          const block = await f.bank.getLatestBlockhash();
+          const signAttempt = (microLamports: number) => {
+            const tx = new Transaction({
+              feePayer: f.payer.publicKey, recentBlockhash: block.blockhash,
+            }).add(ComputeBudgetProgram.setComputeUnitPrice({ microLamports }), ...migrationInstructions);
+            tx.sign(f.payer);
+            return { raw: tx.serialize(), signature: encode58(tx.signature!) };
+          };
+          const abandoned = signAttempt(1);
+          const broadcast = signAttempt(2);
+          assert.notEqual(abandoned.signature, broadcast.signature);
+          for (const attempt of [abandoned, broadcast, abandoned]) {
+            assert.equal(
+              await recordSourceMigrationSubmission(sourceDb, deployment, f.bank, command, target, attempt.raw),
+              attempt.signature,
+            );
+          }
+          const { rows } = await sourceDb.pool.query<{ signature: string }>(
+            `SELECT signature FROM source_migration_submission_attempts
+             WHERE receipt_address=$1 ORDER BY signature`, [hold.receiptAddress],
+          );
+          const expected = [abandoned.signature, broadcast.signature].sort();
+          assert.deepEqual(rows.map(({ signature }) => signature), expected);
+          const beforeReads = transactionReads.length;
+          assert.equal(await settleSourceMigration(sourceDb, deployment, sourceRpc, command, target), null);
+          assert.deepEqual(transactionReads.slice(beforeReads).sort(), expected);
+          signature = await f.bank.sendRawTransaction(broadcast.raw);
+          assert.equal(signature, broadcast.signature);
+          assert.equal(records.has(abandoned.signature), false);
+        } else {
+          signature = await migrate();
+        }
         const computeUnits = f.bank.computeUnits.at(-1);
         f.bank.svm.warpToSlot(f.bank.svm.getClock().slot + 1n);
         const separate = await f.submit([SystemProgram.transfer({
@@ -263,18 +327,18 @@ test(
     })();
     const migration = records.get(migrationSignature);
     assert.ok(migration);
+    if (handoff) {
+      const receiptIndex = migration.transaction.message.accountKeys.findIndex(
+        (account) => account.toBase58() === hold.receiptAddress,
+      );
+      assert.notEqual(receiptIndex, -1);
+      assert.ok(migration.meta!.preBalances[receiptIndex]! > 0);
+    }
     const receiptSlot = Number(f.bank.svm.getClock().slot);
     await assert.rejects(
       verifyMigrationCustodyTransfer(f.bank, deployment, command, target, before),
       /Finalized custody deltas differ/,
     );
-    const sourceRpc = {
-      ...f.bank,
-      async getTransaction(signature: string, options?: GetVersionedTransactionConfig) {
-        assert.equal(options?.commitment, "finalized");
-        return records.get(signature) ?? null;
-      },
-    };
     let creditReads = 0;
     const creditRpc = {
       getGenesisHash: f.bank.getGenesisHash,
@@ -298,22 +362,48 @@ test(
     assert.deepEqual(await successorLedger.balance(policy, SOL_ASSET), {
       privateAtoms: "0", reservedAtoms: "0",
     });
-    await assert.rejects(
-      settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, receiptSlot),
-      /migration transaction signature is required/,
-    );
-    assert.equal(
-      await settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, receiptSlot, encode58(randomBytes(64))),
-      null,
-    );
-    await assert.rejects(
-      settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, receiptSlot, unrelatedSignature),
-    );
+    const resumedSource = new Database(DATABASE, sourceDb.schema, sourceDb.migrationVersions);
+    const resumedSuccessor = new Database(DATABASE, successorDb.schema, successorDb.migrationVersions);
+    t.after(() => Promise.all([resumedSource.close(), resumedSuccessor.close()]));
+    const upgraded = handoff ? null : new Database(DATABASE, sourceDb.schema, [...sourceDb.migrationVersions, 10]);
+    if (upgraded) {
+      t.after(() => upgraded.close());
+      await assert.rejects(upgraded.migrate(), /Resolve open source migration holds/);
+    }
+    if (handoff) {
+      const beforeReads = transactionReads.length;
+      await assert.rejects(
+        settleSourceMigration(resumedSource, deployment, sourceRpc, command, target, receiptSlot, unrelatedSignature),
+        /signature has not been recorded/,
+      );
+      assert.equal(transactionReads.length, beforeReads);
+      await assert.rejects(sourceDb.pool.query(
+        `INSERT INTO source_migration_outcomes (receipt_address, finalized_slot, outcome, transaction_custody)
+         VALUES ($1, $2, 'debited', $3)`, [hold.receiptAddress, receiptSlot, { signature: unrelatedSignature }],
+      ), { code: "23503" });
+      await assert.rejects(settleSourceMigration(resumedSource, deployment, {
+        ...sourceRpc,
+        async getTransaction() { throw new Error("Fixture RPC temporarily unavailable."); },
+      }, command, target, receiptSlot), /temporarily unavailable/);
+    } else {
+      await assert.rejects(
+        settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, receiptSlot),
+        /migration transaction signature is required/,
+      );
+      assert.equal(
+        await settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, receiptSlot, encode58(randomBytes(64))),
+        null,
+      );
+      await assert.rejects(
+        settleSourceMigration(sourceDb, deployment, sourceRpc, command, target, receiptSlot, unrelatedSignature),
+      );
+    }
     assert.deepEqual(await sourceLedger.balance(f.policy, SOL_ASSET), {
       privateAtoms: "3000000", reservedAtoms: amount,
     });
     const debit = await settleSourceMigration(
-      sourceDb, deployment, sourceRpc, command, target, receiptSlot, migrationSignature,
+      handoff ? resumedSource : sourceDb, deployment, sourceRpc, command, target, receiptSlot,
+      handoff ? undefined : migrationSignature,
     );
     const { rows: [recorded] } = await sourceDb.pool.query(
       `SELECT h.custody_baseline, o.custody_result, o.transaction_custody FROM source_migration_holds h
@@ -336,9 +426,6 @@ test(
       beforeAtoms: before.successor.atoms,
       afterAtoms: (BigInt(before.successor.atoms) + BigInt(amount)).toString(),
     });
-    const resumedSource = new Database(DATABASE, sourceDb.schema, sourceDb.migrationVersions);
-    const resumedSuccessor = new Database(DATABASE, successorDb.schema, successorDb.migrationVersions);
-    t.after(() => Promise.all([resumedSource.close(), resumedSuccessor.close()]));
     assert.deepEqual(await settleSourceMigration(
       resumedSource, deployment, f.bank, command, target, receiptSlot, migrationSignature,
     ), debit);
@@ -427,6 +514,10 @@ test(
     }]);
     await assert.rejects(f.submit([successor.withdrawInstruction(payout, validOwner, validOperator)]));
     assert.equal((await f.connection.getAccountInfo(recipient))!.lamports, recipientBefore + Number(amount));
+    if (upgraded) {
+      await upgraded.migrate();
+      assert.deepEqual(await readSettledSourceMigration(upgraded, deployment, command, target), debit);
+    }
     t.diagnostic(`Compatible ML-DSA-44 successor ELF SHA-256 ${hash(elf).toString("hex")}; migration ${migrationCu} CU; payout ${payoutCu} CU.`);
   },
 );

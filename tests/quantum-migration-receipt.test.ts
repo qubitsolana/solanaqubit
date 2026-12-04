@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { PublicKey, type GetAccountInfoConfig } from "@solana/web3.js";
+import { PublicKey, SystemProgram, type GetAccountInfoConfig } from "@solana/web3.js";
 import { SOLANA_GENESIS } from "../src/network.js";
 import { MIGRATE, SOL_ASSET, type QuantumCommand } from "../src/quantum/messages.js";
 import {
@@ -113,6 +113,23 @@ test("rejects a receipt read from another cluster before requesting the account"
   f.rpc.getGenesisHash = async () => SOLANA_GENESIS.devnet;
   await assert.rejects(f.read());
   assert.equal(f.requests.length, 0);
+});
+
+test("a prefunded system account at the receipt PDA is absent until initialized", async () => {
+  const f = fixture();
+  const placeholder = { ...f.account, owner: SystemProgram.programId, data: Buffer.alloc(0) };
+  f.snapshot.value = placeholder;
+  assert.equal(await f.read(), null);
+  for (const invalid of [
+    { ...placeholder, owner: key(1) },
+    { ...placeholder, executable: true },
+    { ...placeholder, data: Buffer.alloc(1) },
+  ]) {
+    f.snapshot.value = invalid;
+    await assert.rejects(f.read(), /does not match the reviewed transfer/);
+  }
+  f.snapshot.value = f.account;
+  assert.equal((await f.read())?.address, f.address.toBase58());
 });
 
 test("rejects an ordinary payout or malformed account at the same out PDA", async () => {

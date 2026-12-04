@@ -1,6 +1,8 @@
 import {
   ComputeBudgetProgram,
+  PACKET_DATA_SIZE,
   PublicKey,
+  VersionedTransaction,
   type AccountInfo,
   type Connection,
   type GetVersionedTransactionConfig,
@@ -12,13 +14,15 @@ import { discriminator, encode58, TOKEN_PROGRAM } from "../vault.js";
 import { PQ_SIGNATURE_BYTES } from "./crypto.js";
 import { encodeCommand, writeU64, type QuantumCommand } from "./messages.js";
 import { migrationCustodyPlan } from "./migration-custody.js";
-import { findFinalizedMigrationReceipt } from "./migration-receipt.js";
+import { findFinalizedMigrationReceipt, isMigrationReceiptAbsent } from "./migration-receipt.js";
 import { migrationInstruction, type MigrationTarget } from "./migration.js";
 import { type SuccessorReceiptRehearsal } from "./successor-receipt-credit.js";
 
 export type MigrationTransactionRpc = Pick<Connection, "getGenesisHash" | "getMultipleAccountsInfoAndContext"> & {
   getTransaction(signature: string, config: GetVersionedTransactionConfig): Promise<VersionedTransactionResponse | null>;
 };
+export type MigrationSubmissionRpc = Pick<Connection, "getGenesisHash" | "getMultipleAccountsInfoAndContext"> &
+  Partial<Pick<Connection, "getAddressLookupTable">>;
 type Plan = {
   deployment: SuccessorReceiptRehearsal;
   command: QuantumCommand;
@@ -27,6 +31,13 @@ type Plan = {
 };
 type PoolDelta = { address: string; beforeAtoms: string; afterAtoms: string };
 type Meta = NonNullable<VersionedTransactionResponse["meta"]>;
+type Message = VersionedTransactionResponse["transaction"]["message"];
+
+export class FinalizedMigrationAttemptFailed extends Error {
+  constructor() {
+    super("The recorded migration transaction finalized without executing the migration.");
+  }
+}
 
 export type MigrationTransactionCustody = {
   signature: string;
@@ -43,6 +54,32 @@ export type MigrationTransactionCustody = {
 function requireSignature(signature: string): void {
   if (typeof signature !== "string" || signature.length > 88 || decode58(signature).length !== 64)
     throw new Error("Invalid finalized migration transaction signature.");
+}
+
+function verifyTransactionWallets(message: Message, signatures: string[]): void {
+  const count = message.header.numRequiredSignatures;
+  const bytes = message.serialize();
+  if (count < 1 || count > message.staticAccountKeys.length || signatures.length !== count ||
+      signatures.some((signature, index) => {
+        requireSignature(signature);
+        return !verifyWallet(message.staticAccountKeys[index]!.toBase58(), bytes, signature);
+      })) throw new Error("Migration transaction message does not match its signatures.");
+}
+
+function readSubmission(raw: Uint8Array) {
+  if (!(raw instanceof Uint8Array) || raw.length === 0 || raw.length > PACKET_DATA_SIZE)
+    throw new Error("Invalid signed migration transaction size.");
+  const transaction = VersionedTransaction.deserialize(raw);
+  if ((transaction.version !== "legacy" && transaction.version !== 0) ||
+      !Buffer.from(transaction.serialize()).equals(raw))
+    throw new Error("Unsupported or noncanonical signed migration transaction.");
+  const signatures = transaction.signatures.map(encode58);
+  verifyTransactionWallets(transaction.message, signatures);
+  return { message: transaction.message, signature: signatures[0]! };
+}
+
+export function migrationSubmissionSignature(raw: Uint8Array): string {
+  return readSubmission(raw).signature;
 }
 
 function finalizedSlot(value: number): void {
@@ -80,6 +117,7 @@ function checkedProof(
   program: PublicKey,
   config: PublicKey,
   command: QuantumCommand,
+  consumed: boolean,
 ): PublicKey {
   const encoded = encodeCommand(command);
   const signatureOffset = 104 + encoded.length;
@@ -88,7 +126,8 @@ function checkedProof(
   if (!account || account.executable || !account.owner.equals(program) || !data ||
       data.length !== flagsOffset + 2 || !data.subarray(0, 8).equals(discriminator("account", "Proof")) ||
       !data.subarray(40, 72).equals(config.toBuffer()) || !data.subarray(104, signatureOffset).equals(encoded) ||
-      data.readUInt32LE(signatureOffset) !== PQ_SIGNATURE_BYTES || data[flagsOffset] !== 1 || data[flagsOffset + 1] !== 1)
+      data.readUInt32LE(signatureOffset) !== PQ_SIGNATURE_BYTES || data[flagsOffset] !== 1 ||
+      data[flagsOffset + 1] !== Number(consumed))
     throw new Error("Finalized migration proof does not match the complete reviewed command.");
   const key = new PublicKey(data.subarray(72, 104));
   const [expected] = PublicKey.findProgramAddressSync([
@@ -117,47 +156,30 @@ export function assertRecordedMigrationTransactionCustody(
     throw new Error("Transaction custody deltas differ from the approved amount.");
 }
 
-/** Check evidence from a trusted finalized rehearsal RPC for a single migration transaction. */
-export async function verifyFinalizedMigrationTransaction(
-  connection: MigrationTransactionRpc,
-  input: Plan & { signature: string; minContextSlot?: number },
-): Promise<MigrationTransactionCustody | null> {
-  const plan = structuredClone(input);
-  const { deployment, command, target, signature, observedAbsentSlot, minContextSlot = 0 } = plan;
-  requireSignature(signature);
-  finalizedSlot(observedAbsentSlot);
-  finalizedSlot(minContextSlot);
-  const custody = migrationCustodyPlan(deployment, command, target);
-  const genesisHash = await connection.getGenesisHash();
-  if (genesisHash !== custody.genesisHash) throw new Error("Migration transaction RPC is on the wrong network.");
-  const response = await connection.getTransaction(signature, { commitment: "finalized", maxSupportedTransactionVersion: 0 });
-  if (!response) return null;
-  const { slot, meta, transaction: { message, signatures } } = response;
-  finalizedSlot(slot);
-  if (slot <= observedAbsentSlot || !meta || meta.err !== null || signatures[0] !== signature ||
-      signatures.length !== message.header.numRequiredSignatures ||
-      (message.version !== "legacy" && message.version !== 0) ||
-      (response.version !== undefined && response.version !== message.version))
-    throw new Error("The identified migration transaction is stale, failed, or does not match the requested signature.");
-
+function reviewedMigrationMessage(
+  message: Message,
+  loadedAddresses: Meta["loadedAddresses"],
+  custody: ReturnType<typeof migrationCustodyPlan>,
+  command: QuantumCommand,
+  target: MigrationTarget,
+) {
+  if (message.version !== "legacy" && message.version !== 0)
+    throw new Error("Unsupported migration transaction version.");
   const writableLookups = message.addressTableLookups.reduce((count, lookup) => count + lookup.writableIndexes.length, 0);
   const readonlyLookups = message.addressTableLookups.reduce((count, lookup) => count + lookup.readonlyIndexes.length, 0);
-  if ((meta.loadedAddresses?.writable.length ?? 0) !== writableLookups ||
-      (meta.loadedAddresses?.readonly.length ?? 0) !== readonlyLookups)
+  if ((loadedAddresses?.writable.length ?? 0) !== writableLookups ||
+      (loadedAddresses?.readonly.length ?? 0) !== readonlyLookups)
     throw new Error("Resolved transaction addresses do not match the signed lookup layout.");
   const keys = message.version === "legacy"
     ? message.getAccountKeys()
-    : message.getAccountKeys({ accountKeysFromLookups: meta.loadedAddresses });
+    : message.getAccountKeys({ accountKeysFromLookups: loadedAddresses });
   const keyAt = (index: number) => {
     const key = keys.get(index);
     if (!key) throw new Error("Invalid account index in migration transaction.");
     return key;
   };
-  const payer = keyAt(0);
-  if (!verifyWallet(payer.toBase58(), message.serialize(), signature) ||
-      new Set(Array.from({ length: keys.length }, (_, index) => keyAt(index).toBase58())).size !== keys.length ||
-      meta.preBalances.length !== keys.length || meta.postBalances.length !== keys.length)
-    throw new Error("Migration transaction message or account metadata does not match its signature and account list.");
+  if (new Set(Array.from({ length: keys.length }, (_, index) => keyAt(index).toBase58())).size !== keys.length)
+    throw new Error("Migration transaction contains duplicate account keys.");
 
   let migrationIndex = -1;
   for (const [index, instruction] of message.compiledInstructions.entries()) {
@@ -183,11 +205,109 @@ export async function verifyFinalizedMigrationTransaction(
           (key.isWritable && !message.isAccountWritable(index));
       })) throw new Error("The finalized transaction does not match the reviewed migration instruction.");
 
+  return { keys, keyAt, migrationIndex, indices, ownerProof, operatorProof };
+}
+
+async function observeMigrationProofs(
+  connection: MigrationSubmissionRpc,
+  { deployment, command, target }: Plan,
+  custody: ReturnType<typeof migrationCustodyPlan>,
+  ownerProof: PublicKey,
+  operatorProof: PublicKey,
+  floor: number,
+  consumed: boolean,
+) {
+  return findFinalizedMigrationReceipt({
+    async getGenesisHash() { return custody.genesisHash; },
+    async getAccountInfoAndContext(address, options) {
+      const result = await connection.getMultipleAccountsInfoAndContext([address, ownerProof, operatorProof], options);
+      const [account, owner, operator] = result.value;
+      if (result.value.length !== 3 || account === undefined)
+        throw new Error("Incomplete finalized migration evidence.");
+      const receiptAbsent = isMigrationReceiptAbsent(account);
+      if (consumed ? !receiptAbsent : receiptAbsent) {
+        const ownerKey = checkedProof(owner, ownerProof, custody.sourceProgram, custody.sourceConfig, command, consumed);
+        const operatorKey = checkedProof(operator, operatorProof, custody.sourceProgram, custody.sourceConfig, command, consumed);
+        if (ownerKey.equals(operatorKey)) throw new Error("Migration requires separate proof keys.");
+      }
+      return { context: result.context, value: account };
+    },
+  }, { genesisHash: custody.genesisHash, programId: deployment.sourceProgramId, configId: deployment.sourceConfigId },
+  command, target, floor);
+}
+
+/** Check a signed, unsubmitted attempt against the exact plan and finalized proof accounts. */
+export async function verifyMigrationSubmission(
+  connection: MigrationSubmissionRpc,
+  input: Plan & { signedTransaction: Uint8Array },
+): Promise<string> {
+  const plan = structuredClone(input);
+  const { deployment, command, target, observedAbsentSlot, signedTransaction } = plan;
+  finalizedSlot(observedAbsentSlot);
+  const { message, signature } = readSubmission(signedTransaction);
+  const custody = migrationCustodyPlan(deployment, command, target);
+  if ((await connection.getGenesisHash()) !== custody.genesisHash)
+    throw new Error("Migration submission RPC is on the wrong network.");
+
+  let loaded: Meta["loadedAddresses"];
+  if (message.version === 0 && message.addressTableLookups.length > 0) {
+    const lookupTable = connection.getAddressLookupTable;
+    if (!lookupTable) throw new Error("Migration submission requires finalized address lookup tables.");
+    const accounts = await Promise.all(message.addressTableLookups.map(async ({ accountKey }) => {
+      const { context, value } = await lookupTable.call(connection, accountKey, {
+        commitment: "finalized", minContextSlot: observedAbsentSlot,
+      });
+      finalizedSlot(context.slot);
+      if (context.slot < observedAbsentSlot || !value || !value.key.equals(accountKey) || !value.isActive())
+        throw new Error("Migration submission address lookup table is missing, stale or inactive.");
+      return value;
+    }));
+    loaded = message.resolveAddressTableLookups(accounts);
+  }
+  const { ownerProof, operatorProof } = reviewedMigrationMessage(message, loaded, custody, command, target);
+  if (await observeMigrationProofs(connection, plan, custody, ownerProof, operatorProof, observedAbsentSlot, false))
+    throw new Error("The migration receipt already exists. Reconcile the recorded attempts.");
+  return signature;
+}
+
+/** Check evidence from a trusted finalized rehearsal RPC for a single migration transaction. */
+export async function verifyFinalizedMigrationTransaction(
+  connection: MigrationTransactionRpc,
+  input: Plan & { signature: string; minContextSlot?: number },
+): Promise<MigrationTransactionCustody | null> {
+  const plan = structuredClone(input);
+  const { deployment, command, target, signature, observedAbsentSlot, minContextSlot = 0 } = plan;
+  requireSignature(signature);
+  finalizedSlot(observedAbsentSlot);
+  finalizedSlot(minContextSlot);
+  const custody = migrationCustodyPlan(deployment, command, target);
+  const genesisHash = await connection.getGenesisHash();
+  if (genesisHash !== custody.genesisHash) throw new Error("Migration transaction RPC is on the wrong network.");
+  const response = await connection.getTransaction(signature, { commitment: "finalized", maxSupportedTransactionVersion: 0 });
+  if (!response) return null;
+  const { slot, meta, transaction: { message, signatures } } = response;
+  finalizedSlot(slot);
+  if (slot <= observedAbsentSlot || !meta || signatures[0] !== signature ||
+      signatures.length !== message.header.numRequiredSignatures ||
+      (message.version !== "legacy" && message.version !== 0) ||
+      (response.version !== undefined && response.version !== message.version))
+    throw new Error("The identified migration transaction is stale, failed, or does not match the requested signature.");
+
+  verifyTransactionWallets(message, signatures);
+  if (meta.err === undefined) throw new Error("Missing finalized migration transaction status.");
+  if (meta.err !== null) throw new FinalizedMigrationAttemptFailed();
+  const { keys, keyAt, migrationIndex, indices, ownerProof, operatorProof } =
+    reviewedMigrationMessage(message, meta.loadedAddresses, custody, command, target);
+  if (meta.preBalances.length !== keys.length || meta.postBalances.length !== keys.length)
+    throw new Error("Migration transaction account metadata does not match its account list.");
+
   const sourceIndex = indices[custody.native ? 5 : 6]!;
   const successorIndex = indices[custody.native ? 10 : 11]!;
   const receiptIndex = indices[custody.native ? 11 : 12]!;
-  if (lamports(meta.preBalances[receiptIndex]) !== "0" || lamports(meta.postBalances[receiptIndex]) === "0")
-    throw new Error("The migration transaction did not create the expected receipt.");
+  const receiptBefore = exactAtoms(lamports(meta.preBalances[receiptIndex]));
+  const receiptAfter = exactAtoms(lamports(meta.postBalances[receiptIndex]));
+  if (receiptAfter === 0n || receiptAfter < receiptBefore)
+    throw new Error("The migration transaction did not initialize the expected receipt.");
   let source: PoolDelta, successor: PoolDelta;
   if (custody.native) {
     source = { address: custody.sourceVault.toBase58(), beforeAtoms: lamports(meta.preBalances[sourceIndex]), afterAtoms: lamports(meta.postBalances[sourceIndex]) };
@@ -211,22 +331,9 @@ export async function verifyFinalizedMigrationTransaction(
     successor = { address: custody.successorVault.toBase58(), beforeAtoms: to.amount, afterAtoms: toAfter.amount };
   }
 
-  const receipt = await findFinalizedMigrationReceipt({
-    async getGenesisHash() { return genesisHash; },
-    async getAccountInfoAndContext(address, options) {
-      const result = await connection.getMultipleAccountsInfoAndContext([address, ownerProof, operatorProof], options);
-      const [account, owner, operator] = result.value;
-      if (result.value.length !== 3 || account === undefined)
-        throw new Error("Incomplete finalized migration evidence.");
-      if (account) {
-        const ownerKey = checkedProof(owner, ownerProof, custody.sourceProgram, custody.sourceConfig, command);
-        const operatorKey = checkedProof(operator, operatorProof, custody.sourceProgram, custody.sourceConfig, command);
-        if (ownerKey.equals(operatorKey)) throw new Error("Migration requires separate consumed proof keys.");
-      }
-      return { context: result.context, value: account };
-    },
-  }, { genesisHash, programId: deployment.sourceProgramId, configId: deployment.sourceConfigId },
-  command, target, Math.max(slot, minContextSlot));
+  const receipt = await observeMigrationProofs(
+    connection, plan, custody, ownerProof, operatorProof, Math.max(slot, minContextSlot), true,
+  );
   if (!receipt) return null;
   const proof: MigrationTransactionCustody = {
     signature, transactionSlot: slot, receiptSlot: receipt.finalizedSlot, genesisHash,
