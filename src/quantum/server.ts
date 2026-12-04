@@ -135,6 +135,8 @@ export function createQuantumApplication(
         return send(res, 200, await service.account(token));
       if (req.method === "GET" && path === "/v3/intents/recent")
         return send(res, 200, await service.recentPaymentApprovals(token));
+      if (req.method === "GET" && path === "/v3/deposits/recent")
+        return send(res, 200, await service.recentDepositAttempts(token));
       if (req.method !== "POST")
         throw new Fault("not_found", "Route not found.", 404);
       const b = await body(req);
@@ -179,6 +181,8 @@ export function createQuantumApplication(
         );
       if (path === "/v3/deposits/status")
         return send(res, 200, await service.depositStatus(token, b.transaction, b.signature));
+      if (path === "/v3/deposits/recorded-status")
+        return send(res, 200, await service.recordedDepositStatus(token, b.signature));
       if (path === "/v3/deposits/observe")
         return send(
           res,
