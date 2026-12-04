@@ -17,9 +17,12 @@ import {
   discriminator,
 } from "../src/vault.js";
 import { SettlementWorker } from "../src/settlement.js";
+import { projectLegacyArchiveTransaction } from "../src/legacy-cutover-archive.js";
+import { assertArchiveProbeCapability } from "../src/legacy-rpc-probe-capabilities.js";
 import { fixture, signed } from "../tests/support.js";
 import { setTimeout } from "node:timers/promises";
 import { assertSolanaGenesis } from "../src/network.js";
+import { archiveRequest } from "./archive-validator-support.js";
 
 const rpc = "http://127.0.0.1:18991";
 const program = new PublicKey("B6cPFKXvUfofqHcjGQo3mfpw54RYwpyr2EdQUudKL8Ut");
@@ -193,7 +196,18 @@ test(
         "1000000",
         nonce,
       );
-    await submit([deposit], [alice]);
+    const depositSignature = await submit([deposit], [alice]);
+    const depositStatus = (await c.getSignatureStatuses([depositSignature])).value[0];
+    assert(depositStatus?.confirmationStatus === "finalized");
+    const depositSlot = depositStatus.slot;
+    const depositBlock = await archiveRequest<{ transactions: { transaction: { signatures: string[] } }[] }>(
+      depositSlot, "getBlock", [depositSlot, {
+        commitment: "finalized", encoding: "json", transactionDetails: "full", maxSupportedTransactionVersion: 1, rewards: false,
+      }],
+    );
+    const archivedDeposit = depositBlock.result?.transactions.find(({ transaction }) => transaction.signatures[0] === depositSignature);
+    assert(archivedDeposit, "The isolated vault deposit must have a full finalized archive receipt");
+    assertArchiveProbeCapability("token-cpi", projectLegacyArchiveTransaction(archivedDeposit), archivedDeposit, []);
     const receipt = vault
       .depositAddress(alice.publicKey.toBase58(), nonce)
       .toBase58();

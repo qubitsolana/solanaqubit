@@ -8,10 +8,12 @@ import {
 } from "@solana/kit";
 import { Keypair, PublicKey, SystemProgram } from "@solana/web3.js";
 import { verifyLegacyCustodyQuietInterval } from "../src/legacy-custody-transfer.js";
+import { projectLegacyArchiveTransaction } from "../src/legacy-cutover-archive.js";
 import { readLegacyEscrowEvents } from "../src/legacy-escrow-events.js";
 import { readLegacyWithdrawalEvents } from "../src/legacy-withdrawal-events.js";
 import { normalizeLegacyRpcArchives } from "../src/legacy-rpc-archive.js";
 import { legacyArchiveCaptureRequests } from "../src/legacy-rpc-capture-requests.js";
+import { assertArchiveProbeCapability } from "../src/legacy-rpc-probe-capabilities.js";
 import { TOKEN_PROGRAM } from "../src/vault.js";
 import { legacyTransferUnitFixture } from "../tests/legacy-custody-transfer-fixture.js";
 
@@ -71,6 +73,7 @@ test("a real finalized block preserves v1 custody archive receipts and inline co
   assert.deepEqual(transaction.transaction.message.transactionConfig, {
     computeUnitLimit: 40_000, loadedAccountsDataSizeLimit: 2_000_000, priorityFee: 1_000, heapSize: null,
   });
+  assertArchiveProbeCapability("v1", projectLegacyArchiveTransaction(transaction), transaction, []);
 
   const sourceProgram = Keypair.generate().publicKey.toBase58();
   const mint = Keypair.generate().publicKey.toBase58();

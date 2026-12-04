@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { decode58 } from "./encoding.js";
 import { legacyArchiveExecution } from "./legacy-archive-execution.js";
@@ -95,6 +96,21 @@ function transactionIdentity(value: unknown, readAddress: ArchiveAddressReader) 
   const accountCount = compiled.accountKeys.length + compiled.loadedAddresses.writable.length + compiled.loadedAddresses.readonly.length;
   const execution = legacyArchiveExecution(value.meta, compiled.instructions.length, accountCount, readAddress);
   return { signature: compiled.signatures[0]!, version, budget, outcome, compiled, execution };
+}
+
+export type LegacyArchiveTransactionProjection = ReturnType<typeof transactionIdentity>;
+
+/** Project one reviewed RPC transaction using the same fields as the paired archive check. */
+export function projectLegacyArchiveTransaction(value: unknown): LegacyArchiveTransactionProjection {
+  return transactionIdentity(value, archiveAddressReader());
+}
+
+/** Hash the canonical evidence for a successful offline provider reference. */
+export function legacyArchiveTransactionSha256(view: LegacyArchiveTransactionProjection): string {
+  if (view.outcome !== null) throw new Error("The archive reference transaction must have succeeded.");
+  return createHash("sha256").update(JSON.stringify([
+    "qubit-legacy-archive-probe-transaction-v1", view.version, view.budget ?? null, view.compiled, view.execution,
+  ])).digest("hex");
 }
 
 function readTransaction(value: unknown, readAddress: ArchiveAddressReader, slot: number, index: number, side: "first" | "second") {

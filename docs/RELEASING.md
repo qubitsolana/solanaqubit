@@ -151,6 +151,25 @@ Emergency freeze closes new payment admissions on that receiver. Reconcile previ
 
 Use a PostgreSQL 16 or later service login with read access to the migration and activation records. Give ledger workers the usual payment-table grants and column-level `UPDATE (singleton)` on `deployment_state` for row locking. Keep ownership, schema creation and writes to migration and activation metadata with the migration role. Check grants inherited by the service login and roles it can assume. [PostgreSQL row locking](https://www.postgresql.org/docs/16/sql-select.html) · [Privilege inspection](https://www.postgresql.org/docs/16/functions-info.html)
 
+### Check archive providers
+
+Run the offline provider check for `public` and `private` before collecting a migration archive. Use known finalized reference transactions on each reviewed genesis. Keep their provenance separate from the provider responses you will test, and confirm the reference scope against the operational exclusions before collecting any responses. Reference blocks may fall outside the migration window.
+
+| Chain | Required references |
+| --- | --- |
+| `public` | `v1` with inline resource limits, `v0-lookups` with a resolved account used by the message, and `token-cpi` with a classic SPL TransferChecked inner instruction and exact token balance changes |
+| `private` | `private-credit` with a deposit mint recognized by the reviewed private credit parser |
+
+For each known signature, save a trusted raw capture as an object with `genesis` and `block`. These fields hold the JSON-RPC envelopes for `getGenesisHash` with ID `genesis` and a full finalized `getBlock` with the slot as its ID. Assemble the objects printed by `reference` into a JSON array. Review that array and keep it with the independent provenance record.
+
+```sh
+node build/src/legacy-rpc-probe-cli.js reference public --review review.json --kind v1 --signature SIGNATURE --input trusted-v1.json
+node build/src/legacy-rpc-probe-cli.js plan public --review review.json --references public-references.json
+node build/src/legacy-rpc-probe-cli.js check public --review review.json --references public-references.json --input public-providers.json
+```
+
+Run the same commands with `private` and its reference kind for the private chain. The plan gives the exact finalized block requests. Save both tested providers' raw envelopes as an array with two `{ "provider": ..., "genesis": ..., "blocks": [...] }` entries. Preserve the original JSON integers. The check compares the reviewed parent and block hashes, both full provider receipts and a digest of each reviewed reference transaction. Its output lists the checked slots and reference digests without printing the transaction body. A successful check confirms the sampled capabilities. Provider independence and complete migration-window evidence still require separate review. [Solana getBlock](https://solana.com/developers/docs/rpc/http/getblock)
+
 ### Prepare RPC capture files
 
 Generate request templates and normalize saved responses offline with the same reviewed migration manifest. The command reads files and prints JSON. Before collecting any responses, confirm the scope against the operational exclusions. Keep requests, captures and normalized evidence in the private review workspace.
@@ -173,7 +192,7 @@ Add `--anchor fresh.json` to both `activation-window` and `activation-close`, wi
 
 For an archive stage, save two captures as an array. Each capture has `provider`, `genesis` and `blocks`. Use the two provider labels from the plan and keep each provider's responses independently sourced. `genesis` is the raw JSON-RPC envelope for `getGenesisHash`. `blocks` contains raw `getBlock` envelopes with the requested slot as their response ID. Follow `result.parentSlot` from the upper checkpoint back to the lower one, and check the lower header separately. Include full blocks only above the lower checkpoint. The request accepts legacy, v0 and v1 compiled transactions. If a required block is unavailable or its format exceeds the supported version, stop the capture. Preserve raw JSON so full-width v1 priority fees survive normalization. [Solana getBlock](https://solana.com/developers/docs/rpc/http/getblock)
 
-Before collecting live evidence, check each archive's ability to preserve numeric version `1` and inline `transactionConfig` on a known v1 reference transaction. Agave RPC 4.2.2 fixed older releases that could mislabel v1 and lose its inline config. The migration still requires legacy-format signatures for its approved atomic custody release. [Solana v1 guidance](https://solana.com/upgrades/larger-transaction-sizes)
+Agave RPC 4.2.2 fixed older releases that could mislabel v1 and lose its inline config. The migration still requires legacy-format signatures for its approved atomic custody release. [Solana v1 guidance](https://solana.com/upgrades/larger-transaction-sizes)
 
 For every block, both captures must agree on the ordered transaction signatures, compiled messages, resolved lookup addresses, v1 inline configuration and finalized outcomes. The comparison also checks execution evidence used to reconcile custody, including inner instruction data and exact token balances. A provider that omitted this metadata cannot corroborate a receipt that includes it. Check provenance and the v1 reference transaction on each provider before trusting the agreement. [Solana RPC JSON structures](https://solana.com/developers/docs/rpc/json-structures)
 
