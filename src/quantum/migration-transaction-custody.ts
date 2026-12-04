@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   ComputeBudgetProgram,
   PACKET_DATA_SIZE,
@@ -6,6 +7,7 @@ import {
   type AccountInfo,
   type Connection,
   type GetVersionedTransactionConfig,
+  type TransactionInstruction,
   type VersionedTransactionResponse,
 } from "@solana/web3.js";
 import { verifyWallet } from "../auth.js";
@@ -80,6 +82,36 @@ function readSubmission(raw: Uint8Array) {
 
 export function migrationSubmissionSignature(raw: Uint8Array): string {
   return readSubmission(raw).signature;
+}
+
+export function migrationSubmissionHash(raw: Uint8Array): string {
+  return createHash("sha256").update(raw).digest("hex");
+}
+
+/** Verify the exact static migration instruction without needing the as-yet unpublished operator proof. */
+export function verifyAdmittedMigrationTransaction(raw: Uint8Array, instruction: TransactionInstruction) {
+  const { message, signature } = readSubmission(raw);
+  if (message.addressTableLookups.length)
+    throw new Error("Signing admission requires static migration transaction accounts.");
+  const keys = message.staticAccountKeys;
+  if (message.header.numRequiredSignatures !== 1 || !keys[0]?.equals(instruction.keys[0]!.pubkey) ||
+      new Set(keys.map(key => key.toBase58())).size !== keys.length)
+    throw new Error("The signed migration payer or account layout differs from the admission.");
+  const migrations = message.compiledInstructions.filter(({ programIdIndex, accountKeyIndexes }) =>
+    !keys[programIdIndex]?.equals(ComputeBudgetProgram.programId) || accountKeyIndexes.length !== 0,
+  );
+  const candidate = migrations[0];
+  if (migrations.length !== 1 || !candidate ||
+      !keys[candidate.programIdIndex]?.equals(instruction.programId) ||
+      !Buffer.from(candidate.data).equals(instruction.data) ||
+      candidate.accountKeyIndexes.length !== instruction.keys.length ||
+      instruction.keys.some((expected, position) => {
+        const index = candidate.accountKeyIndexes[position]!;
+        return !keys[index]?.equals(expected.pubkey) || message.isAccountSigner(index) !== expected.isSigner ||
+          message.isAccountWritable(index) !== expected.isWritable;
+      }))
+    throw new Error("The exact signed migration instruction differs from the admission.");
+  return { signature, wireHash: migrationSubmissionHash(raw) };
 }
 
 function finalizedSlot(value: number): void {

@@ -12,8 +12,8 @@ import { findFinalizedMigrationReceipt, isMigrationReceiptAbsent } from "./migra
 import { readFinalizedMigrationMintDecimals, type MigrationMintObservation } from "./migration-mint.js";
 import { observeMigrationSigningAdmission, type MigrationSigningReview } from "./migration-signing-admission.js";
 import {
-  assertRecordedMigrationTransactionCustody, FinalizedMigrationAttemptFailed, migrationSubmissionSignature,
-  verifyFinalizedMigrationTransaction, verifyMigrationSubmission,
+  assertRecordedMigrationTransactionCustody, FinalizedMigrationAttemptFailed, migrationSubmissionHash, migrationSubmissionSignature,
+  verifyAdmittedMigrationTransaction, verifyFinalizedMigrationTransaction, verifyMigrationSubmission,
   type MigrationSubmissionRpc, type MigrationTransactionCustody, type MigrationTransactionRpc,
 } from "./migration-transaction-custody.js";
 import { decodeMigrationTarget, encodeMigrationTarget, migrationTargetHash, type MigrationTarget } from "./migration.js";
@@ -35,6 +35,7 @@ export const SOURCE_MIGRATION_CORROBORATION_VERSIONS = [...SOURCE_MIGRATION_RESU
 export const SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS = [...SOURCE_MIGRATION_CORROBORATION_VERSIONS, 14] as const;
 export const SOURCE_MIGRATION_FENCED_WRITER_VERSIONS = [...SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS, 19] as const;
 export const SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS = [...SOURCE_MIGRATION_FENCED_WRITER_VERSIONS, 22] as const;
+export const SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS = [...SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS, 24] as const;
 
 export type SourceMigrationHold = {
   receiptAddress: string;
@@ -89,7 +90,7 @@ function requireRehearsalSchema(db: Database): void {
       !["1,2,6", "1,2,6,7", "1,2,6,7,8", "1,2,6,7,8,9", "1,2,6,7,8,9,10",
         SOURCE_MIGRATION_RESUME_VERSIONS.join(","), SOURCE_MIGRATION_CORROBORATION_VERSIONS.join(","),
         SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS.join(","), SOURCE_MIGRATION_FENCED_WRITER_VERSIONS.join(","),
-        SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS.join(",")].includes(versions)) {
+        SOURCE_MIGRATION_CONFIRMED_ROLLBACK_VERSIONS.join(","), SOURCE_MIGRATION_SIGNING_ADMISSION_VERSIONS.join(",")].includes(versions)) {
     throw new Error("Source migration requires a dedicated rehearsal ledger.");
   }
 }
@@ -526,6 +527,71 @@ export async function prepareReviewedMigrationAdmission(
   return { ...observation, reference, writer, receiptAddress: plan.receiptAddress };
 }
 
+/** Record the exact signed relay before making the reviewed operator proof public. */
+export async function recordSourceMigrationSigningAdmission(
+  db: Database,
+  successorDb: Database,
+  config: SuccessorReceiptRehearsal,
+  rpc: ExpiryConnection,
+  command: QuantumCommand,
+  target: MigrationTarget,
+  review: MigrationSigningReview,
+  signedTransaction: Uint8Array,
+) {
+  const binding = bindingFor(db, config);
+  if (!db.migrationVersions.includes(24))
+    throw new Error("Durable signing admission requires source rehearsal schema version 24.");
+  const plan = migrationPlan(binding, command, target);
+  const bytes = Uint8Array.from(signedTransaction);
+  const admission = await prepareReviewedMigrationAdmission(
+    db, successorDb, plan.deployment, rpc, plan.command, plan.target, review,
+  );
+  const { signature, wireHash } = verifyAdmittedMigrationTransaction(bytes, admission.instruction);
+  const matching = [
+    plan.receiptAddress, signature, wireHash, plan.hash, admission.writer.fingerprint,
+    digest(["qubit-rehearsal-migration-signing-message-v1", admission.message.toString("base64")]),
+    admission.instructionHash, admission.ownerProof, admission.operatorProof, admission.operatorEpoch,
+  ];
+  return db.atomic(async (tx) => {
+    await lockAsset(tx, plan.command.asset);
+    requirePendingHold(await requireHold(tx, db, binding, plan), plan);
+    await assertSuccessorWriter(tx, admission.writer);
+    await requireDurableSuccessorCommit(tx);
+    await tx.query(
+      `INSERT INTO source_migration_signing_admissions
+        (receipt_address,signature,wire_hash,plan_hash,writer_fingerprint,message_hash,instruction_hash,
+          owner_proof,operator_proof,operator_epoch,reference,finalized_slot)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+       ON CONFLICT (receipt_address,signature) DO NOTHING`,
+      [...matching, admission.reference, admission.finalizedSlot],
+    );
+    const { rows: [record] } = await tx.query<{ reference: string; finalized_slot: string }>(
+      `SELECT reference,finalized_slot FROM source_migration_signing_admissions
+        WHERE receipt_address=$1 AND signature=$2 AND wire_hash=$3 AND plan_hash=$4 AND writer_fingerprint=$5
+          AND message_hash=$6 AND instruction_hash=$7 AND owner_proof=$8 AND operator_proof=$9 AND operator_epoch=$10`,
+      matching,
+    );
+    if (!record) throw new Error("The signed migration differs from its durable admission.");
+    const finalizedSlot = Number(record.finalized_slot);
+    if (!Number.isSafeInteger(finalizedSlot) || finalizedSlot < 0)
+      throw new Error("The durable migration admission has an invalid finalized slot.");
+    return {
+      receiptAddress: plan.receiptAddress, signature, wireHash, reference: record.reference, finalizedSlot,
+      message: admission.message, operatorProof: admission.operatorProof,
+    };
+  });
+}
+
+async function assertAdmittedSubmission(tx: Tx, plan: Plan, signature: string, wireHash: string): Promise<void> {
+  const admitted = await tx.query(
+    `SELECT 1 FROM source_migration_signing_admissions a
+       JOIN source_migration_successor_writer w ON w.singleton AND w.fingerprint=a.writer_fingerprint
+      WHERE a.receipt_address=$1 AND a.signature=$2 AND a.wire_hash=$3 AND a.plan_hash=$4`,
+    [plan.receiptAddress, signature, wireHash, plan.hash],
+  );
+  if (!admitted.rowCount) throw new Error("Record the exact durable signing admission before staging this migration.");
+}
+
 /** Reserve a reviewed plan before submitting a migration in an isolated rehearsal. */
 export async function reserveSourceMigration(
   db: Database,
@@ -632,9 +698,11 @@ export async function recordSourceMigrationSubmission(
   const fenced = db.migrationVersions.includes(19);
   const bytes = Uint8Array.from(signedTransaction);
   const signature = migrationSubmissionSignature(bytes);
+  const wireHash = db.migrationVersions.includes(24) ? migrationSubmissionHash(bytes) : undefined;
   const existing = await db.atomic(async (tx) => {
     await lockAsset(tx, plan.command.asset);
     const baseline = requirePendingHold(await requireHold(tx, db, binding, plan), plan);
+    if (wireHash) await assertAdmittedSubmission(tx, plan, signature, wireHash);
     const recorded = await tx.query(
       "SELECT 1 FROM source_migration_submission_attempts WHERE receipt_address=$1 AND signature=$2",
       [plan.receiptAddress, signature],
