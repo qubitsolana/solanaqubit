@@ -319,3 +319,97 @@ test("HTTP wallet flow preserves ownership boundaries and ignores fabricated act
     );
   });
 });
+
+test("HTTP payments wait for worker health from the current activation", async (t) => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const vault = new VaultClient(
+    new Connection("http://127.0.0.1:18991"),
+    Keypair.generate().publicKey.toBase58(),
+    Keypair.generate().publicKey.toBase58(),
+  );
+  const intents = new Intents(f.db, f.ledger, f.auth.domain, "localnet", {
+    async assertDestination() {},
+  });
+  const options = {
+    db: f.db, ledger: f.ledger, auth: f.auth, intents, vault, mint: f.mint,
+    symbol: "TEST", decimals: 6, network: "localnet" as const,
+    origin: "http://localhost:3000", feeAtoms: "0",
+  };
+  async function listen(server: ReturnType<typeof createApplication>) {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+  const legacy = await listen(createApplication({ ...options, legacyReceiver: true }));
+  const native = await listen(createApplication(options));
+  const owner = f.alice.publicKey.toBase58();
+  const challenge = await f.auth.challenge(owner);
+  const { token } = await f.auth.login(owner, challenge.nonce, signed(f.alice, challenge.message));
+
+  async function expectPayments(base: string, ready: boolean, deposits = ready) {
+    const config = await fetch(base + "/v1/zer0/config");
+    assert.equal(config.status, 200);
+    const { capabilities, withdrawConfig } = await config.json() as {
+      capabilities: { healthy: boolean; deposit: boolean; send: boolean; withdraw: boolean };
+      withdrawConfig: { ready: boolean };
+    };
+    assert.deepEqual(
+      [capabilities.healthy, capabilities.deposit, capabilities.send, capabilities.withdraw, withdrawConfig.ready],
+      [ready, deposits, ready, ready, ready],
+    );
+    const response = await fetch(base + "/v2/intents", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        action: "send", recipient: f.bob.publicKey.toBase58(), mint: f.mint, amountAtoms: "1",
+      }),
+    });
+    assert.equal(response.status, ready ? 200 : 503);
+    const result = await response.json() as { id?: string; code?: string };
+    if (ready) assert.match(result.id ?? "", /^[0-9a-f-]{36}$/);
+    else assert.equal(result.code, "isolated");
+  }
+
+  await f.db.pool.query(
+    `INSERT INTO runtime_health(component,healthy)
+     VALUES ('observer',true), ('settlement',true), ('reconciliation',true)`,
+  );
+  await expectPayments(legacy, false);
+  await f.db.pool.query("UPDATE deployment_state SET mode='serving' WHERE singleton");
+  await expectPayments(native, true);
+  await f.db.pool.query(
+    `WITH activated AS (
+       UPDATE deployment_state SET activated_at=now()-interval '2 seconds' WHERE singleton RETURNING activated_at
+     )
+     UPDATE runtime_health SET checked_at=activated.activated_at-interval '1 second' FROM activated`,
+  );
+  await expectPayments(legacy, false);
+  await f.db.pool.query(
+    `UPDATE runtime_health SET checked_at=deployment_state.activated_at FROM deployment_state
+     WHERE singleton AND component IN ('observer','settlement')`,
+  );
+  await expectPayments(legacy, false);
+  await f.db.pool.query(
+    `UPDATE runtime_health SET checked_at=deployment_state.activated_at FROM deployment_state
+     WHERE singleton AND component='reconciliation'`,
+  );
+  await expectPayments(legacy, true, false);
+  const paused = await fetch(legacy + "/v2/deposits/build", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+    body: JSON.stringify({ amountAtoms: "1" }),
+  });
+  assert.equal(paused.status, 503);
+  assert.equal((await paused.json() as { code: string }).code, "deposits_paused");
+  await f.db.pool.query(
+    "INSERT INTO runtime_health(component,healthy,checked_at) " +
+    "SELECT 'deposit_admission',true,activated_at-interval '1 second' FROM deployment_state WHERE singleton",
+  );
+  await expectPayments(legacy, true, false);
+  await f.db.pool.query(
+    "UPDATE runtime_health SET checked_at=deployment_state.activated_at FROM deployment_state " +
+    "WHERE singleton AND component='deposit_admission'",
+  );
+  await expectPayments(legacy, true);
+});

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PublicKey, SystemProgram, Transaction as SolanaTransaction } from "@solana/web3.js";
-import { verifyLegacyCustodyTransfer } from "../src/legacy-custody-transfer.js";
+import { verifyLegacyCustodyQuietInterval, verifyLegacyCustodyTransfer } from "../src/legacy-custody-transfer.js";
 import { encode58, tokenAddress } from "../src/vault.js";
 import { legacyTransferUnitFixture, syntheticTransferKey } from "./legacy-custody-transfer-fixture.js";
 
@@ -177,4 +177,16 @@ test("verified zero-balance mints need no release", () => {
   const f = legacyTransferUnitFixture("0");
   assert.deepEqual(f.review.payments, []);
   assert.deepEqual(prove(f).mints, []);
+});
+
+test("activation review extends the finalized transfer without intervening custody writes", () => {
+  const f = legacyTransferUnitFixture("58");
+  const lower = f.evidence.archives[0].blocks[0]!;
+  const check = () => verifyLegacyCustodyQuietInterval(f.payment, f.receiver, lower, f.review.through, [
+    { ...f.evidence.archives[0], blocks: f.evidence.archives[0].blocks.slice(1) },
+    { ...f.evidence.archives[1], blocks: f.evidence.archives[1].blocks.slice(1) },
+  ]);
+  assert.match(check(), /^[a-f0-9]{64}$/);
+  appendCredit(f, tokenAddress(new PublicKey(f.receiver.configId), new PublicKey(f.mint)));
+  assert.throws(check, /vault state was writable after the reviewed transfer/i);
 });

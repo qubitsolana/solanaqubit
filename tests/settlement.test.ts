@@ -1,8 +1,132 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { Fault } from "../src/domain.js";
 import { SettlementWorker, type SettlementRail } from "../src/settlement.js";
 import { fixture } from "./support.js";
+
+async function legacyPayoutFixture(t: TestContext, mode: "frozen" | "serving") {
+  const f = await fixture();
+  t.after(() => f.close());
+  const owner = f.alice.publicKey.toBase58();
+  const id = "withdraw:legacy-freeze";
+  await f.ledger.deposit({
+    id: "deposit:legacy-freeze", mint: f.mint, owner, recipient: owner, amount: "100",
+  }, "receipt-legacy-freeze");
+  await f.ledger.withdraw({ id, mint: f.mint, owner, recipient: owner, amount: "40" });
+  await f.db.pool.query("UPDATE deployment_state SET mode=$1 WHERE singleton", [mode]);
+  const prepared = { encoded: "legacy-test-wire", signature: "legacy-test-signature", lastValidHeight: 100 };
+  const signer = {
+    publicKey: owner,
+    async sign() {
+      return new Uint8Array(64);
+    },
+  };
+  function worker(overrides: Partial<SettlementRail> = {}) {
+    const rail: SettlementRail = {
+      async payoutExists() { return false; },
+      async prepare() { return prepared; },
+      async broadcast() { return prepared.signature; },
+      async blockHeight() { return 10; },
+      async finalizedHead() { return { slot: 10, blockHeight: 10 }; },
+      ...overrides,
+    };
+    return new SettlementWorker(f.db, f.ledger, rail, signer, true);
+  }
+  async function job() {
+    return (await f.db.pool.query(
+      "SELECT phase, signed_transaction, attempts, lease_owner FROM payout_jobs WHERE id=$1",
+      [id],
+    )).rows[0];
+  }
+  return { ...f, id, owner, prepared, worker, job };
+}
+
+test("a frozen legacy receiver admits no new settlement work", async (t) => {
+  const f = await legacyPayoutFixture(t, "frozen");
+  assert.equal(await f.worker({
+    async payoutExists() { return assert.fail("The frozen worker must not call the RPC"); },
+  }).tick(), false);
+  assert.deepEqual(await f.job(), {
+    phase: "reserved", signed_transaction: null, attempts: 0, lease_owner: null,
+  });
+});
+
+test("a freeze during legacy payout signing prevents saving or broadcasting the signed bytes", async (t) => {
+  const f = await legacyPayoutFixture(t, "serving");
+  let beginSigning!: () => void;
+  let finishSigning!: () => void;
+  const signing = new Promise<void>((resolve) => { beginSigning = resolve; });
+  const signed = new Promise<void>((resolve) => { finishSigning = resolve; });
+  let broadcasts = 0;
+  const work = f.worker({
+    async prepare() {
+      beginSigning();
+      await signed;
+      return f.prepared;
+    },
+    async broadcast() {
+      broadcasts++;
+      return f.prepared.signature;
+    },
+  }).tick();
+  try {
+    await Promise.race([signing, work.then(() => assert.fail("Worker did not reach signing"))]);
+    await f.db.pool.query("UPDATE deployment_state SET mode='frozen' WHERE singleton");
+  } finally {
+    finishSigning();
+    await work;
+  }
+  assert.deepEqual(await f.job(), {
+    phase: "reserved", signed_transaction: null, attempts: 1, lease_owner: null,
+  });
+  assert.equal((await f.db.pool.query("SELECT 1 FROM payout_attempts")).rowCount, 0);
+  assert.equal(broadcasts, 0);
+  assert.deepEqual(await f.ledger.balance(f.owner, f.mint), { privateAtoms: "60", reservedAtoms: "40" });
+});
+
+test("a freeze before broadcast gates already prepared legacy payouts", async (t) => {
+  const f = await legacyPayoutFixture(t, "serving");
+  await f.db.pool.query(
+    "UPDATE payout_jobs SET phase='prepared', signed_transaction=$2, signature=$3, last_valid_height=$4 WHERE id=$1",
+    [f.id, f.prepared.encoded, f.prepared.signature, f.prepared.lastValidHeight],
+  );
+  let broadcasts = 0;
+  await f.worker({
+    async blockHeight() {
+      await f.db.pool.query("UPDATE deployment_state SET mode='frozen' WHERE singleton");
+      return 10;
+    },
+    async broadcast() {
+      broadcasts++;
+      return f.prepared.signature;
+    },
+  }).tick();
+  assert.equal(broadcasts, 0);
+  assert.deepEqual(await f.job(), {
+    phase: "prepared", signed_transaction: f.prepared.encoded, attempts: 1, lease_owner: null,
+  });
+});
+
+test("a serving legacy receiver can durably sign and reconcile an admitted payout after freeze", async (t) => {
+  const f = await legacyPayoutFixture(t, "serving");
+  let landed = false;
+  const worker = f.worker({
+    async payoutExists() { return landed; },
+    async broadcast(encoded) {
+      assert.equal(encoded, f.prepared.encoded);
+      assert.equal((await f.job()).signed_transaction, encoded);
+      await f.db.pool.query("UPDATE deployment_state SET mode='frozen' WHERE singleton");
+      landed = true;
+      return f.prepared.signature;
+    },
+  });
+  assert.equal(await worker.tick(), true);
+  assert.equal((await f.job()).phase, "submitted");
+  assert.equal(await worker.tick(), false);
+  await worker.refundAfterReconciliation(f.id);
+  assert.equal((await f.job()).phase, "released");
+  assert.deepEqual(await f.ledger.balance(f.owner, f.mint), { privateAtoms: "60", reservedAtoms: "0" });
+});
 
 test("a payout landing before an RPC timeout settles after restart without a second payment", async (t) => {
   const f = await fixture();

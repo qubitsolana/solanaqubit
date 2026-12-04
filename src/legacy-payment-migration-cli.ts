@@ -4,6 +4,13 @@ import { Database } from "./database.js";
 import { Fault } from "./domain.js";
 import { Ledger } from "./ledger.js";
 import {
+  activateLegacyReceiver,
+  freezeLegacyReceiver,
+  LEGACY_PAYMENT_ACTIVATION_VERSIONS,
+  type LegacyPaymentActivationEvidence,
+  prepareLegacyPaymentActivation,
+} from "./legacy-payment-activation.js";
+import {
   type LegacyPaymentMigrationEvidence,
   type LegacyPaymentMigrationReview,
   verifyLegacyPaymentMigration,
@@ -17,10 +24,13 @@ import {
 } from "./migration.js";
 
 const usage = [
-  "Review or import a legacy payment snapshot on an isolated receiving ledger.",
+  "Review, import or activate a legacy payment snapshot on its receiving ledger.",
   "check --review FILE --evidence FILE --snapshot FILE",
   "pin --review FILE --schema NAME",
   "apply --review FILE --evidence FILE --snapshot FILE --approval FILE --schema NAME",
+  "activation-check --review FILE --evidence FILE --snapshot FILE --activation FILE --schema NAME",
+  "activate --review FILE --evidence FILE --snapshot FILE --activation FILE --approval FILE --schema NAME",
+  "freeze --review FILE --migration-id HASH --schema NAME",
 ].join("\n");
 
 async function input(path: string) {
@@ -51,6 +61,8 @@ async function main() {
       snapshot: { type: "string" },
       approval: { type: "string" },
       schema: { type: "string" },
+      activation: { type: "string" },
+      "migration-id": { type: "string" },
     },
   });
   if (values.help) {
@@ -59,11 +71,19 @@ async function main() {
   }
   const [action] = positionals;
   const names = tokens.filter((token) => token.kind === "option").map(({ name }) => name);
-  const { review, evidence, snapshot, approval, schema } = values;
-  const valid = action === "check" ? evidence && snapshot && !approval && !schema
-    : action === "pin" ? schema && !evidence && !snapshot && !approval
-      : action === "apply" && evidence && snapshot && approval && schema;
-  if (!valid || !review || positionals.length !== 1 || new Set(names).size !== names.length)
+  const { review, evidence, snapshot, approval, schema, activation } = values;
+  const requiredOptions: Record<string, string[]> = {
+    check: ["review", "evidence", "snapshot"],
+    pin: ["review", "schema"],
+    apply: ["review", "evidence", "snapshot", "approval", "schema"],
+    "activation-check": ["review", "evidence", "snapshot", "activation", "schema"],
+    activate: ["review", "evidence", "snapshot", "activation", "approval", "schema"],
+    freeze: ["review", "migration-id", "schema"],
+  };
+  const required = action && Object.hasOwn(requiredOptions, action) ? requiredOptions[action] : undefined;
+  if (!required || !review || positionals.length !== 1 || names.length !== required.length ||
+      new Set(names).size !== names.length ||
+      required.some((key) => !values[key as keyof typeof values]))
     throw new Fault("invalid_usage", usage);
   const plan = await json<LegacyPaymentMigrationReview>(review);
   if (action === "check" && evidence && snapshot) {
@@ -80,7 +100,10 @@ async function main() {
     ? (await input(process.env.DATABASE_URL_FILE)).trim() : undefined);
   if (!connection || !schema || !/^[a-z][a-z0-9_]*$/.test(schema))
     throw new Fault("invalid_database", "Provide the isolated receiving database and its explicit schema.");
-  const db = new Database(connection, schema, LEGACY_PAYMENT_MIGRATION_VERSIONS);
+  if (schema === "zer0" && action !== "freeze")
+    throw new Fault("isolated_schema_required", "Use a dedicated schema separate from the default payment runtime.");
+  const db = new Database(connection, schema,
+    action === "activate" ? LEGACY_PAYMENT_ACTIVATION_VERSIONS : LEGACY_PAYMENT_MIGRATION_VERSIONS);
   try {
     if (action === "pin") {
       const actual = await readMigrationReceiver(db, plan.source.receiver);
@@ -89,7 +112,17 @@ async function main() {
       await db.migrate();
       await pinLegacyPaymentMigration(db, plan);
       console.log(JSON.stringify({ receivingLedgerId: actual.ledgerId }));
-    } else if (evidence && snapshot && approval) {
+    } else if (action === "freeze") {
+      console.log(JSON.stringify(await freezeLegacyReceiver(db, plan, values["migration-id"]!)));
+    } else if (activation && evidence && snapshot) {
+      const [frozen, imported, observations] = await Promise.all([
+        json<Snapshot>(snapshot), json<LegacyPaymentMigrationEvidence>(evidence), json<LegacyPaymentActivationEvidence>(activation),
+      ]);
+      const result = action === "activation-check"
+        ? await prepareLegacyPaymentActivation(db, frozen, plan, imported, observations)
+        : await activateLegacyReceiver(db, frozen, plan, imported, observations, (await input(approval!)).trim());
+      console.log(JSON.stringify(result));
+    } else if (action === "apply" && evidence && snapshot && approval) {
       const treasury = process.env.TREASURY_WALLET;
       if (!treasury) throw new Fault("invalid_treasury", "Provide the reviewed receiving treasury wallet.");
       const [frozen, proof, signature] = await Promise.all([

@@ -131,6 +131,24 @@ node build/src/legacy-payment-migration-cli.js apply --review review.json --evid
 
 `check` emits the exact message for the approved signer. Store the detached signature in `approval.txt`. Set `DATABASE_URL` or `DATABASE_URL_FILE` for the pinned receiving database. Set `TREASURY_WALLET` to its reviewed treasury for `apply`. The importer rechecks the archives, account observations and signature, then commits the balances and receipts in one transaction. An exact retry returns the existing migration ID. The receiving ledger stays frozen until a separate activation check verifies current custody and writer isolation.
 
+Bind the receiving runtime to the exact ledger with `LEGACY_PAYMENT_SCHEMA` and `LEGACY_PAYMENT_REVIEW_FILE`. The review must match the pinned policy and asset inventory. The runtime checks the Solana genesis, program, vault configuration, asset decimals and settlement operator against that review.
+
+The activation evidence extends the same finalized public archive after the custody transfer. It requires a fresh paused receiving bank, the expected backing and a fresh signed source retirement observation. Once the ledger enters serving mode, the API waits for worker checks from the current activation. New deposits also require a current finalized observation that the receiving vault has opened deposits. Previously finalized deposit receipts can still be credited while new deposits are paused.
+
+### Activate or freeze the receiving ledger
+
+Collect the activation evidence after import. Have both pinned source observers sign the retired source's unchanged checkpoint and the operational fence. Have both pinned custody observers sign the fresh finalized receiving bank and its observation time. The activation file combines those records as `sourceFence` and `publicBank`. The receiving vault is paused during this review. The public archives must extend its recorded transfer without any intervening writes to the custody accounts.
+
+```sh
+node build/src/legacy-payment-migration-cli.js activation-check --review review.json --evidence evidence.json --snapshot snapshot.json --activation activation.json --schema receiving_schema
+node build/src/legacy-payment-migration-cli.js activate --review review.json --evidence evidence.json --snapshot snapshot.json --activation activation.json --approval activate.txt --schema receiving_schema
+node build/src/legacy-payment-migration-cli.js freeze --review review.json --migration-id MIGRATION_ID --schema receiving_schema
+```
+
+Sign the message emitted by `activation-check` and save its detached signature in `activate.txt`. Submit both observations within five minutes. `activate` checks the receiving database clock, exact imported balances and proof, then writes the activation receipt and serving state atomically. Use a dedicated receiving schema and a privileged migration role. Treat the on-chain operator, serving role and migration role as separate authorities.
+
+Emergency freeze closes new payment admissions on that receiver. Reconcile previously admitted on-chain work against its receipts. An exact repeat of the activation command reports the recorded state, including a later emergency freeze.
+
 ## Local verification
 
 Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.

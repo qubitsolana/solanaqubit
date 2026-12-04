@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { PublicKey, SystemProgram } from "@solana/web3.js";
+import { Database } from "../src/database.js";
 import {
   type LegacyDepositCutoverEvidence,
   type LegacyDepositCutoverReview,
@@ -13,6 +14,15 @@ import {
   verifyLegacyDepositCutover,
 } from "../src/legacy-deposit-cutover.js";
 import { legacyDepositEventId } from "../src/legacy-deposit-credit.js";
+import {
+  type LegacyActivationPublicEvidence,
+  legacyActivationPublicObservationMessage,
+  verifyLegacyActivationPublicBank,
+} from "../src/legacy-activation-public-bank.js";
+import {
+  legacyActivationSourceFenceObservationMessage,
+  type LegacyActivationSourceFenceObservation,
+} from "../src/legacy-activation-source-fence.js";
 import {
   type LegacyEscrowCustodyEvidence,
   type LegacyEscrowCustodyReview,
@@ -23,6 +33,13 @@ import {
   type LegacyPaymentMigrationReview,
   verifyLegacyPaymentMigration,
 } from "../src/legacy-payment-migration.js";
+import {
+  activateLegacyReceiver,
+  freezeLegacyReceiver,
+  LEGACY_PAYMENT_ACTIVATION_VERSIONS,
+  type LegacyPaymentActivationEvidence,
+  prepareLegacyPaymentActivation,
+} from "../src/legacy-payment-activation.js";
 import {
   type LegacyReceivingCustodyBinding,
   type LegacyReceivingCustodyEvidence,
@@ -40,6 +57,8 @@ import {
   verifyLegacyWithdrawalCutover,
 } from "../src/legacy-withdrawal-cutover.js";
 import {
+  assertLegacyPaymentRuntimeBinding,
+  assertNativePaymentRuntime,
   importLegacyCustodyApproved,
   PAYMENT_MIGRATION_VERSIONS,
   readMigrationReceiver,
@@ -615,7 +634,7 @@ test("combined cutoff rejects missing, conflicting, and redirected withdrawal ou
   assert.throws(() => verifyLegacyWithdrawalCutover(f.review, f.evidence), /both a finalized payout and refund/);
 });
 
-test("legacy receiving CLI checks both custody proofs and imports exact signed wallet balances once", async (t) => {
+test("legacy receiving CLI imports exact balances and activates or freezes the pinned receiver", async (t) => {
   const db = await databaseFixture(PAYMENT_MIGRATION_VERSIONS);
   t.after(() => db.close());
   const mintId = mint.toBase58();
@@ -667,6 +686,8 @@ test("legacy receiving CLI checks both custody proofs and imports exact signed w
   const evidencePath = join(dir, "evidence.json");
   const snapshotPath = join(dir, "snapshot.json");
   const approvalPath = join(dir, "approval.txt");
+  const activationPath = join(dir, "activation.json");
+  const activationApprovalPath = join(dir, "activation-approval.txt");
   await Promise.all([
     writeFile(reviewPath, JSON.stringify(plan), { mode: 0o600 }),
     writeFile(evidencePath, JSON.stringify(evidence), { mode: 0o600 }),
@@ -675,7 +696,7 @@ test("legacy receiving CLI checks both custody proofs and imports exact signed w
   const args = ["--review", reviewPath, "--evidence", evidencePath, "--snapshot", snapshotPath];
   const cli = (action: string, argv: string[]) => JSON.parse(execFileSync(process.execPath,
     ["build/src/legacy-payment-migration-cli.js", action, ...argv], {
-      encoding: "utf8", env: {
+      encoding: "utf8", stdio: "pipe", env: {
         ...process.env, DATABASE_URL: db.db.pool.options.connectionString!,
         TREASURY_WALLET: db.treasury.publicKey.toBase58(),
       },
@@ -685,7 +706,20 @@ test("legacy receiving CLI checks both custody proofs and imports exact signed w
     ...evidence, receivingVault: receivingEvidence(undefined, "2"),
   }), /disagree on the exact escrow cutoff bank/);
   assert.deepEqual(cli("check", args), proof);
+  await assertNativePaymentRuntime(db.db);
   assert.equal(cli("pin", ["--review", reviewPath, "--schema", db.db.schema]).receivingLedgerId, receiver.ledgerId);
+  await assert.rejects(assertNativePaymentRuntime(db.db), { code: "legacy_runtime_mismatch" });
+  const runtime = {
+    genesisHash: receiver.genesisHash, programId: receiver.programId, configId: receiver.configId,
+    mint: mintId, decimals: 6, operator: vault.vaultReview.operator,
+  };
+  await assertLegacyPaymentRuntimeBinding(db.db, plan, runtime);
+  await assert.rejects(assertLegacyPaymentRuntimeBinding(db.db, plan, {
+    ...runtime, operator: vault.vaultReview.admin,
+  }), { code: "legacy_runtime_mismatch" });
+  await assert.rejects(assertLegacyPaymentRuntimeBinding(db.db, {
+    ...plan, approver: f.custodyReview.observers[1].signer,
+  }, runtime), { code: "legacy_policy_mismatch" });
   const approved = f.approve(proof.approvalMessage);
   await writeFile(approvalPath, approved, { mode: 0o600 });
   const importOnce = () => importLegacyCustodyApproved(db.ledger, f.snapshot, plan, evidence, approved);
@@ -711,6 +745,64 @@ test("legacy receiving CLI checks both custody proofs and imports exact signed w
        FROM deployment_state JOIN payment_legacy_migration_receipt USING (migration_id)`,
   );
   assert.deepEqual(stored, { mode: "frozen", migrationId: proof.snapshotSha256, transfer: proof.receivingTransferSha256 });
+
+  const prior = transfer.review.through;
+  const latest = { slot: prior.slot + 1, blockhash: key(90).toBase58() };
+  const activatedBank = { ...evidence.receivingVault.closing, tip: latest };
+  const quietBlock = { ...latest, parentSlot: prior.slot, previousBlockhash: prior.blockhash, transactions: [] };
+  const pairedBanks = { opening: evidence.receivingVault.opening, closing: activatedBank };
+  const activationBinding = { review: plan, imported: proof, opening: pairedBanks.opening };
+  async function observeActivation(): Promise<LegacyPaymentActivationEvidence> {
+    const { rows: [databaseTime] } = await db.db.pool.query<{ now_ms: string }>(
+      "SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::text AS now_ms",
+    );
+    const observedAtMs = Number(databaseTime!.now_ms);
+    const publicBank: LegacyActivationPublicEvidence = {
+      closing: activatedBank,
+      observedAtMs,
+      archives: [
+        { ...transfer.evidence.archives[0], blocks: [quietBlock] },
+        { ...transfer.evidence.archives[1], blocks: [quietBlock] },
+      ],
+      custodyAttestations: f.observe((name) =>
+        legacyReceivingCustodyObservationMessage({ ...binding, through: latest }, pairedBanks, name)),
+      freshnessAttestations: [],
+    };
+    publicBank.freshnessAttestations = f.observe((name) =>
+      legacyActivationPublicObservationMessage(activationBinding, publicBank, name));
+    const observation: LegacyActivationSourceFenceObservation = {
+      sourceLedgerId: plan.source.source.ledgerId,
+      sourceCheckpoint: plan.source.source.checkpoint,
+      deploymentId: plan.source.deploymentId,
+      sourceReleaseSha256: plan.source.sourceReleaseSha256,
+      genesisHash: plan.payment.channelArchive.genesisHash,
+      writerEpoch: plan.source.writerEpoch,
+      tip: plan.payment.channelArchive.upper,
+      inventorySha256: proof.inventorySha256,
+      observedAtMs,
+      mutationsRevoked: true,
+      ingressStopped: true,
+      priorWritersTerminated: true,
+      inFlightClaims: 0,
+      inFlightPayouts: 0,
+    };
+    return {
+      publicBank,
+      sourceFence: { observation, attestations: f.observe((name) =>
+        legacyActivationSourceFenceObservationMessage(activationBinding, observation, name)) },
+    };
+  }
+  const activation = await observeActivation();
+  const afterImport = activation.publicBank;
+  const clock = { notBeforeMs: afterImport.observedAtMs, nowMs: afterImport.observedAtMs + 50, maxAgeMs: 100 };
+  assert.equal(verifyLegacyActivationPublicBank(activationBinding, activation.publicBank, clock).through.slot, latest.slot);
+  assert.throws(() => verifyLegacyActivationPublicBank(activationBinding, afterImport, {
+    ...clock, nowMs: clock.nowMs + clock.maxAgeMs,
+  }), /trusted freshness window/);
+  assert.throws(() => verifyLegacyActivationPublicBank(activationBinding, {
+    ...afterImport, observedAtMs: afterImport.observedAtMs + 1,
+  }, clock), /valid freshness signature/);
+
   const alternate = { ...evidence, receivingVault: receivingEvidence(100n) };
   const alternateProof = verifyLegacyPaymentMigration(f.snapshot, plan, alternate);
   assert.notEqual(alternateProof.receivingTransferSha256, proof.receivingTransferSha256);
@@ -718,6 +810,81 @@ test("legacy receiving CLI checks both custody proofs and imports exact signed w
     f.approve(alternateProof.approvalMessage)), { code: "legacy_receipt_conflict" });
   await assert.rejects(db.db.pool.query("UPDATE deployment_state SET mode='serving'"), /legacy.*activate/i);
   await assert.rejects(db.db.pool.query("UPDATE deployment_state SET mode='isolated'"), /must remain frozen/);
+
+  const activationDb = new Database(db.db.pool.options.connectionString!, db.db.schema, LEGACY_PAYMENT_ACTIVATION_VERSIONS);
+  t.after(() => activationDb.close());
+  const activationArgs = [...args, "--activation", activationPath, "--schema", db.db.schema];
+  const applyArgs = [...activationArgs, "--approval", activationApprovalPath];
+  await writeFile(activationPath, JSON.stringify(activation), { mode: 0o600 });
+  const prepared = await prepareLegacyPaymentActivation(activationDb, f.snapshot, plan, evidence, activation);
+  assert.deepEqual(cli("activation-check", activationArgs), prepared);
+  const alternateActivation = await observeActivation();
+  const alternateActivationProof = await prepareLegacyPaymentActivation(
+    activationDb, f.snapshot, plan, evidence, alternateActivation,
+  );
+  assert.notEqual(alternateActivationProof.activationProofSha256, prepared.activationProofSha256);
+  const alternateApproval = f.approve(alternateActivationProof.approvalMessage);
+  const activationApproval = f.approve(prepared.approvalMessage);
+  await writeFile(activationApprovalPath, approved, { mode: 0o600 });
+  function cliActivationRejects(stderr: RegExp) {
+    assert.throws(() => cli("activate", applyArgs), (error: unknown) =>
+      error instanceof Error && "stderr" in error && stderr.test(String(error.stderr)));
+  }
+  cliActivationRejects(/activation.*approval/i);
+  const { rows: [notInstalled] } = await db.db.pool.query(
+    "SELECT to_regclass('payment_legacy_activation_receipt') AS receipt_table",
+  );
+  assert.equal(notInstalled!.receipt_table, null);
+  await writeFile(activationApprovalPath, activationApproval, { mode: 0o600 });
+
+  const originalOwner = f.owner.toBase58();
+  const otherOwner = db.bob.publicKey.toBase58();
+  await db.db.pool.query("UPDATE balances SET owner=$1 WHERE owner=$2 AND mint=$3", [otherOwner, originalOwner, mintId]);
+  try {
+    cliActivationRejects(/balance.*(import|snapshot|match)|(import|snapshot).*balance/i);
+  } finally {
+    await db.db.pool.query("UPDATE balances SET owner=$1 WHERE owner=$2 AND mint=$3", [originalOwner, otherOwner, mintId]);
+  }
+
+  const active = cli("activate", applyArgs) as Awaited<ReturnType<typeof activateLegacyReceiver>>;
+  assert.equal(active.mode, "serving");
+  assert.equal(active.migrationId, proof.snapshotSha256);
+  assert.equal(new Date(active.activatedAt).toISOString(), active.activatedAt);
+  assert.equal(await assertLegacyPaymentRuntimeBinding(db.db, plan, runtime), "serving");
+  await db.ledger.transfer({
+    id: "fixture:post-activation-transfer", mint: mintId, owner: originalOwner, recipient: otherOwner, amount: "3",
+  });
+  const retry = () => activateLegacyReceiver(activationDb, f.snapshot, plan, evidence, activation, activationApproval);
+  assert.deepEqual(await Promise.all([retry(), retry()]), [active, active]);
+  await assert.rejects(activateLegacyReceiver(
+    activationDb, f.snapshot, plan, evidence, alternateActivation, alternateApproval,
+  ), /activation/i);
+  const freezeArgs = ["--review", reviewPath, "--migration-id", proof.snapshotSha256, "--schema", db.db.schema];
+  const frozen = { ...active, mode: "frozen" };
+  assert.deepEqual(cli("freeze", freezeArgs), frozen);
+  assert.equal(await assertLegacyPaymentRuntimeBinding(db.db, plan, runtime), "frozen");
+  assert.deepEqual(await freezeLegacyReceiver(activationDb, plan, proof.snapshotSha256), frozen);
+  assert.deepEqual(await retry(), frozen);
+  await assert.rejects(activateLegacyReceiver(
+    activationDb, f.snapshot, plan, evidence, alternateActivation, alternateApproval,
+  ), /activation/i);
+  await assert.rejects(db.db.pool.query("UPDATE deployment_state SET mode='serving'"), /cannot be replayed/);
+  await assert.rejects(db.ledger.transfer({
+    id: "fixture:post-freeze-transfer", mint: mintId, owner: originalOwner, recipient: otherOwner, amount: "1",
+  }), { code: "frozen" });
+  const { rows: [final] } = await db.db.pool.query(
+    `SELECT d.mode, d.activated_at, r.activation_proof_sha256, r.source_fence_sha256, r.public_bank_sha256,
+            (SELECT count(*)::integer FROM payment_legacy_activation_receipt) AS receipts
+       FROM deployment_state d JOIN payment_legacy_activation_receipt r USING (migration_id) WHERE d.singleton`,
+  );
+  assert.deepEqual(final, {
+    mode: "frozen", activated_at: new Date(active.activatedAt), receipts: 1,
+    activation_proof_sha256: prepared.activationProofSha256,
+    source_fence_sha256: prepared.sourceFenceSha256,
+    public_bank_sha256: prepared.publicBankSha256,
+  });
+  assert.deepEqual(await db.ledger.balance(originalOwner, mintId), { privateAtoms: "55", reservedAtoms: "0" });
+  assert.deepEqual(await db.ledger.balance(otherOwner, mintId), { privateAtoms: "3", reservedAtoms: "0" });
 });
 
 test("combined cutoff requires a continuous release fence and a unique reviewed nonce map", () => {

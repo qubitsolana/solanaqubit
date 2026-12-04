@@ -14,6 +14,9 @@ import { TransitSigner } from "./signer.js";
 import { DepositObserver } from "./deposits.js";
 import { reconcileCustody } from "./reconciliation.js";
 import { assertSolanaGenesis } from "./network.js";
+import type { LegacyPaymentMigrationReview } from "./legacy-payment-migration.js";
+import { legacyReceiverDepositsPaused } from "./legacy-receiving-custody.js";
+import { assertLegacyPaymentRuntimeBinding, assertNativePaymentRuntime, LEGACY_PAYMENT_MIGRATION_VERSIONS } from "./migration.js";
 
 function required(key: string): string {
   const value =
@@ -31,7 +34,18 @@ if (action === "--help" || action === "help") {
   );
   process.exit(0);
 }
-const db = new Database(required("DATABASE_URL"));
+const legacyReviewFile = process.env.LEGACY_PAYMENT_REVIEW_FILE;
+const legacySchema = process.env.LEGACY_PAYMENT_SCHEMA;
+if (Boolean(legacyReviewFile) !== Boolean(legacySchema))
+  throw new Error("Configure both LEGACY_PAYMENT_REVIEW_FILE and LEGACY_PAYMENT_SCHEMA.");
+const legacyReview = legacyReviewFile
+  ? JSON.parse(await readFile(legacyReviewFile, "utf8")) as LegacyPaymentMigrationReview
+  : undefined;
+if (action === "migrate" && legacyReview)
+  throw new Error("Use the separate review and import commands for the legacy receiving schema.");
+const db = new Database(required("DATABASE_URL"), legacyReview ? legacySchema : undefined,
+  legacyReview ? LEGACY_PAYMENT_MIGRATION_VERSIONS : undefined);
+if (!legacyReview) await assertNativePaymentRuntime(db);
 if (action === "migrate") {
   await db.migrate();
   await db.close();
@@ -40,7 +54,8 @@ if (action === "migrate") {
   if (!["localnet", "devnet", "mainnet-beta"].includes(network))
     throw new Error("Invalid network");
   const connection = new Connection(required("SOLANA_RPC_URL"), "finalized");
-  assertSolanaGenesis(network, await connection.getGenesisHash());
+  const genesisHash = await connection.getGenesisHash();
+  assertSolanaGenesis(network, genesisHash);
   const vault = new VaultClient(
     connection,
     required("VAULT_PROGRAM_ID"),
@@ -48,46 +63,75 @@ if (action === "migrate") {
   );
   const ledger = new Ledger(db, required("TREASURY_WALLET"));
   const mint = required("ASSET_MINT");
-  await ledger.addAsset(
-    mint,
-    process.env.ASSET_SYMBOL ?? "USDC",
-    Number(process.env.ASSET_DECIMALS ?? 6),
-  );
+  const decimals = Number(process.env.ASSET_DECIMALS ?? 6);
+  const operator = action === "worker" ? required("OPERATOR_PUBLIC_KEY") : undefined;
+  let legacyMode: string | undefined;
+  if (legacyReview) {
+    legacyMode = await assertLegacyPaymentRuntimeBinding(db, legacyReview, {
+      genesisHash, programId: vault.program.toBase58(), configId: vault.config.toBase58(), mint, decimals, operator,
+    });
+  } else {
+    await ledger.addAsset(mint, process.env.ASSET_SYMBOL ?? "USDC", decimals);
+  }
   if (action === "observe") {
+    if (legacyReview && legacyMode !== "serving")
+      throw new Error("Wait for the guarded legacy receiver activation before observing deposits.");
     const receipt = required("DEPOSIT_RECEIPT");
     const command = await vault.verifiedDeposit(receipt);
     console.log(JSON.stringify(await ledger.deposit(command, receipt)));
     await db.close();
-  } else if (action === "worker") {
+  } else if (action === "worker" && operator) {
     const signer = new TransitSigner(
-      required("OPERATOR_PUBLIC_KEY"),
+      operator,
       required("VAULT_ADDRESS"),
       required("VAULT_SIGNER_KEY"),
       required("VAULT_TOKEN_FILE"),
     );
-    const worker = new SettlementWorker(db, ledger, vault, signer);
+    const worker = new SettlementWorker(db, ledger, vault, signer, Boolean(legacyReview));
     const observer = new DepositObserver(db, ledger, vault);
-    const health = async (component: string, healthy: boolean) => {
+    const components = legacyReview ? ["observer", "settlement", "reconciliation", "deposit_admission"]
+      : ["observer", "settlement", "reconciliation"];
+    const health = async (component: typeof components[number], healthy: boolean, startedAt?: string) => {
       await db.pool.query(
-        "INSERT INTO runtime_health(component,healthy) VALUES($1,$2) ON CONFLICT(component) DO UPDATE SET healthy=EXCLUDED.healthy,checked_at=now()",
-        [component, healthy],
+        `INSERT INTO runtime_health(component,healthy,checked_at)
+           VALUES($1,$2,COALESCE($3::timestamptz,clock_timestamp()))
+         ON CONFLICT(component) DO UPDATE SET healthy=EXCLUDED.healthy,checked_at=EXCLUDED.checked_at`,
+        [component, healthy, startedAt],
       );
     };
     while (true) {
       try {
+        const admission = legacyReview
+          ? (await db.pool.query<{ mode: string; started_at: string }>(
+            "SELECT mode,clock_timestamp()::text AS started_at FROM deployment_state WHERE singleton",
+          )).rows[0]
+          : undefined;
+        if (legacyReview && admission?.mode !== "serving") {
+          for (const component of components) await health(component, false);
+          await setTimeout(1500);
+          continue;
+        }
+        const startedAt = admission?.started_at;
+        if (legacyReview) {
+          const config = await connection.getAccountInfo(vault.config, "finalized");
+          if (!config || !config.owner.equals(vault.program) || config.executable)
+            throw new Error("The reviewed receiving vault configuration is unavailable.");
+          await health("deposit_admission", !legacyReceiverDepositsPaused(
+            config.data, legacyReview.source.receiver, legacyReview.receivingVault,
+          ), startedAt);
+        }
         await observer.tick();
-        await health("observer", true);
+        await health("observer", true, startedAt);
         const mode = (
           await db.pool.query(
             "SELECT mode FROM deployment_state WHERE singleton",
           )
         ).rows[0]?.mode;
-        if (
+        const canSettle =
           mode === "serving" ||
-          (network === "localnet" && mode === "isolated")
-        )
-          await worker.tick();
-        await health("settlement", true);
+          (!legacyReview && network === "localnet" && mode === "isolated");
+        if (canSettle) await worker.tick();
+        await health("settlement", canSettle || !legacyReview, startedAt);
         const reconciled = await reconcileCustody(ledger, async (asset) => {
           const backing = await connection.getTokenAccountBalance(
             (await import("./vault.js")).tokenAddress(
@@ -98,9 +142,9 @@ if (action === "migrate") {
           );
           return backing.value.amount;
         });
-        await health("reconciliation", reconciled);
+        await health("reconciliation", reconciled, startedAt);
       } catch {
-        for (const component of ["observer", "settlement", "reconciliation"])
+        for (const component of components)
           await health(component, false);
         console.error("Worker check failed; public writes remain gated.");
       }
@@ -133,10 +177,11 @@ if (action === "migrate") {
       vault,
       mint,
       symbol: process.env.ASSET_SYMBOL ?? "USDC",
-      decimals: Number(process.env.ASSET_DECIMALS ?? 6),
+      decimals,
       network: network as "localnet" | "devnet" | "mainnet-beta",
       origin: required("APP_ORIGIN"),
       feeAtoms: fee,
+      legacyReceiver: Boolean(legacyReview),
     });
     server.listen(
       Number(process.env.PORT ?? 4400),

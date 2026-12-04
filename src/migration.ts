@@ -168,6 +168,16 @@ async function usesLegacyPolicy(tx: Tx): Promise<boolean> {
   return result?.enabled === true;
 }
 
+export async function assertNativePaymentRuntime(db: Database): Promise<void> {
+  await db.atomic(async (tx) => {
+    const { rows: [schema] } = await tx.query<{ exists: boolean }>(
+      "SELECT to_regclass('schema_migrations') IS NOT NULL AS exists",
+    );
+    if (schema?.exists && await usesLegacyPolicy(tx))
+      throw new Fault("legacy_runtime_mismatch", "Start this legacy payment schema with its pinned runtime review.", 409);
+  });
+}
+
 function policyValues(policy: LegacyPolicy) {
   return [
     policy.receivingLedgerId, policy.sourceLedgerId, policy.sourceCheckpoint,
@@ -307,6 +317,50 @@ export async function pinLegacyPaymentMigration(db: Database, review: LegacyPaym
       policyValues(policy),
     );
     await assertLegacyPolicy(tx, policy);
+  });
+}
+
+export async function assertLegacyPaymentRuntimeBinding(
+  db: Database,
+  review: LegacyPaymentMigrationReview,
+  runtime: { genesisHash: string; programId: string; configId: string; mint: string; decimals: number; operator?: string },
+): Promise<string> {
+  requireMigrationSchema(db);
+  const { legacyPaymentMigrationPolicy } = await import("./legacy-payment-migration.js");
+  const policy = legacyPaymentMigrationPolicy(review);
+  const { receiver } = review.source;
+  if (runtime.genesisHash !== receiver.genesisHash || runtime.programId !== receiver.programId ||
+      runtime.configId !== receiver.configId ||
+      !receiver.assets.some(({ mint, decimals }) => mint === runtime.mint && decimals === runtime.decimals) ||
+      (runtime.operator !== undefined && runtime.operator !== review.receivingVault.operator))
+    throw new Fault("legacy_runtime_mismatch", "This runtime configuration differs from the reviewed legacy receiver.", 409);
+  return db.atomic(async (tx) => {
+    const { rows: [state] } = await tx.query<{ mode: string; migration_id: string | null }>(
+      "SELECT mode,migration_id FROM deployment_state WHERE singleton",
+    );
+    if (!state)
+      throw new Fault("migration_not_prepared", "This ledger has no deployment state.");
+    if (!(await usesLegacyPolicy(tx)) || (await ledgerId(tx)) !== policy.receivingLedgerId)
+      throw new Fault("legacy_runtime_mismatch", "Use the exact legacy receiving ledger for this runtime.", 409);
+    await assertLegacyPolicy(tx, policy);
+    await assertAssets(tx, receiver);
+    if (state.mode === "serving") {
+      const activation = await tx.query(
+        "SELECT 1 FROM schema_migrations WHERE version=18",
+      );
+      if (!state.migration_id || !activation.rowCount)
+        throw new Fault("legacy_runtime_mismatch", "The legacy receiver has no guarded service activation.", 409);
+      const receipt = await tx.query(
+        `SELECT 1 FROM payment_legacy_activation_receipt a
+           JOIN deployment_state d ON d.singleton AND d.migration_id=a.migration_id AND d.activated_at=a.activated_at
+           JOIN payment_legacy_migration_receipt i ON i.migration_id=a.migration_id AND i.approval_sha256=a.import_approval_sha256
+          WHERE a.receiving_ledger_id=$1 AND a.receiver_manifest_sha256=$2 AND a.approver=$3`,
+        [policy.receivingLedgerId, policy.receiverManifestSha256, policy.approver],
+      );
+      if (!receipt.rowCount)
+        throw new Fault("legacy_runtime_mismatch", "The service state differs from the reviewed activation receipt.", 409);
+    }
+    return state.mode;
   });
 }
 
