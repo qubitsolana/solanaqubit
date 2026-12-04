@@ -19,11 +19,12 @@ import { KEY_SPACE } from "../src/quantum/vault.js";
 import { discriminator } from "../src/vault.js";
 
 const cli = fileURLToPath(new URL("../src/quantum/cli.js", import.meta.url));
+const hardenedRuntime = ["--jitless", "--disable-proto=throw"];
 const databaseFixture = "postgresql://zer0_candidate:local-test-only@127.0.0.1:55439/zer0_candidate";
 
 function run(argv: string[], env: NodeJS.ProcessEnv = {}) {
   return new Promise<{ status: number; stdout: string; stderr: string }>((resolve, reject) => {
-    execFile(process.execPath, [cli, ...argv], { env, timeout: 10_000 }, (error, stdout, stderr) => {
+    execFile(process.execPath, [...hardenedRuntime, cli, ...argv], { env, timeout: 10_000 }, (error, stdout, stderr) => {
       if (error && typeof error.code !== "number") {
         reject(error);
         return;
@@ -254,7 +255,7 @@ test("startup migrates a fresh database and serves health until a clean shutdown
   assert.ok(!f.rpcCalls.includes("getProgramAccounts"));
   assert.deepEqual(f.signerCalls, ["GET /v1/public-key"]);
   await f.releasePort();
-  const child = spawn(process.execPath, [cli], { env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [...hardenedRuntime, cli], { env, stdio: ["ignore", "pipe", "pipe"] });
   const closed = once(child, "close");
   let stderr = "";
   child.stderr.setEncoding("utf8").on("data", (value: string) => { stderr += value; });

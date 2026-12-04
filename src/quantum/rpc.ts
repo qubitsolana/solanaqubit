@@ -1,4 +1,8 @@
-import { Connection } from "@solana/web3.js";
+import { createRequire } from "node:module";
+import { Connection, type FetchFn } from "@solana/web3.js";
+
+// Node 24 global fetch can require WebAssembly, which the protected --jitless runtime disables.
+export const nativeHttpFetch = createRequire(import.meta.url)("node-fetch") as FetchFn;
 
 export function createQuantumRpcConnection(
   endpoint: string,
@@ -10,6 +14,7 @@ export function createQuantumRpcConnection(
 ): Connection {
   return new Connection(endpoint, {
     commitment: "finalized",
+    fetch: nativeHttpFetch,
     disableRetryOnRateLimit: true,
     httpAgent: false,
     fetchMiddleware(info, init, fetch) {
