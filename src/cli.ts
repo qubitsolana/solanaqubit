@@ -16,6 +16,7 @@ import { reconcileCustody } from "./reconciliation.js";
 import { assertSolanaGenesis } from "./network.js";
 import type { LegacyPaymentMigrationReview } from "./legacy-payment-migration.js";
 import { legacyReceiverDepositsPaused } from "./legacy-receiving-custody.js";
+import { assertLegacyRuntimePrivileges } from "./legacy-runtime-privileges.js";
 import { assertLegacyPaymentRuntimeBinding, assertNativePaymentRuntime, LEGACY_PAYMENT_MIGRATION_VERSIONS } from "./migration.js";
 
 function required(key: string): string {
@@ -45,7 +46,8 @@ if (action === "migrate" && legacyReview)
   throw new Error("Use the separate review and import commands for the legacy receiving schema.");
 const db = new Database(required("DATABASE_URL"), legacyReview ? legacySchema : undefined,
   legacyReview ? LEGACY_PAYMENT_MIGRATION_VERSIONS : undefined);
-if (!legacyReview) await assertNativePaymentRuntime(db);
+if (legacyReview) await assertLegacyRuntimePrivileges(db);
+else await assertNativePaymentRuntime(db);
 if (action === "migrate") {
   await db.migrate();
   await db.close();
@@ -99,11 +101,12 @@ if (action === "migrate") {
         [component, healthy, startedAt],
       );
     };
+    let checkedActivation: string | undefined;
     while (true) {
       try {
         const admission = legacyReview
-          ? (await db.pool.query<{ mode: string; started_at: string }>(
-            "SELECT mode,clock_timestamp()::text AS started_at FROM deployment_state WHERE singleton",
+          ? (await db.pool.query<{ mode: string; started_at: string; activation: string | null }>(
+            "SELECT mode,clock_timestamp()::text AS started_at,activated_at::text AS activation FROM deployment_state WHERE singleton",
           )).rows[0]
           : undefined;
         if (legacyReview && admission?.mode !== "serving") {
@@ -113,6 +116,11 @@ if (action === "migrate") {
         }
         const startedAt = admission?.started_at;
         if (legacyReview) {
+          if (!admission?.activation) throw new Error("The legacy worker requires a recorded activation.");
+          if (admission.activation !== checkedActivation) {
+            await assertLegacyRuntimePrivileges(db);
+            checkedActivation = admission.activation;
+          }
           const config = await connection.getAccountInfo(vault.config, "finalized");
           if (!config || !config.owner.equals(vault.program) || config.executable)
             throw new Error("The reviewed receiving vault configuration is unavailable.");

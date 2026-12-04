@@ -149,6 +149,8 @@ Sign the message emitted by `activation-check` and save its detached signature i
 
 Emergency freeze closes new payment admissions on that receiver. Reconcile previously admitted on-chain work against its receipts. An exact repeat of the activation command reports the recorded state, including a later emergency freeze.
 
+Use a PostgreSQL 16 or later service login with read access to the migration and activation records. Give ledger workers the usual payment-table grants and column-level `UPDATE (singleton)` on `deployment_state` for row locking. Keep ownership, schema creation and writes to migration and activation metadata with the migration role. Check grants inherited by the service login and roles it can assume. [PostgreSQL row locking](https://www.postgresql.org/docs/16/sql-select.html) · [Privilege inspection](https://www.postgresql.org/docs/16/functions-info.html)
+
 ## Local verification
 
 Use Node.js 24–26, Docker for the disposable PostgreSQL database, and Agave 4.2.0 with SBF platform-tools v1.54. The named Compose project starts a database on port 55439. The validator suite uses fresh test keys and separate loopback ports and refuses public-chain genesis hashes.
