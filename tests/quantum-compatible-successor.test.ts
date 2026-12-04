@@ -47,11 +47,13 @@ import {
   resumeSourceMigration,
   settleSourceMigration,
   SOURCE_MIGRATION_CORROBORATION_VERSIONS,
+  SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS,
   type SourceMigrationHold,
 } from "../src/quantum/source-migration-rehearsal.js";
 import {
-  creditSuccessorReceipt, pinSuccessorReceiptRehearsal,
-  resumeReviewedSuccessorByReceipt, SUCCESSOR_CORROBORATION_VERSIONS, type SuccessorReceiptRehearsal,
+  creditSuccessorReceipt, pinSuccessorReceiptRehearsal, readSuccessorMigrationLedgerId,
+  resumeReviewedSuccessorByReceipt, SUCCESSOR_CORROBORATION_VERSIONS, SUCCESSOR_PINNED_LEDGER_VERSIONS,
+  type SuccessorReceiptRehearsal,
   type SuccessorReceiptCredit,
 } from "../src/quantum/successor-receipt-credit.js";
 import { QuantumVault } from "../src/quantum/vault.js";
@@ -153,10 +155,22 @@ async function serveMigrationEvidence(
   return { url: `http://127.0.0.1:${address.port}`, requests };
 }
 
-for (const handoff of [false, true]) test(
-  handoff
-    ? "independent finalized views corroborate source settlement and exactly one compiled successor credit"
-    : "compiled vaults and two ledgers reconcile a real migration and a payout requiring the successor keys",
+const rehearsals = [
+  {
+    title: "compiled vaults reconcile a real migration and a payout requiring the successor keys",
+    handoff: false, pinnedReceiver: false,
+  },
+  {
+    title: "independent finalized views corroborate source settlement and exactly one compiled successor credit",
+    handoff: true, pinnedReceiver: false,
+  },
+  {
+    title: "a compiled migration receipt credits its pinned receiving ledger only",
+    handoff: true, pinnedReceiver: true,
+  },
+];
+for (const { title, handoff, pinnedReceiver } of rehearsals) test(
+  title,
   {
     timeout: 180_000,
     skip: SUCCESSOR_ELF
@@ -288,27 +302,54 @@ for (const handoff of [false, true]) test(
       f.operatorRecord, command, f.sign(f.operator, command),
     );
     const suffix = randomBytes(6).toString("hex");
-    const sourceVersions = handoff ? SOURCE_MIGRATION_CORROBORATION_VERSIONS : [1, 2, 6, 7, 8, 9];
-    const successorVersions = handoff ? [1, 2, 5, 13] : [1, 2, 5];
+    const sourceVersions = pinnedReceiver ? SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS
+      : handoff ? SOURCE_MIGRATION_CORROBORATION_VERSIONS : [1, 2, 6, 7, 8, 9];
+    const successorVersions = pinnedReceiver ? SUCCESSOR_PINNED_LEDGER_VERSIONS
+      : handoff ? SUCCESSOR_CORROBORATION_VERSIONS : [1, 2, 5];
     const sourceDb = new Database(DATABASE, `qubit_source_rehearsal_${suffix}`, sourceVersions);
     const successorDb = new Database(DATABASE, `qubit_successor_rehearsal_${suffix}`, successorVersions);
+    const otherSuccessorDb = pinnedReceiver
+      ? new Database(DATABASE, `qubit_successor_rehearsal_${suffix}_other`, successorVersions)
+      : null;
+    const databases = otherSuccessorDb ? [sourceDb, successorDb, otherSuccessorDb] : [sourceDb, successorDb];
     t.after(async () => {
       try {
-        await sourceDb.pool.query(`DROP SCHEMA IF EXISTS ${sourceDb.schema}, ${successorDb.schema} CASCADE`);
+        await sourceDb.pool.query(`DROP SCHEMA IF EXISTS ${databases.map((db) => db.schema).join(", ")} CASCADE`);
       } finally {
-        await Promise.all([sourceDb.close(), successorDb.close()]);
+        await Promise.all(databases.map((db) => db.close()));
       }
     });
     const validate = (value: unknown) => new PublicKey(value as string).toBase58();
     const sourceLedger = new Ledger(sourceDb, deployment.sourceConfigId, validate);
     const successorLedger = new Ledger(successorDb, deployment.successorConfigId, validate);
-    await Promise.all([sourceDb.migrate(), successorDb.migrate()]);
+    const otherSuccessorLedger = otherSuccessorDb ? new Ledger(otherSuccessorDb, deployment.successorConfigId, validate) : null;
+    await Promise.all(databases.map((db) => db.migrate()));
+    if (pinnedReceiver) {
+      await assert.rejects(readSuccessorMigrationLedgerId(successorDb, deployment), /not pinned/);
+    }
     await Promise.all([
-      pinSourceMigrationRehearsal(sourceDb, deployment),
       pinSuccessorReceiptRehearsal(successorDb, deployment),
       sourceLedger.addAsset(SOL_ASSET, "SOL", 9),
       successorLedger.addAsset(SOL_ASSET, "SOL", 9),
     ]);
+    if (otherSuccessorDb && otherSuccessorLedger) {
+      await pinSuccessorReceiptRehearsal(otherSuccessorDb, deployment);
+      await otherSuccessorLedger.addAsset(SOL_ASSET, "SOL", 9);
+      const [reviewedLedgerId, otherLedgerId] = await Promise.all([
+        readSuccessorMigrationLedgerId(successorDb, deployment),
+        readSuccessorMigrationLedgerId(otherSuccessorDb, deployment),
+      ]);
+      assert.notEqual(reviewedLedgerId, otherLedgerId);
+      await assert.rejects(pinSourceMigrationRehearsal(sourceDb, deployment), /receiving ledger/i);
+      await pinSourceMigrationRehearsal(sourceDb, deployment, reviewedLedgerId);
+      await pinSourceMigrationRehearsal(sourceDb, deployment, reviewedLedgerId);
+      await assert.rejects(
+        pinSourceMigrationRehearsal(sourceDb, deployment, otherLedgerId),
+        /pinned to a different receiving ledger/i,
+      );
+    } else {
+      await pinSourceMigrationRehearsal(sourceDb, deployment);
+    }
     const depositAddress = f.vault.receiptAddress(depositNonce, "in").toBase58();
     const deposit = await f.vault.receipt(depositAddress);
     assert.equal(deposit.policy, f.policy);
@@ -585,6 +626,7 @@ for (const handoff of [false, true]) test(
       ]);
       const resume = (receipt = hold.receiptAddress, databaseUrl = DATABASE) => runChild(process.execPath, [
         recoveryCli, "--schema", sourceDb.schema, "--receipt", receipt,
+        ...(pinnedReceiver ? ["--pinned-receiver"] : []),
         "--min-context-slot", String(receiptSlot),
       ], { env: {
         DATABASE_URL: databaseUrl, MIGRATION_RPC_URL: rpc.url, MIGRATION_WITNESS_RPC_URL: witness.url,
@@ -659,7 +701,29 @@ for (const handoff of [false, true]) test(
     const creditSuccessor = () => creditReviewedMigrationSuccessor(
       resumedSource, resumedSuccessor, deployment, creditRpc, command, target, review, 0, successorWitness,
     );
+    const rejectOtherReceiver = async () => {
+      assert.ok(otherSuccessorDb && otherSuccessorLedger);
+      const reads = [creditReads, witnessCreditReads];
+      await assert.rejects(creditReviewedMigrationSuccessor(
+        resumedSource, otherSuccessorDb, deployment, creditRpc, command, target, review, 0, successorWitnessRpc,
+      ), /pinned to a different receiving ledger/i);
+      await assert.rejects(resumeReviewedSuccessorByReceipt(
+        resumedSource, otherSuccessorDb, creditRpc, successorWitnessRpc, hold.receiptAddress, { suite: 1, review },
+      ), /pinned to a different receiving ledger/i);
+      assert.deepEqual([creditReads, witnessCreditReads], reads);
+      assert.deepEqual(await otherSuccessorLedger.balance(policy, SOL_ASSET), {
+        privateAtoms: "0", reservedAtoms: "0",
+      });
+    };
     if (handoff) {
+      if (pinnedReceiver) {
+        await rejectOtherReceiver();
+        const legacyReceiver = new Database(DATABASE, successorDb.schema, SUCCESSOR_CORROBORATION_VERSIONS);
+        t.after(() => legacyReceiver.close());
+        await assert.rejects(resumeReviewedSuccessorByReceipt(
+          resumedSource, legacyReceiver, creditRpc, successorWitnessRpc, hold.receiptAddress, { suite: 1, review },
+        ), /must both use receiving-ledger pinning/);
+      }
       await assert.rejects(creditSuccessorReceipt(resumedSuccessor, deployment, {
         getGenesisHash: creditRpc.getGenesisHash,
         async getAccountInfoAndContext(key: PublicKey) {
@@ -752,6 +816,7 @@ for (const handoff of [false, true]) test(
       const creditFromOperator = async (receipt = hold.receiptAddress) => {
         const { stdout, stderr } = await runChild(process.execPath, [
           successorCli, "--source-schema", sourceDb.schema, "--successor-schema", successorDb.schema,
+          ...(pinnedReceiver ? ["--pinned-receiver"] : []),
           "--receipt", receipt, "--review-file", reviewFile, "--min-context-slot", String(receiptSlot),
         ], { env: {
           DATABASE_URL: DATABASE, MIGRATION_RPC_URL: firstProvider.url, MIGRATION_WITNESS_RPC_URL: secondProvider.url,
@@ -781,6 +846,18 @@ for (const handoff of [false, true]) test(
     assert.deepEqual(retriedCredit, credit);
     assert.deepEqual(await creditSuccessor(), credit);
     if (handoff) {
+      if (pinnedReceiver) {
+        await rejectOtherReceiver();
+        const ledgerId = await readSuccessorMigrationLedgerId(successorDb, deployment);
+        const sourcePin = await sourceDb.pool.query(
+          "SELECT successor_ledger_id FROM source_migration_holds WHERE receipt_address=$1", [hold.receiptAddress],
+        );
+        const receiverPin = await successorDb.pool.query(
+          "SELECT successor_ledger_id FROM successor_receipt_credits WHERE receipt_address=$1", [hold.receiptAddress],
+        );
+        assert.deepEqual(sourcePin.rows, [{ successor_ledger_id: ledgerId }]);
+        assert.deepEqual(receiverPin.rows, sourcePin.rows);
+      }
       assert.ok(creditReads > beforeCreditReads);
       assert.ok(witnessCreditReads > beforeWitnessReads);
       const offline = {
@@ -883,6 +960,13 @@ for (const handoff of [false, true]) test(
       assert.deepEqual(await upgradedLedger.audit(), [{
         mint: SOL_ASSET, backing: "0", liabilities: "0", balanced: true,
       }]);
+    } else if (!pinnedReceiver) {
+      const newSource = new Database(DATABASE, sourceDb.schema, SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS);
+      const newSuccessor = new Database(DATABASE, successorDb.schema, SUCCESSOR_PINNED_LEDGER_VERSIONS);
+      t.after(() => Promise.all([newSource.close(), newSuccessor.close()]));
+      await assert.rejects(newSource.migrate(), /no migration holds/);
+      await assert.rejects(newSuccessor.migrate(), /no receipt credits/);
+      assert.deepEqual(await creditSuccessor(), credit);
     }
     t.diagnostic(`Compatible ML-DSA-44 successor ELF SHA-256 ${hash(elf).toString("hex")}; migration ${migrationCu} CU; payout ${payoutCu} CU.`);
   },

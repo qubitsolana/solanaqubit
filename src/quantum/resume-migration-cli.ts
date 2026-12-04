@@ -3,13 +3,15 @@ import { PublicKey } from "@solana/web3.js";
 import { Database } from "../database.js";
 import { createSignerConnection } from "./signer-rpc.js";
 import {
-  resumeSourceMigration, SOURCE_MIGRATION_CORROBORATION_VERSIONS, SOURCE_MIGRATION_RESUME_VERSIONS,
+  resumeSourceMigration, SOURCE_MIGRATION_CORROBORATION_VERSIONS,
+  SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS, SOURCE_MIGRATION_RESUME_VERSIONS,
 } from "./source-migration-rehearsal.js";
 
-const usage = `Usage: npm run --silent quantum:resume-migration -- --schema SCHEMA --receipt ADDRESS [--min-context-slot SLOT]
+const usage = `Usage: npm run --silent quantum:resume-migration -- --schema SCHEMA --receipt ADDRESS [--min-context-slot SLOT] [--pinned-receiver]
 Resume a stored hold in an existing isolated migration rehearsal.
 Set DATABASE_URL to the rehearsal database and MIGRATION_RPC_URL to its Solana RPC.
-Set MIGRATION_WITNESS_RPC_URL to a separately operated RPC origin for a version 12 rehearsal.
+Set MIGRATION_WITNESS_RPC_URL to a separately operated RPC origin for version 12 or 14.
+Use --pinned-receiver to resume a version 14 source ledger.
 Output is one JSON result with state reserved, debited, expired, or not_found.`;
 
 class InputError extends Error {}
@@ -22,6 +24,7 @@ function options() {
       options: {
         help: { type: "boolean" }, schema: { type: "string" },
         receipt: { type: "string" }, "min-context-slot": { type: "string", default: "0" },
+        "pinned-receiver": { type: "boolean" },
       },
     });
   } catch {
@@ -29,7 +32,7 @@ function options() {
   }
   const names = parsed.tokens.filter((token) => token.kind === "option").map(({ name }) => name);
   if (new Set(names).size !== names.length) throw new InputError("Supply each recovery option once.");
-  const { help, schema, receipt, "min-context-slot": slot } = parsed.values;
+  const { help, schema, receipt, "min-context-slot": slot, "pinned-receiver": pinnedReceiver } = parsed.values;
   if (help) return null;
   if (!schema || !/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(schema))
     throw new InputError("Supply the name of a dedicated source rehearsal schema.");
@@ -42,7 +45,7 @@ function options() {
   const minContextSlot = Number(slot);
   if (!/^(0|[1-9][0-9]*)$/.test(slot ?? "") || !Number.isSafeInteger(minContextSlot))
     throw new InputError("Supply a nonnegative, safe integer for the minimum finalized slot.");
-  return { schema, receipt, minContextSlot };
+  return { schema, receipt, minContextSlot, pinnedReceiver };
 }
 
 function databaseUrl(): string {
@@ -74,8 +77,11 @@ async function main(): Promise<void> {
   const primary = rpcConnection("MIGRATION_RPC_URL");
   const witness = process.env.MIGRATION_WITNESS_RPC_URL === undefined
     ? undefined : rpcConnection("MIGRATION_WITNESS_RPC_URL");
+  if (args.pinnedReceiver && !witness)
+    throw new InputError("Set MIGRATION_WITNESS_RPC_URL for a pinned receiving ledger.");
   if (witness?.origin === primary.origin) throw new InputError("Use distinct primary and witness RPC origins.");
-  const versions = witness ? SOURCE_MIGRATION_CORROBORATION_VERSIONS : SOURCE_MIGRATION_RESUME_VERSIONS;
+  const versions = args.pinnedReceiver ? SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS
+    : witness ? SOURCE_MIGRATION_CORROBORATION_VERSIONS : SOURCE_MIGRATION_RESUME_VERSIONS;
   const db = new Database(url, args.schema, versions);
   let result;
   try {
@@ -89,6 +95,7 @@ async function main(): Promise<void> {
 const recoveryMessages = new Set([
   "Source migration requires an isolated ledger.",
   "Source migration rehearsal schema versions do not match the database.",
+  "The source migration requires a pinned receiving ledger.",
   "This legacy hold requires its original reviewed plan.",
   "The finalized migration succeeded but its required receipt is missing.",
   "The RPCs did not corroborate the finalized migration transaction.",

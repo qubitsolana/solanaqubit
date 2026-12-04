@@ -6,15 +6,19 @@ import { Database } from "../database.js";
 import { requireIndependentMigrationWitness } from "./migration-corroboration.js";
 import type { SlhRecoveryContinuation } from "./migration-successor-observation.js";
 import { createSignerConnection } from "./signer-rpc.js";
-import { SOURCE_MIGRATION_CORROBORATION_VERSIONS } from "./source-migration-rehearsal.js";
 import {
-  resumeReviewedSuccessorByReceipt, SUCCESSOR_CORROBORATION_VERSIONS, type SuccessorCreditReview,
+  SOURCE_MIGRATION_CORROBORATION_VERSIONS, SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS,
+} from "./source-migration-rehearsal.js";
+import {
+  resumeReviewedSuccessorByReceipt, SUCCESSOR_CORROBORATION_VERSIONS, SUCCESSOR_PINNED_LEDGER_VERSIONS,
+  type SuccessorCreditReview,
 } from "./successor-receipt-credit.js";
 
-const usage = `Usage: npm run --silent quantum:resume-successor -- --source-schema SCHEMA --successor-schema SCHEMA --receipt ADDRESS --review-file FILE [--min-context-slot SLOT]
+const usage = `Usage: npm run --silent quantum:resume-successor -- --source-schema SCHEMA --successor-schema SCHEMA --receipt ADDRESS --review-file FILE [--min-context-slot SLOT] [--pinned-receiver]
 Resume credit for a stored migration receipt in an isolated successor rehearsal.
 Use the reviewed successor's version 1 JSON file with public key records and fingerprints.
 Set DATABASE_URL and set MIGRATION_RPC_URL and MIGRATION_WITNESS_RPC_URL to independently operated RPC origins.
+Use --pinned-receiver for source version 14 and receiving ledger version 15.
 Output is one JSON result with state not_found, awaiting_source, source_expired, awaiting_successor, or credited.`;
 
 const maxReviewBytes = 8192;
@@ -39,6 +43,7 @@ function options() {
         receipt: { type: "string" },
         "review-file": { type: "string" },
         "min-context-slot": { type: "string", default: "0" },
+        "pinned-receiver": { type: "boolean" },
       },
     });
   } catch {
@@ -48,7 +53,7 @@ function options() {
   if (new Set(names).size !== names.length) throw new InputError("Supply each successor recovery option once.");
   const {
     help, "source-schema": sourceSchema, "successor-schema": successorSchema,
-    receipt, "review-file": reviewFile, "min-context-slot": slot,
+    receipt, "review-file": reviewFile, "min-context-slot": slot, "pinned-receiver": pinnedReceiver,
   } = parsed.values;
   if (help) return null;
   if (!sourceSchema || !/^qubit_source_rehearsal_[a-z0-9_]{1,31}$/.test(sourceSchema))
@@ -65,7 +70,7 @@ function options() {
   const minContextSlot = Number(slot);
   if (!/^(0|[1-9][0-9]*)$/.test(slot ?? "") || !Number.isSafeInteger(minContextSlot))
     throw new InputError("Supply a nonnegative, safe integer for the minimum finalized slot.");
-  return { sourceSchema, successorSchema, receiptAddress, reviewFile, minContextSlot };
+  return { sourceSchema, successorSchema, receiptAddress, reviewFile, minContextSlot, pinnedReceiver };
 }
 
 function exactObject(value: unknown, required: string[], optional: string[] = []): Record<string, unknown> {
@@ -189,8 +194,10 @@ async function main(): Promise<void> {
   } catch {
     throw new InputError("Use distinct primary and witness RPC origins.");
   }
-  const source = new Database(url, args.sourceSchema, SOURCE_MIGRATION_CORROBORATION_VERSIONS);
-  const successor = new Database(url, args.successorSchema, SUCCESSOR_CORROBORATION_VERSIONS);
+  const source = new Database(url, args.sourceSchema, args.pinnedReceiver
+    ? SOURCE_MIGRATION_PINNED_SUCCESSOR_VERSIONS : SOURCE_MIGRATION_CORROBORATION_VERSIONS);
+  const successor = new Database(url, args.successorSchema, args.pinnedReceiver
+    ? SUCCESSOR_PINNED_LEDGER_VERSIONS : SUCCESSOR_CORROBORATION_VERSIONS);
   let result;
   try {
     result = await resumeReviewedSuccessorByReceipt(
@@ -203,6 +210,10 @@ async function main(): Promise<void> {
 }
 
 const successorMessages = new Set([
+  "The source migration is pinned to a different receiving ledger.",
+  "The receiving ledger has no identity for this schema.",
+  "Source migration rehearsal schema versions do not match the database.",
+  "Successor rehearsal schema versions do not match the database.",
   "Successor credit requires a corroborated source debit.",
   "The successor review suite differs from the stored target.",
 ]);
