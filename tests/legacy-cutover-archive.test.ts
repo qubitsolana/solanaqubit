@@ -53,6 +53,28 @@ function archives(): [LegacyArchiveWitness, LegacyArchiveWitness] {
   ];
 }
 
+function versionOneTransaction(priorityFee: number | string = 1_000, computeUnitLimit = 160_000) {
+  const legacy = transaction("2");
+  return {
+    ...legacy,
+    version: 1,
+    transaction: {
+      ...legacy.transaction,
+      message: {
+        ...legacy.transaction.message,
+        transactionConfig: { computeUnitLimit, heapSize: null, loadedAccountsDataSizeLimit: 262_144, priorityFee },
+      },
+    },
+  };
+}
+
+function verifyPair(left: unknown, right: unknown) {
+  const [a, b] = archives();
+  a.blocks[0]!.transactions[0] = left;
+  b.blocks[0]!.transactions[0] = right;
+  verifyLegacyCutoverArchive([a, b], expected);
+}
+
 test("both archives cover the exact anchored interval, including proved skips and an empty block", () => {
   const [a, b] = archives();
   assert.doesNotThrow(() => verifyLegacyCutoverArchive([b, a], expected));
@@ -135,4 +157,51 @@ test("ordered first signatures and full transaction records are mandatory", () =
   assert.throws(() => verifyLegacyCutoverArchive([a, b], expected), /compiled getBlock/);
   replaceFirst(transaction("4"));
   assert.throws(() => verifyLegacyCutoverArchive([a, b], expected), /repeats a transaction signature/);
+});
+
+test("paired archives agree on v1 inline configuration across exact fee representations", () => {
+  assert.doesNotThrow(() => verifyPair(versionOneTransaction(), versionOneTransaction()));
+  assert.doesNotThrow(() => verifyPair(versionOneTransaction(1_000), versionOneTransaction("1000")));
+  assert.doesNotThrow(() => verifyPair(versionOneTransaction("9007199254740993"), versionOneTransaction("9007199254740993")));
+});
+
+test("a matching signature cannot conceal a stale version label or divergent v1 configuration", () => {
+  const legacy = transaction("2");
+  const reportedAsV0 = {
+    ...legacy,
+    version: 0,
+    transaction: {
+      ...legacy.transaction,
+      message: { ...legacy.transaction.message, addressTableLookups: [] },
+    },
+  };
+  assert.throws(() => verifyPair(versionOneTransaction(), reportedAsV0), /disagree/);
+  assert.throws(() => verifyPair(versionOneTransaction(1_000, 160_000), versionOneTransaction(1_000, 160_001)), /disagree/);
+  assert.throws(() => verifyPair(versionOneTransaction("9007199254740992"), versionOneTransaction("9007199254740993")), /disagree/);
+});
+
+test("paired archives reject different execution outcomes for the same signature", () => {
+  const instructionFailure = transaction("2", { InstructionError: [0, "InvalidArgument"] });
+  assert.doesNotThrow(() => verifyPair(instructionFailure, structuredClone(instructionFailure)));
+  assert.throws(() => verifyPair(transaction("2"), instructionFailure), /disagree/);
+  assert.throws(() => verifyPair(instructionFailure, transaction("2", { InstructionError: [0, { Custom: 17 }] })), /disagree/);
+});
+
+test("paired archives accept historical Borsh errors and validate the optional status field", () => {
+  const old = { InstructionError: [0, { BorshIoError: "Unknown" }] };
+  const current = { InstructionError: [0, "BorshIoError"] };
+  const oldReceipt = transaction("2", old);
+  const currentReceipt = transaction("2", current);
+  assert.doesNotThrow(() => verifyPair(oldReceipt, currentReceipt));
+  assert.doesNotThrow(() => verifyPair({ ...oldReceipt, meta: { ...oldReceipt.meta, status: { Err: current } } }, currentReceipt));
+  assert.throws(() => verifyPair({ ...oldReceipt, meta: { ...oldReceipt.meta, status: { Ok: null } } }, currentReceipt),
+    /contradictory finalized results/);
+  assert.throws(() => verifyPair({ ...oldReceipt, meta: { ...oldReceipt.meta, status: { Err: "AccountNotFound" } } }, currentReceipt),
+    /contradictory finalized results/);
+});
+
+test("older receipts without a version agree with explicitly legacy receipts", () => {
+  const explicit = transaction("2");
+  const { version, ...historical } = explicit;
+  assert.doesNotThrow(() => verifyPair(explicit, historical));
 });
