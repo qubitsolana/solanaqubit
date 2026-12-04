@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { decode58 } from "./encoding.js";
 import { legacyArchiveExecution } from "./legacy-archive-execution.js";
-import { legacyArchiveMessage } from "./legacy-archive-message.js";
+import { archiveAddressReader, type ArchiveAddressReader, legacyArchiveMessage } from "./legacy-archive-message.js";
 import { readLegacyArchiveTransactionVersion } from "./legacy-archive-transaction-version.js";
 
 export type LegacyBlockAnchor = { slot: number; blockhash: string };
@@ -27,10 +27,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isBase58Bytes(value: unknown, length: 32 | 64): value is string {
+function isBase58Hash(value: unknown): value is string {
   if (typeof value !== "string") return false;
   try {
-    return decode58(value).length === length;
+    return decode58(value).length === 32;
   } catch {
     return false;
   }
@@ -39,7 +39,7 @@ function isBase58Bytes(value: unknown, length: 32 | 64): value is string {
 function isAnchor(value: unknown): value is LegacyBlockAnchor {
   return isRecord(value) &&
     typeof value.slot === "number" && Number.isSafeInteger(value.slot) && value.slot >= 0 &&
-    isBase58Bytes(value.blockhash, 32);
+    isBase58Hash(value.blockhash);
 }
 
 function readBlock(
@@ -65,7 +65,7 @@ function normalizedOutcome(value: unknown): unknown {
   return value;
 }
 
-function transactionIdentity(value: unknown) {
+function transactionIdentity(value: unknown, readAddress: ArchiveAddressReader) {
   if (!isRecord(value) || !isRecord(value.transaction) || !isRecord(value.meta))
     throw new Error("Legacy archive requires full transactions and metadata.");
   const { err } = value.meta;
@@ -85,16 +85,25 @@ function transactionIdentity(value: unknown) {
       [...message.accountKeys].some((key) => typeof key !== "string") ||
       !Array.isArray(message.instructions))
     throw new Error("Legacy archive requires compiled getBlock transactions.");
-  if (!Array.isArray(signatures) || !isBase58Bytes(signatures[0], 64))
+  if (!Array.isArray(signatures) || typeof signatures[0] !== "string")
     throw new Error("Legacy archive transaction is missing a canonical first signature.");
   const version = readLegacyArchiveTransactionVersion(value.version, message, value.meta) ?? "legacy";
   const config = version === 1 ? message.transactionConfig as Record<string, unknown> : undefined;
   const budget = config ? [config.computeUnitLimit, config.heapSize, config.loadedAccountsDataSizeLimit,
     config.priorityFee === null ? null : String(config.priorityFee)] : undefined;
-  const compiled = legacyArchiveMessage(message, signatures, version, value.meta);
+  const compiled = legacyArchiveMessage(message, signatures, version, value.meta, readAddress);
   const accountCount = compiled.accountKeys.length + compiled.loadedAddresses.writable.length + compiled.loadedAddresses.readonly.length;
-  const execution = legacyArchiveExecution(value.meta, compiled.instructions.length, accountCount);
-  return { signature: signatures[0], version, budget, outcome, compiled, execution };
+  const execution = legacyArchiveExecution(value.meta, compiled.instructions.length, accountCount, readAddress);
+  return { signature: compiled.signatures[0]!, version, budget, outcome, compiled, execution };
+}
+
+function readTransaction(value: unknown, readAddress: ArchiveAddressReader, slot: number, index: number, side: "first" | "second") {
+  try {
+    return transactionIdentity(value, readAddress);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    throw new Error(`${error.message} Archive slot ${slot}, transaction index ${index} from the ${side} reviewed provider.`, { cause: error });
+  }
 }
 
 function pinnedWitness(
@@ -121,7 +130,7 @@ export function verifyLegacyCutoverArchive(
       providers[0].toLowerCase() === providers[1].toLowerCase() ||
       !Array.isArray(witnesses) || witnesses.length !== 2)
     throw new Error("Legacy archive requires two distinct pinned providers.");
-  if (!isBase58Bytes(genesisHash, 32) || !isAnchor(lower) || !isAnchor(upper) ||
+  if (!isBase58Hash(genesisHash) || !isAnchor(lower) || !isAnchor(upper) ||
       lower.slot >= upper.slot)
     throw new Error("Legacy archive requires valid advancing finalized anchors.");
 
@@ -140,22 +149,23 @@ export function verifyLegacyCutoverArchive(
     if (a.transactions.length !== b.transactions.length)
       throw new Error("Legacy archives disagree on the block's transaction sequence.");
 
+    const readAddress = archiveAddressReader();
     for (const [index, transaction] of a.transactions.entries()) {
-      const leftTransaction = transactionIdentity(transaction);
-      const rightTransaction = transactionIdentity(b.transactions[index]);
+      const leftTransaction = readTransaction(transaction, readAddress, a.slot, index, "first");
+      const rightTransaction = readTransaction(b.transactions[index], readAddress, a.slot, index, "second");
       const { signature, version, budget, outcome } = leftTransaction;
       if (signature !== rightTransaction.signature)
-        throw new Error("Legacy archives disagree on the block's transaction sequence.");
+        throw new Error(`Legacy archives disagree on the block's transaction sequence at slot ${a.slot}, transaction index ${index}.`);
       if (version !== rightTransaction.version || !isDeepStrictEqual(budget, rightTransaction.budget))
-        throw new Error("Legacy archives disagree on the transaction format or inline configuration.");
+        throw new Error(`Legacy archives disagree on the transaction format or inline configuration at slot ${a.slot}, transaction index ${index}.`);
       if (!isDeepStrictEqual(outcome, rightTransaction.outcome))
-        throw new Error("Legacy archives disagree on the finalized transaction outcome.");
+        throw new Error(`Legacy archives disagree on the finalized transaction outcome at slot ${a.slot}, transaction index ${index}.`);
       if (!isDeepStrictEqual(leftTransaction.compiled, rightTransaction.compiled))
-        throw new Error("Legacy archives disagree on the compiled transaction message or resolved accounts.");
+        throw new Error(`Legacy archives disagree on the compiled transaction message or resolved accounts at slot ${a.slot}, transaction index ${index}.`);
       if (!isDeepStrictEqual(leftTransaction.execution, rightTransaction.execution))
-        throw new Error("Legacy archives disagree on custody execution metadata.");
+        throw new Error(`Legacy archives disagree on custody execution metadata at slot ${a.slot}, transaction index ${index}.`);
       if (seen.has(signature))
-        throw new Error("Legacy archive repeats a transaction signature.");
+        throw new Error(`Legacy archive repeats a transaction signature at slot ${a.slot}, transaction index ${index}.`);
       seen.add(signature);
     }
     previous = a;

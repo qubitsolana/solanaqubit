@@ -1,5 +1,5 @@
 import { MAX_AMOUNT } from "./domain.js";
-import { decode58 } from "./encoding.js";
+import type { ArchiveAddressReader } from "./legacy-archive-message.js";
 
 const maxU8 = 0xff;
 const maxU32 = 0xffff_ffff;
@@ -42,14 +42,7 @@ function innerGroups(value: unknown, instructionCount: number, accountCount: num
   }).sort((left, right) => left.index - right.index);
 }
 
-function tokenBalanceKey(value: unknown): string {
-  if (typeof value !== "string" || value.length < 32 || value.length > 44 ||
-      nonBase58.test(value) || decode58(value, 44).length !== 32)
-    throw new Error("Invalid token balance address in legacy archive execution metadata.");
-  return value;
-}
-
-function tokenBalances(value: unknown, accountCount: number) {
+function tokenBalances(value: unknown, accountCount: number, readAddress: ArchiveAddressReader) {
   if (value == null) return null;
   if (!Array.isArray(value)) throw new Error("Invalid token balances in legacy archive execution metadata.");
   const seen = new Set<number>();
@@ -64,20 +57,22 @@ function tokenBalances(value: unknown, accountCount: number) {
       throw new Error("Invalid token amount or decimals in legacy archive execution metadata.");
     seen.add(row.accountIndex);
     return {
-      accountIndex: row.accountIndex, mint: tokenBalanceKey(row.mint), amount, decimals,
-      owner: row.owner == null ? null : tokenBalanceKey(row.owner),
-      programId: row.programId == null ? null : tokenBalanceKey(row.programId),
+      accountIndex: row.accountIndex, mint: readAddress(row.mint, "invalid token balance mint"), amount, decimals,
+      owner: row.owner == null ? null : readAddress(row.owner, "invalid token balance owner"),
+      programId: row.programId == null ? null : readAddress(row.programId, "invalid token balance program"),
     };
   }).sort((left, right) => left.accountIndex - right.accountIndex);
 }
 
 /** Compare the recorded execution fields consumed by the legacy migration verifiers. */
-export function legacyArchiveExecution(meta: Record<string, unknown>, instructionCount: number, accountCount: number) {
+export function legacyArchiveExecution(
+  meta: Record<string, unknown>, instructionCount: number, accountCount: number, readAddress: ArchiveAddressReader,
+) {
   if (!unsigned(instructionCount, Number.MAX_SAFE_INTEGER) || !unsigned(accountCount, maxU8 + 1))
     throw new Error("Invalid compiled message bounds for legacy archive execution metadata.");
   return {
     innerInstructions: innerGroups(meta.innerInstructions, instructionCount, accountCount),
-    preTokenBalances: tokenBalances(meta.preTokenBalances, accountCount),
-    postTokenBalances: tokenBalances(meta.postTokenBalances, accountCount),
+    preTokenBalances: tokenBalances(meta.preTokenBalances, accountCount, readAddress),
+    postTokenBalances: tokenBalances(meta.postTokenBalances, accountCount, readAddress),
   };
 }

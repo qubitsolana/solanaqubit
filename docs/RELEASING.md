@@ -177,6 +177,8 @@ Before collecting live evidence, check each archive's ability to preserve numeri
 
 For every block, both captures must agree on the ordered transaction signatures, compiled messages, resolved lookup addresses, v1 inline configuration and finalized outcomes. The comparison also checks execution evidence used to reconcile custody, including inner instruction data and exact token balances. A provider that omitted this metadata cannot corroborate a receipt that includes it. Check provenance and the v1 reference transaction on each provider before trusting the agreement. [Solana RPC JSON structures](https://solana.com/developers/docs/rpc/json-structures)
 
+Transaction validation errors identify the finalized slot and the zero-based transaction index in its block. Malformed records also identify the provider by its position in the review.
+
 For a custody bank, save one object with `genesis`, `block` and `batches`. Save the raw genesis and block header envelopes from the plan. Each batch has the ordered `addresses` from its request and the raw JSON-RPC `response`. The normalizer checks `context.slot` on every batch. `minContextSlot` sets a lower bound. An exact historical bank requires retained account-state receipts or a reviewed historical snapshot. Preserve the unmodified JSON numbers from RPC so large lamport values remain exact. [Solana getMultipleAccounts](https://solana.com/developers/docs/rpc/http/getmultipleaccounts)
 
 The normalized archive pair and bank objects feed the migration evidence and witness commands. Observers verify where each capture came from before signing. A provider label in a saved response does not establish its provenance.

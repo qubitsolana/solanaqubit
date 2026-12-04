@@ -1,6 +1,9 @@
 import { decode58 } from "./encoding.js";
 
 const invalidBase58Character = /[^1-9A-HJ-NP-Za-km-z]/;
+const addressCacheLimit = 16384;
+
+export type ArchiveAddressReader = (value: unknown, detail: string) => string;
 
 function demand(condition: unknown, detail: string): asserts condition {
   if (!condition) throw new Error(`Invalid legacy archive compiled transaction: ${detail}.`);
@@ -28,6 +31,18 @@ function base58Bytes(value: unknown, length: 32 | 64, detail: string): string {
   return value;
 }
 
+/** Reuse only canonical address checks within the two copies of a finalized block. */
+export function archiveAddressReader(): ArchiveAddressReader {
+  const checked = new Set<string>();
+  return (value, detail) => {
+    if (typeof value === "string" && checked.has(value)) return value;
+    const key = base58Bytes(value, 32, detail);
+    if (checked.size >= addressCacheLimit) checked.clear();
+    checked.add(key);
+    return key;
+  };
+}
+
 function messageHeader(value: unknown, staticCount: number) {
   const header = record(value, "missing message header");
   const numRequiredSignatures = unsigned(header.numRequiredSignatures, Math.min(staticCount, 255), "invalid signer count");
@@ -39,7 +54,7 @@ function messageHeader(value: unknown, staticCount: number) {
   return { numRequiredSignatures, numReadonlySignedAccounts, numReadonlyUnsignedAccounts };
 }
 
-function lookupTables(raw: unknown, version: "legacy" | 0 | 1) {
+function lookupTables(raw: unknown, version: "legacy" | 0 | 1, readAddress: ArchiveAddressReader) {
   if (version !== 0) {
     demand(raw === undefined || (version === "legacy" && Array.isArray(raw) && raw.length === 0),
       "unexpected address table lookups");
@@ -49,7 +64,7 @@ function lookupTables(raw: unknown, version: "legacy" | 0 | 1) {
   demand(lookups.length <= 256, "too many address table lookups");
   return Array.from(lookups, (item) => {
     const lookup = record(item, "invalid address table lookup");
-    const accountKey = base58Bytes(lookup.accountKey, 32, "invalid address lookup table key");
+    const accountKey = readAddress(lookup.accountKey, "invalid address lookup table key");
     const writable = array(lookup.writableIndexes, "missing writable lookup indices");
     const readonly = array(lookup.readonlyIndexes, "missing read-only lookup indices");
     demand(writable.length + readonly.length > 0 && writable.length + readonly.length <= 256,
@@ -60,7 +75,7 @@ function lookupTables(raw: unknown, version: "legacy" | 0 | 1) {
   });
 }
 
-function resolvedAddresses(raw: unknown, writableCount: number, readonlyCount: number) {
+function resolvedAddresses(raw: unknown, writableCount: number, readonlyCount: number, readAddress: ArchiveAddressReader) {
   if (raw === undefined) {
     demand(writableCount === 0 && readonlyCount === 0, "missing resolved lookup addresses");
     return { writable: [], readonly: [] };
@@ -71,8 +86,8 @@ function resolvedAddresses(raw: unknown, writableCount: number, readonlyCount: n
   demand(writable.length === writableCount && readonly.length === readonlyCount,
     "resolved addresses do not match the message lookups");
   return {
-    writable: Array.from(writable, (key) => base58Bytes(key, 32, "invalid writable lookup account key")),
-    readonly: Array.from(readonly, (key) => base58Bytes(key, 32, "invalid read-only lookup account key")),
+    writable: Array.from(writable, (key) => readAddress(key, "invalid writable lookup account key")),
+    readonly: Array.from(readonly, (key) => readAddress(key, "invalid read-only lookup account key")),
   };
 }
 
@@ -82,19 +97,20 @@ export function legacyArchiveMessage(
   signatures: unknown[],
   version: "legacy" | 0 | 1,
   meta: Record<string, unknown>,
+  readAddress: ArchiveAddressReader,
 ) {
   const staticKeys = array(message.accountKeys, "missing static account keys");
   demand(staticKeys.length > 0 && staticKeys.length <= 256, "invalid number of static account keys");
   const header = messageHeader(message.header, staticKeys.length);
   demand(signatures.length === header.numRequiredSignatures, "signature count does not match the message header");
-  const accountKeys = Array.from(staticKeys, (key) => base58Bytes(key, 32, "invalid static account key"));
-  const recentBlockhash = base58Bytes(message.recentBlockhash, 32, "missing or invalid recent blockhash");
-  const addressTableLookups = lookupTables(message.addressTableLookups, version);
+  const accountKeys = Array.from(staticKeys, (key) => readAddress(key, "invalid static account key"));
+  const recentBlockhash = readAddress(message.recentBlockhash, "missing or invalid recent blockhash");
+  const addressTableLookups = lookupTables(message.addressTableLookups, version, readAddress);
   const writableCount = addressTableLookups.reduce((count, lookup) => count + lookup.writableIndexes.length, 0);
   const readonlyCount = addressTableLookups.reduce((count, lookup) => count + lookup.readonlyIndexes.length, 0);
   const totalAccounts = accountKeys.length + writableCount + readonlyCount;
   demand(totalAccounts <= 256, "too many static and lookup account keys");
-  const loadedAddresses = resolvedAddresses(meta.loadedAddresses, writableCount, readonlyCount);
+  const loadedAddresses = resolvedAddresses(meta.loadedAddresses, writableCount, readonlyCount, readAddress);
   const instructions = Array.from(array(message.instructions, "missing top-level instructions"), (item) => {
     const { programIdIndex, accounts, data, stackHeight } = record(item, "invalid top-level instruction");
     // The top-level program must be static. Its instruction accounts may also use loaded keys.
@@ -108,6 +124,7 @@ export function legacyArchiveMessage(
   });
   return {
     header, recentBlockhash, accountKeys, instructions, addressTableLookups, loadedAddresses,
-    signatures: Array.from(signatures, (signature) => base58Bytes(signature, 64, "invalid transaction signature")),
+    signatures: Array.from(signatures, (signature, index) => base58Bytes(signature, 64,
+      index === 0 ? "missing canonical first signature" : "invalid transaction signature")),
   };
 }

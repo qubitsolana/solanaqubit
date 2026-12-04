@@ -246,6 +246,21 @@ test("older receipts without a version agree with explicitly legacy receipts", (
   assert.doesNotThrow(() => verifyPair(explicit, historical));
 });
 
+test("archive errors report coordinates without accepting a checked address as a signature", () => {
+  const [left, right] = archives();
+  const first = transaction("2");
+  const second = transaction("3");
+  second.transaction.signatures[0] = first.transaction.message.accountKeys[0]!;
+  left.blocks[0]!.transactions = [first, second];
+  right.blocks[0]!.transactions = structuredClone(left.blocks[0]!.transactions);
+  assert.throws(() => verifyLegacyCutoverArchive([left, right], expected),
+    /canonical first signature.*Archive slot 12, transaction index 1/);
+
+  const changed = transaction("2");
+  changed.transaction.message.recentBlockhash = hash("9");
+  assert.throws(() => verifyPair(first, changed), /compiled transaction message.*slot 12, transaction index 0/);
+});
+
 type ProjectedTransaction = ReturnType<typeof projectedTransaction>;
 type ProjectionMutation = (receipt: ProjectedTransaction) => void;
 
