@@ -74,6 +74,21 @@ QUANTUM_REHEARSAL_SUCCESSOR_ELF=target/rehearsal-successor/zer0_quantum_vault.so
 
 ## Review a hash-based successor
 
-The rehearsal also supports distinct SLH-DSA-SHA2-128s successors. Descriptor version 2, suite 2 supports native SOL. Version 3, suite 2 supports native SOL and classic SPL tokens through the token-enabled configuration layout. Use `verifyReviewedSlhMigrationSuccessor` before signing. It checks the independently reviewed code hash, state, domain, canonical vault, and both key records in one finalized observation. A record must match its public-key-derived address and the reviewed SHA-256 fingerprint.
+The rehearsal also supports distinct SLH-DSA-SHA2-128s successors. Descriptor version 2, suite 2 supports native SOL. Version 3 adds classic SPL tokens. Version 4 adds a permanent receipt for each owner recovery. Use `verifyReviewedSlhMigrationSuccessor` before signing. It checks the independently reviewed code hash, state, domain, canonical vault, and both key records in one finalized observation. A record must match its public-key-derived address and the reviewed SHA-256 fingerprint.
 
 After settling the committed source debit, use `creditReviewedSlhMigrationSuccessor`. It observes the exact receipt and successor accounts together at or after the debit's finalized slot. The ledger credits the receipt once. Use the ML-DSA entry points for suite 1. Each entry point enforces its own account layouts and suite identifier.
+
+### Resume credit after an owner recovery
+
+A vault can receive a migration on Solana before its ledger credits the balance. If the owner then recovers to a new wallet, the original approval still identifies the same vault and policy. The verifier must prove how that policy went from the originally approved owner to the active owner before the ledger can credit it.
+
+For a version 4 successor, pass the original target and review to `verifyReviewedSlhMigrationAfterRecovery` along with the original and current policy epochs and the independently verified active owner record and fingerprint. The verifier derives each receipt address from the config, policy and next epoch. It checks every key and wallet handoff in one finalized snapshot, reconstructs the original state commitment and verifies the active key. The result identifies the original owner record separately from the active wallet, active key and ordered receipt addresses. [Successor binding verifier](../src/quantum/migration-successor-binding.ts)
+
+`creditReviewedSlhMigrationAfterRecovery` repeats the checks alongside the original migration receipt at or after the source debit's finalized slot. The credit stays with the same policy and uses the same one-time receipt identity. Missing recovery history or a changed operator stops the import. This path accepts up to 91 recovery receipts in a single read. [Receipt credit](../src/quantum/successor-receipt-credit.ts)
+
+The public test uses synthetic account data to verify two consecutive recoveries, reject broken links and confirm that the evidence names the current wallet. It runs without a validator or database. The successor and its migration credit path are local rehearsals.
+
+```sh
+npm run build
+node --test build/tests/quantum-slh-recovery-binding.test.js
+```

@@ -14,7 +14,7 @@ const key = (byte: number) => new PublicKey(Buffer.alloc(32, byte));
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest();
 const flip = (bytes: Buffer, offset: number) => { bytes[offset] = bytes[offset]! ^ 1; };
 
-function fixture(version: 2 | 3 = 2, mint?: PublicKey) {
+function fixture(version: 2 | 3 | 4 = 2, mint?: PublicKey) {
   const program = key(13), seed = key(14), wallet = key(15);
   const nonce = Buffer.alloc(32, 16), domain = Buffer.alloc(32, 17);
   const ownerRaw = Buffer.alloc(32, 18), operatorRaw = Buffer.alloc(32, 19);
@@ -39,8 +39,8 @@ function fixture(version: 2 | 3 = 2, mint?: PublicKey) {
   code.writeBigUInt64LE(70n, 4);
   binary.copy(code, 45);
   const cfg = Buffer.concat([
-    Buffer.from(version === 2 ? "QSLHCFG1" : "QSLHCFG2"), seed.toBuffer(), operator.toBuffer(), domain,
-    Buffer.from(version === 2 ? [configBump] : [configBump, 1]),
+    Buffer.from(`QSLHCFG${version - 1}`), seed.toBuffer(), operator.toBuffer(), domain,
+    Buffer.from([configBump, ...Array<number>(version - 2).fill(1)]),
   ]);
   const pol = Buffer.concat([
     Buffer.from("QSLHPOL1"), config.toBuffer(), owner.toBuffer(), wallet.toBuffer(),
@@ -114,7 +114,7 @@ test("SLH and ML-DSA entry points reject the other suite and version two SLH rej
   f.target.suiteId = 1;
   await assert.rejects(f.verify());
   f.target.suiteId = 2;
-  f.target.protocolVersion = 4;
+  f.target.protocolVersion = 5;
   await assert.rejects(f.verify());
   f.target.protocolVersion = 2;
   const mint = key(99);
@@ -124,9 +124,9 @@ test("SLH and ML-DSA entry points reject the other suite and version two SLH rej
   assert.deepEqual(f.requests, []);
 });
 
-test("version three SLH verifies SOL and a classic SPL ATA in one finalized read each", async () => {
-  for (const mint of [undefined, key(98)]) {
-    const f = fixture(3, mint);
+test("token-enabled SLH versions each verify SOL and a classic SPL ATA in one finalized read", async () => {
+  for (const [version, mint] of [[3, undefined], [3, key(98)], [4, undefined], [4, key(98)]] as const) {
+    const f = fixture(version, mint);
     assert.deepEqual(await f.verify(), {
       finalizedSlot: 120, programDataId: f.programData.toBase58(),
       ownerKeyRecord: f.review.ownerKeyRecord, operatorKeyRecord: f.review.operatorKeyRecord,
