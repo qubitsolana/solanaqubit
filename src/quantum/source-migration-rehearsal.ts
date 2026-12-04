@@ -414,7 +414,7 @@ export async function sourceSuccessorCreditPermit(
     if (id === undefined) return undefined;
     const retryable = guarded && await canRetrySuccessorCredit(tx, id);
     return retryable ? { id, created: false, retryable } : { id, created: false };
-  });
+  }, claim ? { requireCommitAcknowledgement: true } : undefined);
 }
 
 /** Record an acknowledged rollback for the exact current attempt on the authoritative source. */
@@ -434,7 +434,7 @@ async function recordSourceSuccessorCreditRollback(
     if (id !== permitId)
       throw new Error("The receiving rollback does not match the recorded credit permit.");
     await recordSuccessorCreditRollback(tx, permitId, attemptId);
-  });
+  }, { requireCommitAcknowledgement: true });
 }
 
 async function observeReviewedReceiver(
